@@ -322,9 +322,61 @@ accuracy rate.
 
 ---
 
-## T5 — 20-minute soak
+## T5 — 20-minute soak — **PASS**
 
-See "Soak result" below.
+12000 frames from the board camera, 1203 s (20.05 min), with `gc.mem_free()` printed every 500
+frames. First and last checkpoints plus the summary:
+
+```
+HEAP i=500 free=447936 ok=500 fetch_err=0 post_err=0 elapsed_s=50
+HEAP i=1000 free=447936 ok=1000 fetch_err=0 post_err=0 elapsed_s=100
+HEAP i=2000 free=447936 ok=2000 fetch_err=0 post_err=0 elapsed_s=200
+...
+HEAP i=11000 free=447936 ok=11000 fetch_err=0 post_err=0 elapsed_s=1102
+HEAP i=11500 free=447936 ok=11500 fetch_err=0 post_err=0 elapsed_s=1152
+HEAP i=12000 free=447936 ok=12000 fetch_err=0 post_err=0 elapsed_s=1203
+RESULT source=sensor frames=12000 ok=12000 total=1203075ms fps=9.97 avg_fetch=65 avg_decode=0 avg_pix2ai=7 avg_ai=26 fetch_err=0 post_err=0 person_frames=0 seen={} free=447808
+task freed, free=449984
+```
+
+`free` is **identical (447936) at all 24 checkpoints** — no heap leak over 12000 frames. 12000/12000
+frames succeeded, zero errors, and the board stayed up for the whole run. Sustained 9.97 fps.
+
+Recorder services were untouched throughout and were still healthy afterwards:
+
+```
+curl -s http://127.0.0.1:8081/health
+{"frames": 20604, "last_frame_age_s": 0.2, "motion": false, "recording": true, "viewers": 1, "ai_posts": 0, "ai_source": "", "ai_labels": [], "ai_age_s": null}
+
+systemctl is-active esp32cam-nvr@esp32cam-643200.service
+active
+systemctl is-active esp32cam-discover.timer esp32cam-merge.timer
+active
+active
+```
+
+### Two soak attempts failed first, for the same cause
+
+Attempt 1 and 2 both died at startup:
+
+```
+ValueError: [MAIXPY]kpu: load error:2006, ERR_NO_MEM: memory not enough
+```
+
+`run()` never released the KPU model. Within one session that makes the second `run()` fail; across
+a soft reset it still fails, because a soft reboot clears Python state but does not reclaim the KPU
+allocation. Fixed by freeing the task in a `finally` block, verified by two consecutive `run()`
+calls in one session:
+
+```
+RESULT source=sensor frames=20 ok=20 total=2014ms fps=9.93 ... free=443552
+task freed, free=444800
+RESULT source=sensor frames=20 ok=20 total=2014ms fps=9.93 ... free=443328
+task freed, free=444576
+```
+
+A **hard** reset (`machine.reset()`) is still required before a model-loading run if a previous
+session loaded the model, so the soak was launched that way.
 
 ---
 
