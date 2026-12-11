@@ -85,6 +85,15 @@ class Shared:
         self.viewers = 0
         self.motion = False
         self.recording = False
+        # AI labels pushed in by an edge node (MaixDuino) via POST /labels.
+        # Stored in the detector's own coordinate space plus the size it used,
+        # so the live view can scale them to whatever the camera resolution is.
+        self.ai = []            # [{"label","conf","x","y","w","h"}] detector coords
+        self.ai_iw = 0
+        self.ai_ih = 0
+        self.ai_ts = 0.0        # when the last POST arrived
+        self.ai_source = ""
+        self.ai_posts = 0
 
 
 S = Shared()
@@ -103,12 +112,46 @@ def stamp(img, text=None):
     cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 1, cv2.LINE_AA)
 
 
+AI_BOX_TTL = _env("AI_BOX_TTL", 5.0, float)   # seconds a pushed label stays on the live view
+
+
+def ai_boxes_for(frame):
+    """Current AI labels scaled from the detector's frame size to this frame.
+
+    Returns [] once the newest POST is older than AI_BOX_TTL, so a detector
+    that stops sending does not leave boxes frozen on the live view.
+    """
+    with S.lock:
+        if not S.ai or not S.ai_iw or not S.ai_ih:
+            return []
+        if time.time() - S.ai_ts > AI_BOX_TTL:
+            return []
+        items, iw, ih = list(S.ai), S.ai_iw, S.ai_ih
+    fh, fw = frame.shape[0], frame.shape[1]
+    sx, sy = fw / float(iw), fh / float(ih)
+    out = []
+    for d in items:
+        out.append((int(d["x"] * sx), int(d["y"] * sy),
+                    int(d["w"] * sx), int(d["h"] * sy),
+                    d.get("label", "?"), float(d.get("conf", 0.0))))
+    return out
+
+
 def annotate(frame, boxes):
     out = frame.copy()
     for x, y, w, h in boxes:
         cv2.rectangle(out, (x, y), (x + w, y + h), (0, 0, 255), 2)
     if boxes:
         cv2.putText(out, "MOTION", (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2, cv2.LINE_AA)
+    # AI labels from the edge node, drawn in green so they are distinct from
+    # the red motion boxes.
+    for x, y, w, h, label, conf in ai_boxes_for(frame):
+        cv2.rectangle(out, (x, y), (x + w, y + h), (0, 220, 0), 2)
+        text = "%s %.2f" % (label, conf)
+        (tw, th), base = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+        ty = max(th + 4, y - 4)
+        cv2.rectangle(out, (x, ty - th - 4), (x + tw + 6, ty + base), (0, 0, 0), -1)
+        cv2.putText(out, text, (x + 3, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 220, 0), 2, cv2.LINE_AA)
     stamp(out)
     return out
 
@@ -151,6 +194,36 @@ class Motion:
             x, y, bw, bh = cv2.boundingRect(c)
             boxes.append((int(x * sx), int(y * sy), int(bw * sx), int(bh * sy)))
         return boxes
+
+
+AI_EVENT_EVERY = _env("AI_EVENT_EVERY", 30.0, float)  # re-log an unchanged label set at most this often
+_ai_event_state = {"labels": None, "t": 0.0}
+
+
+def log_ai_event(source, items):
+    """Append an ai_detect record to events.jsonl.
+
+    Rate limited: a POST is logged when the set of labels changes, or when
+    AI_EVENT_EVERY seconds have passed with the same set. At a few frames per
+    second an unfiltered log would be megabytes an hour.
+    """
+    labels = sorted({str(d.get("label", "?")) for d in items})
+    now = time.time()
+    if labels == _ai_event_state["labels"] and now - _ai_event_state["t"] < AI_EVENT_EVERY:
+        return False
+    _ai_event_state["labels"] = labels
+    _ai_event_state["t"] = now
+    try:
+        STORAGE.mkdir(parents=True, exist_ok=True)
+        rec = {"t": datetime.now().isoformat(timespec="seconds"), "event": "ai_detect",
+               "source": source, "labels": labels, "n": len(items),
+               "top": max((round(float(d.get("conf", 0)), 2) for d in items), default=0.0)}
+        with open(STORAGE / "events.jsonl", "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        return True
+    except OSError as e:
+        log("ai event log failed:", e)
+        return False
 
 
 class Events:
@@ -458,7 +531,11 @@ class Handler(BaseHTTPRequestHandler):
             with S.lock:
                 age = round(time.time() - S.raw_ts, 1) if S.raw is not None else None
                 body = {"frames": S.frames, "last_frame_age_s": age, "motion": S.motion,
-                        "recording": S.recording, "viewers": S.viewers}
+                        "recording": S.recording, "viewers": S.viewers,
+                        "ai_posts": S.ai_posts,
+                        "ai_source": S.ai_source,
+                        "ai_labels": [d.get("label") for d in S.ai],
+                        "ai_age_s": round(time.time() - S.ai_ts, 1) if S.ai_ts else None}
             self._send(200, "application/json", json.dumps(body).encode())
         elif path == "/snapshot.jpg":
             with S.lock:
@@ -486,6 +563,67 @@ class Handler(BaseHTTPRequestHandler):
             self._stream()
         else:
             self._send(404, "text/plain", b"not found")
+
+    MAX_POST = 8192          # a label payload is a few hundred bytes; cap it hard
+    MAX_ITEMS = 32
+
+    def do_POST(self):
+        if not self._authed():
+            return
+        path = self.path.split("?")[0]
+        if path != "/labels":
+            self._send(404, "text/plain", b"not found")
+            return
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            n = 0
+        if n <= 0 or n > self.MAX_POST:
+            self._send(413, "application/json", b'{"error":"bad content-length"}')
+            return
+        raw = self.rfile.read(n)
+        try:
+            msg = json.loads(raw.decode("utf-8", "replace"))
+        except (ValueError, UnicodeDecodeError) as e:
+            self._send(400, "application/json",
+                       json.dumps({"error": "bad json", "detail": str(e)}).encode())
+            return
+        if not isinstance(msg, dict):
+            self._send(400, "application/json", b'{"error":"expected a json object"}')
+            return
+
+        source = str(msg.get("camera") or msg.get("source") or "unknown")[:64]
+        iw = int(msg.get("iw") or DETECT_WIDTH)
+        ih = int(msg.get("ih") or 240)
+        iw = max(16, min(4096, iw))
+        ih = max(16, min(4096, ih))
+        items = []
+        for d in (msg.get("detections") or [])[:self.MAX_ITEMS]:
+            if not isinstance(d, dict):
+                continue
+            try:
+                items.append({"label": str(d.get("label", "?"))[:32],
+                              "conf": max(0.0, min(1.0, float(d.get("conf", 0.0)))),
+                              "x": int(d.get("x", 0)), "y": int(d.get("y", 0)),
+                              "w": max(1, int(d.get("w", 1))), "h": max(1, int(d.get("h", 1)))})
+            except (TypeError, ValueError):
+                continue
+
+        now = time.time()
+        with S.lock:
+            S.ai = items
+            S.ai_iw, S.ai_ih = iw, ih
+            S.ai_ts = now
+            S.ai_source = source
+            S.ai_posts += 1
+            posts = S.ai_posts
+        logged = log_ai_event(source, items) if items else False
+        # wake the stream so a new annotated frame goes out immediately
+        with S.cond:
+            S.cond.notify_all()
+        self._send(200, "application/json",
+                   json.dumps({"ok": True, "accepted": len(items), "posts": posts,
+                               "logged": logged}).encode())
 
     def _stream(self):
         self.send_response(200)
