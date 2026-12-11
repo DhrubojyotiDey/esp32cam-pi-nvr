@@ -193,8 +193,39 @@ NIC None CONN None
 
 Retried twice in one session and once after a hard reset — same result every
 time. `wifi.nic` is `None`, so every socket raises `OSError: no available NIC`.
-A soft or hard K210 reset does not reset the ESP32; this needs a USB power
-cycle, which is a physical action. **Blocked on the owner.**
+
+**A USB power cycle did not fix it.** After the owner unplugged and replugged
+the board, the heap came back clean (`free 512288`) and the REPL banner was
+normal, but the ESP32 still did not answer — and crucially the owner's own
+known-good `wifi_setup.py`, the code path that provisioned this board
+successfully in the past, fails identically:
+
+```
+scan failed: 'NoneType' object has no attribute 'scan'
+
+Networks found:
+scan failed: 'NoneType' object has no attribute 'scan'
+...
+print('NIC', wifi.nic)
+NIC None
+print('CONN', wifi.isconnected() if wifi.nic else 'no nic')
+CONN no nic
+print('IP', wifi.ifconfig()[0] if wifi.nic else 'none')
+IP none
+```
+
+(`wifi_setup.run()` loops in its own retry/setup loop when the scan fails,
+which is why an unattended call to it appears to hang. It was interrupted with
+Ctrl-C; `/flash/wifi.cfg` was never written, because it only saves after a
+successful connect.)
+
+This is a hardware-level failure of the ESP32 coprocessor, not a software
+problem in this project's code: `lcd.init()` first, `force=True`,
+`is_hard=True`, a soft reset, a `machine.reset()`, and a full USB power cycle
+have all been tried. Remaining avenues are a different USB port or a powered
+hub (the ESP32's current draw), and reflashing the ESP32 SPI firmware with
+`/flash/espat_upgrade.py` — the latter is firmware flashing and was **not**
+done, as it needs the owner's explicit approval. **Blocked on the owner.**
 
 ---
 

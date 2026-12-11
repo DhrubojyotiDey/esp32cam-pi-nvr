@@ -130,10 +130,16 @@ RESET_RC False
 
 Note that `lcd.init(freq=15000000)` must be called before `wifi.reset()` — the ESP32 shares the SPI
 bus with the LCD, and this is why `wifi_setup.py` works where a bare `wifi.reset()` does not. That
-was done here and did not help. Neither a soft reset nor `machine.reset()` resets the ESP32 itself;
-a USB power cycle is required. Until that is done, the board cannot fetch frames from the Pi or post
-labels, so the end-to-end pipeline is unverified from the board side even though both ends are built
-and individually tested.
+was done here and did not help. A soft reset, `machine.reset()` and a **full USB power cycle** were
+all tried, and afterwards the board's own `wifi_setup.py` — the path that provisioned this board
+successfully in the past — fails the same way (`scan failed: 'NoneType' object has no attribute
+'scan'`, `wifi.nic is None`). Treat this as an ESP32 hardware/power fault, not a code problem.
+Untried avenues: a different USB port or powered hub (ESP32 current draw), and reflashing the ESP32
+SPI firmware via `/flash/espat_upgrade.py` (firmware flashing — needs the owner's approval).
+
+Until that is fixed, the board cannot fetch frames from the Pi or post labels, so the end-to-end
+pipeline is unverified from the board side even though both ends are built and individually tested.
+The `source='sensor'` path needs no network and is fully working.
 
 ## Design
 The MaixDuino does **not** carry full video. It posts labels and boxes to the Pi's `/labels`
