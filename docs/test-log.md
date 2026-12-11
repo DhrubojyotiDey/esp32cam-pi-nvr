@@ -353,26 +353,70 @@ curl -s http://127.0.0.1:8081/health
 {"frames": 0, "last_frame_age_s": null, "motion": false, "recording": false, "viewers": 0, "ai_posts": 0, "ai_source": "", "ai_labels": [], "ai_age_s": null}
 ```
 
-`frames: 0` is **not** caused by this change — see below.
+`frames: 0` at that moment was a transient mDNS flap of the recorder, not an effect of this change
+and not a dead camera — see the correction below.
 
-## Pre-existing problem found: the ESP32-CAM is off the network
+## Correction: the camera is fine; the recorder flaps
 
-The recorder has been recording nothing since well before this work. mDNS does
-not resolve and the camera answers on no address in the subnet:
+An earlier revision of this log claimed the ESP32-CAM was off the network. **That was wrong, and
+both halves of the mistake are worth recording.**
 
-```
-getent hosts esp32cam-643200.local || echo "MDNS_RESOLVE_FAILED"
-MDNS_RESOLVE_FAILED
-
-# /info probe against every host in 192.168.0.2-254: no reply from any address
-```
+The subnet sweep that "found nothing" launched 253 concurrent `curl` processes on the Pi with 2 s
+timeouts; the Pi could not service them and every probe timed out. That is a self-inflicted false
+negative, not evidence. A sequential probe with a 10 s timeout answers immediately:
 
 ```
-Dec 11 17:11:24 pi python3[323378]: [tcp @ 0x7f8c13f340] Failed to resolve hostname esp32cam-643200.local: Name or service not known
-Dec 11 17:11:24 pi python3[323378]: 2026-12-11 17:11:24 camera not reachable (http://esp32cam-643200.local:81/stream), retry in 8s
+curl -s -m 10 -i http://192.168.0.129/info
+HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: 80
+
+{"type":"esp32cam","id":"esp32cam-643200","ip":"192.168.0.129","stream_port":81}
+
+ping -c 2 -W 2 192.168.0.129
+2 packets transmitted, 2 received, 0% packet loss, time 1002ms
+rtt min/avg/max/mdev = 2.331/2.357/2.383/0.026 ms
 ```
 
-`CAM_SCAN=0` in `/etc/esp32cam-nvr.d/esp32cam-643200.env` disables the
-subnet-scan fallback, so the service cannot self-heal onto a new IP even when
-the camera returns. Powering the camera is a physical action for the owner;
-flipping `CAM_SCAN` to 1 is a config change that has not been made.
+The `frames: 0` reading was real but **transient** — it fell inside one of the recorder's mDNS
+flaps, not a dead camera. The recorder is recording normally:
+
+```
+curl -s http://127.0.0.1:8081/health
+{"frames": 18140, "last_frame_age_s": 0.0, "motion": false, "recording": true, "viewers": 1, "ai_posts": 0, "ai_source": "", "ai_labels": [], "ai_age_s": null}
+
+getent hosts esp32cam-643200.local
+192.168.0.129   esp32cam-643200.local
+
+ls -t /storage/cam/esp32cam-643200/segments | head -3
+cam_2026-12-11_18-20-01.ts
+cam_2026-12-11_18-10-01.ts
+cam_2026-12-11_18-00-01.ts
+```
+
+What *is* a genuine defect is the flap rate — the service restarted **421 times today**:
+
+```
+journalctl -u esp32cam-nvr@esp32cam-643200.service --since today | grep -c "Started esp32cam-nvr"
+421
+```
+
+Each flap costs ~90-100 s of recording while `esp32cam-643200.local` fails to resolve and the
+watchdog exits the process. `CAM_SCAN=0` in `/etc/esp32cam-nvr.d/esp32cam-643200.env` also disables
+the subnet-scan fallback, so the service cannot self-heal onto a new address. Pinning the camera's
+IP (or resolving the name in Python and handing ffmpeg a literal address) would remove the flapping;
+that change has not been made and is not part of this work.
+
+## The frame feed the board consumes
+
+```
+curl -s -m 10 "http://127.0.0.1:8081/small.jpg?w=320&h=240&q=60" -o /tmp/sm.jpg -w "http=%{http_code} bytes=%{size_download}\n"
+http=200 bytes=4503
+
+python3 -c 'import cv2; print("dims", cv2.imread("/tmp/sm.jpg").shape)'
+dims (240, 320, 3)
+```
+
+4503 bytes at exactly 320x240 — within the ~9 KB compressed-size ceiling the K210 JPEG decoder
+imposes, and the right dimensions for the model.
+
