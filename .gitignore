@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.cfg
+*.env.local
+*.bin
+*.jpg
+*.ts
+*.mkv

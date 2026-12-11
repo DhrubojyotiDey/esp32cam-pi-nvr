@@ -1,0 +1,16 @@
+[Unit]
+Description=ESP32-CAM NVR for %i (record, motion boxes, live view)
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=__MOUNT__
+
+[Service]
+User=__USER__
+EnvironmentFile=/etc/esp32cam-nvr.d/%i.env
+ExecStart=/usr/bin/python3 -u /opt/esp32cam-nvr/cam_nvr.py
+Restart=always
+RestartSec=5
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

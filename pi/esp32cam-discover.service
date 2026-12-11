@@ -1,0 +1,8 @@
+[Unit]
+Description=Find new ESP32-CAM boards and start a recorder for each
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/esp32cam-nvr/cam_discover.py
+Nice=10

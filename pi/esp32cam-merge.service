@@ -1,0 +1,10 @@
+[Unit]
+Description=Merge yesterday's ESP32-CAM segments into one 24h file
+RequiresMountsFor=__MOUNT__
+
+[Service]
+Type=oneshot
+User=__USER__
+ExecStart=/opt/esp32cam-nvr/merge_all.sh
+Nice=10
+IOSchedulingClass=idle

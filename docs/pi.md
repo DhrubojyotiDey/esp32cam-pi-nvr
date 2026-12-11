@@ -1,0 +1,40 @@
+# Raspberry Pi side
+
+## Requirements
+Debian/Raspberry Pi OS 64-bit, `ffmpeg`, `python3-opencv`, `python3-numpy` (installed by `install.sh`), a mounted data disk.
+Recording 1280x1024 at 8 fps with libx264 veryfast uses about 90% of one Pi 4 core. Two or three cameras will saturate the CPU.
+Options: `X264_PRESET=ultrafast`, `ENCODER=h264_v4l2m2m` (hardware encoder, bitrate `HW_BITRATE`), or lower `RECORD_FPS`.
+
+## Services
+| Unit | Role |
+|---|---|
+| `esp32cam-nvr@<id>.service` | Recorder and live view for one camera; reads `/etc/esp32cam-nvr.d/<id>.env` |
+| `esp32cam-discover.timer` / `.service` | Discovery every 2 minutes |
+| `esp32cam-merge.timer` / `.service` | 00:30 daily merge and retention |
+
+## Settings (env file keys)
+| Key | Default | Meaning |
+|---|---|---|
+| `CAM_ID`, `CAM_URL` | auto | Written by discovery. Use a URL with an IP to pin a camera |
+| `CAM_SCAN` | 1 | `0` disables the LAN scan fallback |
+| `STORAGE_DIR`, `REQUIRE_MOUNT` | `/mnt/hdd/cam`, `/mnt/hdd` | Output folder, and mount that must exist (empty disables) |
+| `RECORD_FPS`, `SEGMENT_SECONDS` | 8, 600 | Recording rate and segment length |
+| `ENCODER`, `X264_PRESET`, `X264_CRF`, `HW_BITRATE` | libx264, veryfast, 27, 2M | Encoder settings |
+| `TIMESTAMP` | 1 | Burn a timestamp into the recording |
+| `STREAM_PORT`, `STREAM_FPS`, `STREAM_QUALITY` | 8081, 8, 70 | Live view |
+| `STREAM_USER`, `STREAM_PASS` | empty | Optional login for the live view |
+| `DETECT_WIDTH`, `MOTION_SENS`, `MOTION_MIN_AREA_PCT`, `MOTION_HOLD`, `SNAPSHOT_EVERY` | 320, 32, 0.15, 3, 30 | Motion detection |
+| `WATCHDOG_SECONDS` | 90 | Restart a stalled stream |
+| `RETENTION_DAYS`, `SNAPSHOT_RETENTION_DAYS`, `MIN_FREE_GB` | 60, 30, 50 | Cleanup |
+
+Discovery (`cam_discover.py`) variables: `STORAGE_ROOT`, `RUN_USER`, `FIRST_PORT` (8082), `INFO_PORT` (80), `DRY_RUN=1` to print without writing.
+
+## Live-view endpoints
+`/` page, `/stream` annotated MJPEG, `/snapshot.jpg`, `/health` JSON, `/small.jpg?w=320&h=240&q=60` clean resized frame.
+
+## Troubleshooting
+- `recording: false` in `/health`: `journalctl -u esp32cam-nvr@<id> -n 50`.
+- "Failed to resolve hostname": mDNS flakiness; the recorder falls back to scanning for the camera ID.
+- Port refused after adding cameras: ports are assigned in order; check the `STREAM_PORT` in the camera's env file.
+- Nothing recorded and no error: `REQUIRE_MOUNT` points at an unmounted disk (by design).
+- Only edit a camera env file by hand if you also restart its unit; discovery never overwrites an existing file.
