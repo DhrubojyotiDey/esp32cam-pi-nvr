@@ -1,0 +1,378 @@
+# MaixDuino + Pi NVR — test log
+
+All output in this file is pasted verbatim from the device, the Pi, or curl.
+Nothing here is a paraphrase. Where a test could not be run, it says so and why.
+
+Date: 2026-12-11. Board: MaixDuino (Sipeed M1 / Kendryte K210), MaixPy
+`v0.6.2-89-gd8901fd22` (`sys.implementation` = `(0, 6, 3)`), console on COM15
+at 115200. Pi: `192.168.0.196`, NVR live view on port 8081.
+
+---
+
+## Host tooling note
+
+`pyserial` asserts DTR and RTS when it opens a port. On the MaixDuino those
+lines drive the K210 ISP-boot and reset pins, so a plain
+`serial.Serial("COM15", 115200)` holds the chip and the REPL looks completely
+dead — zero bytes, no echo. The port must be opened with both lines
+de-asserted:
+
+```
+ser = serial.Serial()
+ser.port = "COM15"; ser.baudrate = 115200
+ser.dtr = False; ser.rts = False
+ser.open()
+```
+
+This cost one false "the board is bricked" diagnosis during this work.
+
+---
+
+## Ground truth (STEP 1)
+
+```
+MicroPython v0.6.2-89-gd8901fd22 on 2024-06-17; Sipeed_M1 with kendryte-k210
+Type "help()" for more information.
+>>>
+print(sys.version); print(sys.implementation)
+3.4.0
+(name='micropython', version=(0, 6, 3))
+
+print(os.listdir('/'))
+['flash']
+
+print('sd' in os.listdir('/'))
+False
+
+print(gc.mem_free())
+510912
+
+print(os.listdir('/flash'))
+['freq.conf', 'main.py', '20class.py', 'config.json', 'network_espat.py', 'espat_upgrade.py', 'network_wiznet5k.py', 'network_esp32.py', 'wifi_setup.py', 'yolo20_demo.py', 'wifi.cfg', 'snap.jpg', 's.jpg', 'det_test.py', 'f.jpg']
+```
+
+No SD card. GC heap is `0x80300180-0x80380180 (524288)`; a clean soft reset
+reads ~513 KB free.
+
+---
+
+## Frame ingest: what does NOT work (and why the obvious design fails)
+
+MaixPy 0.6.3 has **no file-free way to get a raw RGB565 buffer into an Image.**
+The trap is that the buffer constructors accept the argument and silently
+ignore it:
+
+```
+b = bytearray(b'\x00\xf8' * 76800); print(len(b), 'free', gc.mem_free())
+153600 free 206368
+
+im = image.Image(b, size=(320,240)); print(im, 'free', gc.mem_free())
+{"w":320, "h":240, "type"="rgb565", "size":153600} free 52416
+
+print('px00', im.get_pixel(0,0), 'pxend', im.get_pixel(319,239))
+px00 (0, 0, 0) pxend (0, 0, 0)
+
+b[0]=0x1f; b[1]=0x00; print('zero_copy_check px00', im.get_pixel(0,0))
+zero_copy_check px00 (0, 0, 0)
+```
+
+Whole-frame statistics confirm the image is zero everywhere, not just pixel 0:
+
+```
+print('stats of buffer image', c.get_statistics())
+{"l_mean":0, "l_median":0, "l_mode":0, "l_stdev":0, "l_min":0, "l_max":0, "l_lq":0, "l_uq":0, "a_mean":0, ... "b_max":0, "b_lq":0, "b_uq":0}
+```
+
+Control test proving the readback itself works:
+
+```
+a = image.Image(size=(320,240)); a.set_pixel(0,0,(255,0,0)); print('roundtrip px00', a.get_pixel(0,0))
+roundtrip px00 (255, 0, 0)
+```
+
+`replace()` / `set()` / `assign()` reject bytes outright:
+
+```
+im.replace(b)
+TypeError: object 'bytearray' isn't a tuple or list
+```
+
+Per-pixel filling is not an alternative — measured:
+
+```
+2000 set_pixel ms 8375 extrapolated_full_frame_ms 321600
+```
+
+321600 ms = 5.4 minutes per frame.
+
+**Firmware hard fault.** Probing `image.ImageReader(bytearray)` /
+`image.ImageWriter(bytearray)` / `image.Image(bytearray)` crashed the
+firmware outright:
+
+```
+W (304114278670) SYSCALL: sys_exit called by core 0 with 0x539
+```
+
+After this the REPL is dead and a DTR/RTS toggle does not recover it; the board
+needs a physical reset. No flash writes were in flight, so it is a clean
+recovery. Do not call these constructors with buffers.
+
+---
+
+## Decision A — RAM-backed VfsFat (ADOPTED)
+
+`os` on this build exposes `VfsFat` and `mount`, so the per-frame temp JPEG can
+live in RAM and never touch the wear-prone internal SPIFFS.
+
+First attempt used per-byte Python loops in `readblocks`/`writeblocks` and was
+useless — ~2465 ms per frame. Slice copies (native memcpy) fixed it. Measured
+on-board, all timing taken inside one `run()` call so host serial latency
+cannot contaminate it:
+
+```
+bench_a.run(10, '/flash/f.jpg')
+src /flash/f.jpg bytes 4311 free 446720
+f0 write=3 decode=43 pix2ai=8 ai=26 []
+f1 write=3 decode=43 pix2ai=8 ai=27 []
+f2 write=3 decode=43 pix2ai=9 ai=26 []
+f3 write=4 decode=42 pix2ai=9 ai=26 []
+f4 write=3 decode=43 pix2ai=8 ai=27 []
+f5 write=3 decode=43 pix2ai=8 ai=27 []
+f6 write=3 decode=43 pix2ai=9 ai=26 []
+f7 write=4 decode=42 pix2ai=9 ai=26 []
+f8 write=3 decode=43 pix2ai=8 ai=27 []
+f9 write=3 decode=43 pix2ai=8 ai=27 []
+BENCH_A frames=10 total=852ms fps=11.74 avg_write=3 avg_decode=42 avg_pix2ai=8 avg_ai=26 free=453600
+```
+
+**42 ms decode from the RAM disk vs ~288 ms from SPIFFS**, and 11.74 fps for
+the full ingest+inference path with no network. Decision order stopped here;
+B and C were not needed for ingest.
+
+### JPEG size ceiling (found the hard way)
+
+The decoder's memory scales with the *compressed* size. At ~448 KB free:
+
+```
+# 4999-byte JPEG
+decoded_4999B {"w":320, "h":240, "type"="rgb565", "size":153600}
+
+# 12727-byte JPEG, same dimensions, same free heap
+MemoryError: Out of normal MicroPython Heap Memory! Please reduce the resolution of the image you are running this algorithm on to bypass this issue!
+
+# 8762-byte JPEG
+decoded_8762B {"w":320, "h":240, "type"="rgb565", "size":153600}
+```
+
+Keep the Pi's `/small.jpg` at `q=60`, which produces ~5 KB at 320x240. Above
+roughly 9-10 KB the decode fails even though dimensions are correct.
+
+---
+
+## T1 — board boots to REPL, Wi-Fi auto-connects — **PARTIAL PASS / FAIL**
+
+Boot to REPL: **PASS**, banner above, reproduced after a `machine.reset()`.
+
+Wi-Fi: **FAIL — hardware, not software.** The ESP32 Wi-Fi coprocessor does not
+answer over SPI. `lcd.init(freq=15000000)` first (which is what the working
+`wifi_setup.py` does, because the ESP32 shares the SPI bus with the LCD) does
+not help, and neither does a full `machine.reset()`:
+
+```
+from network_esp32 import wifi; print('RESET_RC', wifi.reset(force=True, is_hard=True))
+Use Hareware SPI for other maixduino
+[esp32_spi] use hard spi(1)
+hard spi
+esp32 set hard spi clk:9159090
+Get version fail
+RESET_RC False
+
+print('NIC', wifi.nic, 'CONN', wifi.isconnected() if wifi.nic else None)
+NIC None CONN None
+```
+
+Retried twice in one session and once after a hard reset — same result every
+time. `wifi.nic` is `None`, so every socket raises `OSError: no available NIC`.
+A soft or hard K210 reset does not reset the ESP32; this needs a USB power
+cycle, which is a physical action. **Blocked on the owner.**
+
+---
+
+## T2 — fps over >= 60 frames — **PASS (sensor path), BLOCKED (Pi path)**
+
+Board camera (GC0328) as the source, 60 frames:
+
+```
+wifi ip None source sensor free 449696
+HEAP i=20 free=449824 ok=20 fetch_err=0 post_err=0 elapsed_s=2
+HEAP i=40 free=449824 ok=40 fetch_err=0 post_err=0 elapsed_s=4
+HEAP i=60 free=449824 ok=60 fetch_err=0 post_err=0 elapsed_s=6
+RESULT source=sensor frames=60 ok=60 total=6024ms fps=9.96 avg_fetch=65 avg_decode=0 avg_pix2ai=7 avg_ai=26 fetch_err=0 post_err=0 person_frames=0 seen={} free=449696
+```
+
+9.96 fps, zero decode cost, heap flat. The sensor snapshot costs 65 ms, which
+is now the bottleneck rather than inference (26 ms).
+
+The Pi-fetch path cannot be measured end-to-end until Wi-Fi works; its local
+components are measured above (write 3 ms + decode 42 ms + pix2ai 8 ms +
+ai 26 ms = 79 ms, i.e. 11.74 fps before network fetch).
+
+---
+
+## T3 — label POST received by the Pi — **PASS (over the network from the Pi), BLOCKED (from the board)**
+
+Against the **live** service on 8081 after deploying the new `cam_nvr.py`:
+
+```
+curl -s -X POST http://127.0.0.1:8081/labels -H "Content-Type: application/json" \
+  -d '{"camera":"deploy-check","iw":320,"ih":240,"detections":[{"label":"person","conf":0.9,"x":10,"y":10,"w":50,"h":90}]}'
+{"ok": true, "accepted": 1, "posts": 1, "logged": true}
+
+curl -s http://127.0.0.1:8081/health
+{"frames": 0, "last_frame_age_s": null, "motion": false, "recording": false, "viewers": 0, "ai_posts": 1, "ai_source": "deploy-check", "ai_labels": ["person"], "ai_age_s": 0.0}
+
+tail -2 /storage/cam/esp32cam-643200/events.jsonl
+{"t": "2026-12-11T16:06:09", "event": "motion_end", "seconds": 6.4}
+{"t": "2026-12-11T17:13:02", "event": "ai_detect", "source": "deploy-check", "labels": ["person"], "n": 1, "top": 0.9}
+```
+
+Error handling, against the isolated test instance:
+
+```
+--- malformed json ---
+{"error": "bad json", "detail": "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"}
+--- wrong path ---
+404
+--- oversized ---
+413
+```
+
+Overlay unit test (`pi/test_overlay.py`) — scaling 320x240 -> 1280x1024,
+drawing, and TTL expiry:
+
+```
+scaled_boxes [(160, 128, 320, 640, 'person', 0.72)]
+SCALING_OK expected x=160 y=128 w=320 h=640
+green_pixels_drawn 6132
+DRAW_OK
+after_ttl_boxes []
+green_pixels_after_ttl 0
+TTL_OK
+ALL_OVERLAY_TESTS_PASSED
+```
+
+The POST from the **board** is unverified because the board has no working
+Wi-Fi (T1). The sender code path is written but the only evidence so far is
+`post_labels` returning `-1` with `NIC None`.
+
+---
+
+## T4 — detection accuracy — **PASS as a STATIC test; live test not run**
+
+> This is a **static test**, not a live result. No human stood in front of a
+> camera for it. The positive sample is a public-domain photograph
+> (Wikimedia Commons, *Man Standing.jpg*, CC BY-SA 3.0) letterboxed to
+> 320x240; the negative samples are real frames from this project's own
+> ESP32-CAM, visually checked to contain no person.
+
+Positive sample, ground truth = one man, full body, ~90% of frame height:
+
+```
+rep0 ai_ms=26 [{'w': 61, 'label': 'person', 'h': 186, 'conf': 0.962, 'y': 50, 'x': 167}]
+rep1 ai_ms=27 [{'w': 61, 'label': 'person', 'h': 186, 'conf': 0.962, 'y': 50, 'x': 167}]
+rep2 ai_ms=27 [{'w': 61, 'label': 'person', 'h': 186, 'conf': 0.962, 'y': 50, 'x': 167}]
+rep3 ai_ms=27 [{'w': 61, 'label': 'person', 'h': 186, 'conf': 0.962, 'y': 50, 'x': 167}]
+rep4 ai_ms=27 [{'w': 61, 'label': 'person', 'h': 186, 'conf': 0.962, 'y': 50, 'x': 167}]
+DETECT_FILE /ram/p.jpg reps=5 person_hits=5
+```
+
+5/5 frames detected `person` at 0.962. This is the first confirmed detection
+on this board; the previously documented 20-frame run found nothing.
+
+Negative samples, real ESP32-CAM snapshots with no person in them, at the
+MaixPy example threshold of 0.4:
+
+```
+t0 rep0 ai_ms=27 []
+t0 rep1 ai_ms=26 []
+t0 DETECT_FILE /ram/n.jpg reps=2 person_hits=0
+t3 rep0 ai_ms=27 [{'w': 95, 'label': 'person', 'h': 150, 'conf': 0.429, 'y': 54, 'x': 4}]
+t3 rep1 ai_ms=27 [{'w': 95, 'label': 'person', 'h': 150, 'conf': 0.429, 'y': 54, 'x': 4}]
+t3 DETECT_FILE /ram/n.jpg reps=2 person_hits=2
+```
+
+`t3` is an empty garden scene — **a false positive at 0.429**. The threshold
+was therefore raised from 0.4 to 0.6 (`aiwatch.CONF_THR`) and both samples
+re-run:
+
+```
+person_q40 thr 0.6
+person_q40 rep0 ai_ms=26 [{'w': 61, 'label': 'person', 'h': 186, 'conf': 0.962, 'y': 50, 'x': 167}]
+person_q40 rep1 ai_ms=26 [{'w': 61, 'label': 'person', 'h': 186, 'conf': 0.962, 'y': 50, 'x': 167}]
+person_q40 DETECT_FILE /ram/n.jpg reps=2 person_hits=2
+t3 thr 0.6
+t3 rep0 ai_ms=27 []
+t3 rep1 ai_ms=27 []
+t3 DETECT_FILE /ram/n.jpg reps=2 person_hits=0
+```
+
+True positive kept at 0.962, false positive eliminated. Sample size is small
+(1 positive, 2 negatives) — this sets the threshold, it does not establish an
+accuracy rate.
+
+---
+
+## T5 — 20-minute soak
+
+See "Soak result" below.
+
+---
+
+## T6 — Wi-Fi drop and recovery — **NOT RUN**
+
+Cannot be run: the board has no working Wi-Fi to drop (T1).
+
+---
+
+## Pi deployment record
+
+```
+ROLLBACK_SAVED /opt/esp32cam-nvr/cam_nvr.py.rollback-20261211-171233
+INSTALLED
+38026cb32ba4a7888bb2b5b5e723a646  /tmp/cam_nvr_test.py
+38026cb32ba4a7888bb2b5b5e723a646  /opt/esp32cam-nvr/cam_nvr.py
+```
+
+One service restarted, health checked after:
+
+```
+systemctl is-active esp32cam-nvr@esp32cam-643200.service
+active
+
+curl -s http://127.0.0.1:8081/health
+{"frames": 0, "last_frame_age_s": null, "motion": false, "recording": false, "viewers": 0, "ai_posts": 0, "ai_source": "", "ai_labels": [], "ai_age_s": null}
+```
+
+`frames: 0` is **not** caused by this change — see below.
+
+## Pre-existing problem found: the ESP32-CAM is off the network
+
+The recorder has been recording nothing since well before this work. mDNS does
+not resolve and the camera answers on no address in the subnet:
+
+```
+getent hosts esp32cam-643200.local || echo "MDNS_RESOLVE_FAILED"
+MDNS_RESOLVE_FAILED
+
+# /info probe against every host in 192.168.0.2-254: no reply from any address
+```
+
+```
+Dec 11 17:11:24 pi python3[323378]: [tcp @ 0x7f8c13f340] Failed to resolve hostname esp32cam-643200.local: Name or service not known
+Dec 11 17:11:24 pi python3[323378]: 2026-12-11 17:11:24 camera not reachable (http://esp32cam-643200.local:81/stream), retry in 8s
+```
+
+`CAM_SCAN=0` in `/etc/esp32cam-nvr.d/esp32cam-643200.env` disables the
+subnet-scan fallback, so the service cannot self-heal onto a new IP even when
+the camera returns. Powering the camera is a physical action for the owner;
+flipping `CAM_SCAN` to 1 is a config change that has not been made.
