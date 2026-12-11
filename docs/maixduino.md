@@ -107,6 +107,11 @@ dimensions raises `MemoryError`. Keep the Pi serving `q=60` (~5 KB at 320x240) a
   (`machine.reset()`); a soft reset did not clear it. Always close files. Frequent writes wear the flash — use the RAM disk.
 - Uploading a file over the REPL and then decoding in the same session can hit `MemoryError` from
   heap fragmentation; `gc.collect()` first, and upload one image per session.
+- **The KPU model must be released with `kpu.deinit()` when a run ends.** A soft reset clears
+  Python state but does *not* free the KPU allocation, so a leaked model makes the next
+  `kpu.load(0x500000)` fail with `load error:2006, ERR_NO_MEM: memory not enough` and only a hard
+  reset clears it. `aiwatch.run()` frees the task in a `finally` block for exactly this reason —
+  this bug killed a 20-minute soak run at startup.
 - If an old `boot.py` runs a demo that prints numbers forever, rename it so the board boots to a prompt.
 
 ## Known failure: the ESP32 Wi-Fi coprocessor is not responding

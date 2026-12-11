@@ -177,6 +177,22 @@ def _load_task():
     return _task
 
 
+def free_task():
+    """Release the KPU model.
+
+    Must be called when a run ends. A soft reset clears Python state but does
+    NOT free the KPU allocation, so leaking it makes the next kpu.load fail
+    with 'load error:2006, ERR_NO_MEM: memory not enough' until a hard reset.
+    """
+    global _task
+    if _task is not None:
+        try:
+            kpu.deinit(_task)
+        except Exception as e:
+            print('kpu deinit error:', e)
+        _task = None
+
+
 def _dets(code):
     items = []
     if code:
@@ -209,10 +225,11 @@ def detect_file(path, reps=1, verbose=True):
         im = None
         gc.collect()
     print('DETECT_FILE %s reps=%d person_hits=%d' % (path, reps, hits))
+    free_task()
     return items, hits
 
 
-def run(frames=60, source='pi', post=True, report_every=100, quiet=False):
+def _run(frames=60, source='pi', post=True, report_every=100, quiet=False):
     """Main loop. Prints one line per frame plus a RESULT summary."""
     ramdisk.mount()
     ip = wifi_up()
@@ -292,3 +309,18 @@ def run(frames=60, source='pi', post=True, report_every=100, quiet=False):
               fetch_err, post_err, person_frames, seen, gc.mem_free()))
     return {'ok': ok, 'fps': (ok * 1000.0 / total) if total else 0,
             'person_frames': person_frames, 'fetch_err': fetch_err, 'post_err': post_err}
+
+
+def run(frames=60, source='pi', post=True, report_every=100, quiet=False):
+    """Run the detector, always releasing the KPU model afterwards.
+
+    The model MUST be freed even on an exception or a KeyboardInterrupt, or the
+    next kpu.load fails with ERR_NO_MEM until the board is hard reset.
+    """
+    try:
+        return _run(frames=frames, source=source, post=post,
+                    report_every=report_every, quiet=quiet)
+    finally:
+        free_task()
+        gc.collect()
+        print('task freed, free=%d' % gc.mem_free())
