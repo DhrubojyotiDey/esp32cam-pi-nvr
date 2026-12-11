@@ -2,7 +2,7 @@
 import socket, time, gc, os, image
 import KPU as kpu
 
-PI = ("192.168.1.10", 8081)   # EDIT: your Pi IP and the camera live-view port
+PI = ("192.168.0.196", 8081)   # EDIT: your Pi IP and the camera live-view port
 URL = "/small.jpg?w=320&h=240&q=60"
 TMP = "/sd/f.jpg" if "sd" in os.listdir("/") else "/flash/f.jpg"
 CLASSES = ['aeroplane', 'bicycle', 'bird', 'boat', 'bottle', 'bus', 'car', 'cat', 'chair', 'cow', 'diningtable',
