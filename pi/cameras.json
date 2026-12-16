@@ -1,0 +1,21 @@
+{
+  "_comment": "Camera catalogue for the Pi NVR hub. This file ONLY annotates cameras that already exist as /etc/esp32cam-nvr.d/<id>.env workers; it cannot add or remove a camera, so a mistake here can never stop a recording. control_url is the board's own HTTP base where GET /ai lives.",
+  "cameras": [
+    {
+      "id": "esp32cam-643200",
+      "name": "ESP32-CAM 643200",
+      "board_type": "esp32cam",
+      "stream_url": "http://192.168.0.129:81/stream",
+      "control_url": "http://192.168.0.129",
+      "ai_enabled": false
+    },
+    {
+      "id": "maixduino-gc0328",
+      "name": "MaixDuino K210 (GC0328)",
+      "board_type": "maixduino",
+      "stream_url": "http://192.168.0.163/stream",
+      "control_url": "http://192.168.0.163",
+      "ai_enabled": true
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+[Unit]
+Description=Unified ESP32-CAM Pi NVR hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pi
+Environment=CONF_DIR=/etc/esp32cam-nvr.d
+Environment=HUB_DB=/var/lib/esp32cam-nvr/hub.sqlite3
+Environment=HUB_PORT=8080
+Environment=NANODET_MODEL=/opt/esp32cam-nvr/models/object_detection_nanodet_2022nov.onnx
+ExecStart=/usr/bin/python3 -u /opt/esp32cam-nvr/nvr_hub.py
+Restart=always
+RestartSec=3
+Nice=3
+
+[Install]
+WantedBy=multi-user.target
