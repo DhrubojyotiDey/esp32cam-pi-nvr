@@ -287,8 +287,12 @@ class Handler(BaseHTTPRequestHandler):
    cid=p.split("/")[4]
    if cid not in workers():return self.reply(404,{"error":"camera not found"})
    e=board_engine(cid); s=settings(cid)["engines"]
-   live=board_ai(cid) if meta(cid)["control_url"] else {"ok":False,"error":"no control_url in cameras.json"}
-   # k210 stays first for backward compatibility with existing callers
+   # NEVER contact the board from this handler by default. The MaixDuino polls
+   # this endpoint every ~5s with a ~1.5s budget to learn its own K210 toggle;
+   # a synchronous probe of an unreachable board added 1-2s here and made the
+   # board log "hub AI settings unavailable". Report the cached sync result and
+   # only probe when a human explicitly asks with ?probe=1.
+   live=board_ai(cid) if urllib.parse.parse_qs(u.query).get("probe",["0"])[0] in ("1","true") else None
    return self.reply(200,dict(s["k210"],engines=s,board_engine=e,
                               enabled=bool(s[e]["enabled"]) if e else None,
                               board=board_state(cid),board_live=live))
