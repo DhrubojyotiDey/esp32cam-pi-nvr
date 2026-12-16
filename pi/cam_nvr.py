@@ -2,7 +2,7 @@
 """ESP32-CAM NVR for a Raspberry Pi.
 
 This process is the ONLY client of the camera. It:
-  * records the clean stream (with a small timestamp) to H.264 .mkv segments on the HDD
+  * records timestamped H.264 segments on the HDD with current motion and AI overlays
   * runs motion detection and draws bounding boxes on a separate live stream
   * serves that live stream (MJPEG) to everyone else on the LAN
   * logs motion events + saves annotated snapshots
@@ -16,11 +16,13 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rw_timeout;15000000")
 
 import base64
 import concurrent.futures
+from collections import deque
 import ipaddress
 import socket
 import urllib.request
 from urllib.parse import urlparse, urlunparse
 import json
+import queue
 import signal
 import subprocess
 import sys
@@ -41,6 +43,8 @@ def _env(name, default, cast=str):
 
 
 CAM_URL = _env("CAM_URL", "http://192.168.1.50:81/stream")
+CAMERA_CONF_DIR = Path(_env("CAMERA_CONF_DIR", "/etc/esp32cam-nvr.d"))
+PUSH_MODE = _env("PUSH_MODE", 0, int) == 1
 STORAGE = Path(_env("STORAGE_DIR", "/mnt/hdd/cam"))
 REQUIRE_MOUNT = os.environ.get("REQUIRE_MOUNT", "/mnt/hdd")  # set to empty to disable the check
 RECORD_FPS = _env("RECORD_FPS", 8.0, float)
@@ -59,11 +63,18 @@ STREAM_PASS = _env("STREAM_PASS", "")
 
 DETECT_WIDTH = _env("DETECT_WIDTH", 320, int)
 MOTION_SENS = _env("MOTION_SENS", 32, int)            # MOG2 varThreshold, lower = more sensitive
+# Motion detection is pure Pi CPU: it decodes, runs MOG2 and draws red boxes on
+# every frame. Set MOTION_ENABLED=0 for a camera that does not need it (e.g. the
+# MaixDuino, whose K210 is reserved for high-resolution capture) to stop both the
+# CPU cost and the boxes being burned into the live view.
+MOTION_ENABLED = _env("MOTION_ENABLED", 1, int) == 1
 MOTION_MIN_AREA_PCT = _env("MOTION_MIN_AREA_PCT", 0.15, float)  # % of frame area
 MOTION_HOLD = _env("MOTION_HOLD", 3.0, float)         # seconds without motion before event ends
 SNAPSHOT_EVERY = _env("SNAPSHOT_EVERY", 30.0, float)  # while motion continues
 
 WATCHDOG_SECONDS = _env("WATCHDOG_SECONDS", 90, int)
+BIND_HOST = _env("BIND_HOST", "0.0.0.0")
+NANODET_MODEL = Path(_env("NANODET_MODEL", "/opt/esp32cam-nvr/models/object_detection_nanodet_2022nov.onnx"))
 
 
 def log(*a):
@@ -79,25 +90,42 @@ class Shared:
         self.boxes = []
         self.frames = 0
         self.last_frame_time = time.time()
+        self.frame_times = deque()
         self.cond = threading.Condition()
         self.jpeg = None
         self.jpeg_id = 0
         self.viewers = 0
         self.motion = False
         self.recording = False
-        # AI labels pushed in by an edge node (MaixDuino) via POST /labels.
-        # Stored in the detector's own coordinate space plus the size it used,
-        # so the live view can scale them to whatever the camera resolution is.
-        self.ai = []            # [{"label","conf","x","y","w","h"}] detector coords
-        self.ai_iw = 0
-        self.ai_ih = 0
-        self.ai_ts = 0.0        # when the last POST arrived
-        self.ai_source = ""
+        self.detections = {}
+        self.frame_ai_boxes = None
+        self.ai_config = {"engines": {}}
         self.ai_posts = 0
+        self.pi_inference_ms = None
+        self.pi_queue_wait_ms = None
+        self.pi_skipped = 0
+
+    def mark_frame(self, now):
+        self.frames += 1
+        self.last_frame_time = now
+        self.frame_times.append(now)
+        cutoff = now - 10.0
+        while self.frame_times and self.frame_times[0] < cutoff:
+            self.frame_times.popleft()
+
+    def capture_fps(self, now):
+        cutoff = now - 10.0
+        while self.frame_times and self.frame_times[0] < cutoff:
+            self.frame_times.popleft()
+        if len(self.frame_times) < 2 or now - self.frame_times[-1] > 3.0:
+            return 0.0
+        span = self.frame_times[-1] - self.frame_times[0]
+        return round((len(self.frame_times) - 1) / span, 1) if span > 0 else 0.0
 
 
 S = Shared()
 STOP = threading.Event()
+PUSH_FRAME_LOCK = threading.Lock()
 
 
 # ------------------------------------------------------------------ drawing
@@ -115,46 +143,56 @@ def stamp(img, text=None):
 AI_BOX_TTL = _env("AI_BOX_TTL", 5.0, float)   # seconds a pushed label stays on the live view
 
 
-def ai_boxes_for(frame):
-    """Current AI labels scaled from the detector's frame size to this frame.
+AI_BOX_TTL = _env("AI_BOX_TTL", 5.0, float)
+ENGINE_COLORS = {"k210": (0, 165, 255), "pi": (255, 255, 0), "esp32": (255, 0, 255)}
+ENGINE_TAGS = {"k210": "K210", "pi": "PI", "esp32": "ESP32"}
 
-    Returns [] once the newest POST is older than AI_BOX_TTL, so a detector
-    that stops sending does not leave boxes frozen on the live view.
-    """
+def store_detections(engine, items, iw, ih, inference_ms=0):
+    now = time.time()
     with S.lock:
-        if not S.ai or not S.ai_iw or not S.ai_ih:
-            return []
-        if time.time() - S.ai_ts > AI_BOX_TTL:
-            return []
-        items, iw, ih = list(S.ai), S.ai_iw, S.ai_ih
-    fh, fw = frame.shape[0], frame.shape[1]
-    sx, sy = fw / float(iw), fh / float(ih)
+        S.detections[engine] = {"items": list(items), "iw": iw, "ih": ih, "ts": now,
+                                "inference_ms": inference_ms}
+        S.ai_posts += 1
+    log_ai_event(engine, items)
+    with S.cond:
+        S.cond.notify_all()
+
+def ai_boxes_for(frame):
+    with S.lock:
+        results = dict(S.detections)
+        configs = dict(S.ai_config.get("engines", {}))
+    fh, fw = frame.shape[:2]
     out = []
-    for d in items:
-        out.append((int(d["x"] * sx), int(d["y"] * sy),
-                    int(d["w"] * sx), int(d["h"] * sy),
-                    d.get("label", "?"), float(d.get("conf", 0.0))))
+    for engine, result in results.items():
+        cfg = configs.get(engine, {})
+        if not cfg.get("overlay", True):
+            continue
+        if time.time() - result["ts"] > AI_BOX_TTL:
+            continue
+        sx, sy = fw / float(result["iw"]), fh / float(result["ih"])
+        for d in result["items"]:
+            out.append((int(d["x"]*sx), int(d["y"]*sy), int(d["w"]*sx), int(d["h"]*sy),
+                        d.get("label", "?"), float(d.get("conf", 0)), engine))
     return out
 
-
-def annotate(frame, boxes):
+def annotate(frame, boxes, add_ai=True, add_stamp=True, ai_snapshot=None):
     out = frame.copy()
     for x, y, w, h in boxes:
-        cv2.rectangle(out, (x, y), (x + w, y + h), (0, 0, 255), 2)
+        cv2.rectangle(out, (x, y), (x+w, y+h), (0, 0, 255), 2)
     if boxes:
-        cv2.putText(out, "MOTION", (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2, cv2.LINE_AA)
-    # AI labels from the edge node, drawn in green so they are distinct from
-    # the red motion boxes.
-    for x, y, w, h, label, conf in ai_boxes_for(frame):
-        cv2.rectangle(out, (x, y), (x + w, y + h), (0, 220, 0), 2)
-        text = "%s %.2f" % (label, conf)
-        (tw, th), base = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
-        ty = max(th + 4, y - 4)
-        cv2.rectangle(out, (x, ty - th - 4), (x + tw + 6, ty + base), (0, 0, 0), -1)
-        cv2.putText(out, text, (x + 3, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 220, 0), 2, cv2.LINE_AA)
-    stamp(out)
+        cv2.putText(out, "MOTION", (10, 28), cv2.FONT_HERSHEY_SIMPLEX, .9, (0, 0, 255), 2, cv2.LINE_AA)
+    if add_ai:
+        for x, y, w, h, label, conf, engine in (ai_snapshot if ai_snapshot is not None else ai_boxes_for(frame)):
+            color = ENGINE_COLORS.get(engine, (0, 220, 0))
+            cv2.rectangle(out, (x, y), (x+w, y+h), color, 2)
+            text = "%s %s %.2f" % (ENGINE_TAGS.get(engine, engine.upper()), label, conf)
+            (tw, th), base = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, .6, 2)
+            ty = max(th+4, y-4)
+            cv2.rectangle(out, (x, ty-th-4), (x+tw+6, ty+base), (0, 0, 0), -1)
+            cv2.putText(out, text, (x+3, ty), cv2.FONT_HERSHEY_SIMPLEX, .6, color, 2, cv2.LINE_AA)
+    if add_stamp:
+        stamp(out)
     return out
-
 
 def encode_jpeg(img, quality):
     ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
@@ -270,6 +308,81 @@ class Events:
         S.motion = self.active
 
 
+PUSH_MOTION = Motion()
+PUSH_EVENTS = Events()
+
+
+# ------------------------------------------------------------------ Pi CPU detector; maxsize=1 deliberately drops stale queued frames
+PI_INFER_LOCK = threading.Lock()
+
+class PiDetector:
+    def __init__(self):
+        self.q = queue.Queue(maxsize=1)
+        self.lock = threading.Lock()
+        self.enabled = False
+        self.confidence = .35
+        self.classes = []
+        self.skipped = 0
+        self.errors = 0
+        self.model = None
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def configure(self, settings):
+        cfg = settings.get("engines", {}).get("pi", {})
+        with self.lock:
+            self.enabled = bool(cfg.get("effective_enabled", cfg.get("enabled", False)))
+            self.confidence = max(0, min(1, float(cfg.get("confidence", .35))))
+            self.classes = list(cfg.get("classes", []))
+        if not self.enabled:
+            while True:
+                try: self.q.get_nowait()
+                except queue.Empty: break
+
+    def offer(self, frame):
+        with self.lock:
+            enabled = self.enabled
+        if not enabled: return
+        item = (frame.copy(), time.time())
+        try: self.q.put_nowait(item)
+        except queue.Full:
+            try: self.q.get_nowait()
+            except queue.Empty: pass
+            with self.lock: self.skipped += 1
+            try: self.q.put_nowait(item)
+            except queue.Full: pass
+
+    def run(self):
+        while not STOP.is_set():
+            try: frame, queued_at = self.q.get(timeout=.5)
+            except queue.Empty: continue
+            if not NANODET_MODEL.is_file():
+                with self.lock: self.errors += 1
+                time.sleep(1)
+                continue
+            try:
+                if self.model is None:
+                    from nanodet import NanoDet
+                    self.model = NanoDet(NANODET_MODEL)
+                with self.lock:
+                    conf, classes, skipped = self.confidence, list(self.classes), self.skipped
+                    self.skipped = 0
+                started = time.time()
+                with PI_INFER_LOCK:
+                    from nanodet import detect
+                    items = detect(self.model, frame, conf, classes)
+                ms = (time.time()-started)*1000
+                store_detections("pi", items, frame.shape[1], frame.shape[0], ms)
+                with S.lock:
+                    S.pi_inference_ms = ms
+                    S.pi_queue_wait_ms = max(0, (started-queued_at)*1000)
+                    S.pi_skipped += skipped
+            except Exception as e:
+                with self.lock: self.errors += 1
+                log("NanoDet inference failed:", e)
+                time.sleep(1)
+
+PI_AI = PiDetector()
+
 # ------------------------------------------------------------------ camera discovery
 # CAM_URL may use a name (esp32cam.local, resolved by mDNS) so no fixed IP is needed.
 # If the name stops resolving, scan the local subnet for a board that identifies itself.
@@ -326,11 +439,42 @@ def current_cam_url():
     return CAM_URL
 
 
+def camera_registry():
+    """Return only public camera IDs and ports from per-camera env files."""
+    items = {}
+    try:
+        for conf in CAMERA_CONF_DIR.glob("*.env"):
+            values = {}
+            try:
+                for line in conf.read_text(encoding="utf-8").splitlines():
+                    if not line or line.lstrip().startswith("#") or "=" not in line:
+                        continue
+                    key, value = line.split("=", 1)
+                    if key in ("CAM_ID", "STREAM_PORT", "PUSH_MODE"):
+                        values[key] = value.strip()
+            except OSError:
+                continue
+            if values.get("PUSH_MODE") == "1":
+                continue
+            camera = values.get("CAM_ID", conf.stem)
+            try:
+                port = int(values.get("STREAM_PORT", "0"))
+            except ValueError:
+                continue
+            if camera and 1 <= port <= 65535:
+                items[port] = camera
+    except OSError:
+        pass
+    if not PUSH_MODE and CAM_ID and 1 <= STREAM_PORT <= 65535:
+        items.setdefault(STREAM_PORT, CAM_ID)
+    return [{"camera": camera, "port": port} for port, camera in sorted(items.items())]
+
+
 def pair_camera(url):
     """Tell the camera who we are, so http://<camera-ip>/ redirects to this Pi's live view."""
     host = urlparse(url).hostname
     try:
-        with urllib.request.urlopen(f"http://{host}/pair?port={STREAM_PORT}", timeout=4) as r:
+        with urllib.request.urlopen(f"http://{host}/pair?port=8080", timeout=4) as r:
             log(f"paired with camera ({r.read(20).decode(errors='replace')})")
     except Exception as e:
         log(f"camera pairing skipped: {e}")
@@ -338,6 +482,11 @@ def pair_camera(url):
 
 # ------------------------------------------------------------------ capture (the only camera client)
 def capture_loop():
+    if PUSH_MODE:
+        log("push mode: waiting for MaixDuino JPEG frames")
+        while not STOP.wait(1):
+            pass
+        return
     motion = Motion()
     events = Events()
     last_pub = 0.0
@@ -359,12 +508,13 @@ def capture_loop():
             if not ok or frame is None:
                 break
             now = time.time()
-            boxes = motion.detect(frame)
+            boxes = motion.detect(frame) if MOTION_ENABLED else []
             events.update(frame, boxes, now)
             with S.lock:
                 S.raw, S.raw_ts, S.boxes = frame, now, boxes
-                S.frames += 1
-                S.last_frame_time = now
+                S.frame_ai_boxes = None
+                S.mark_frame(now)
+            PI_AI.offer(frame)
             if S.viewers > 0 and now - last_pub >= 1.0 / STREAM_FPS:
                 last_pub = now
                 jpg = encode_jpeg(annotate(frame, boxes), STREAM_QUALITY)
@@ -473,10 +623,10 @@ def writer_loop():
             continue
         warned = False
         with S.lock:
-            frame, ts = S.raw, S.raw_ts
+            frame, ts, boxes, ai_snapshot = S.raw, S.raw_ts, list(S.boxes), S.frame_ai_boxes
         if frame is None:
             continue
-        f = frame.copy()
+        f = annotate(frame, boxes, add_stamp=False, ai_snapshot=ai_snapshot)
         stale = time.time() - ts > 3
         if stale:
             cv2.putText(f, "NO SIGNAL", (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 0, 255), 3, cv2.LINE_AA)
@@ -527,16 +677,28 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/":
             self._send(200, "text/html", INDEX)
+        elif path == "/cameras":
+            self._send(200, "application/json", json.dumps(camera_registry()).encode())
         elif path == "/health":
             with S.lock:
                 age = round(time.time() - S.raw_ts, 1) if S.raw is not None else None
-                body = {"frames": S.frames, "last_frame_age_s": age, "motion": S.motion,
+                body = {"camera": CAM_ID, "stream_port": STREAM_PORT, "push_mode": PUSH_MODE,
+                        "frames": S.frames, "capture_fps": S.capture_fps(time.time()),
+                        "last_frame_age_s": age, "motion": S.motion,
                         "recording": S.recording, "viewers": S.viewers,
                         "ai_posts": S.ai_posts,
-                        "ai_source": S.ai_source,
-                        "ai_labels": [d.get("label") for d in S.ai],
-                        "ai_age_s": round(time.time() - S.ai_ts, 1) if S.ai_ts else None}
+                        "engines": {k: {"labels": [d.get("label") for d in v["items"]], "age_s": round(time.time()-v["ts"], 1)} for k,v in S.detections.items()},
+                        "pi_model_available": NANODET_MODEL.is_file(),
+                        "pi_inference_ms": getattr(S, "pi_inference_ms", None),
+                        "pi_queue_wait_ms": getattr(S, "pi_queue_wait_ms", None),
+                        "pi_skipped_frames": getattr(S, "pi_skipped", 0)}
             self._send(200, "application/json", json.dumps(body).encode())
+        elif path == "/settings":
+            self._camera_settings_get()
+        elif path == "/recordings":
+            self._recordings()
+        elif path.startswith("/recordings/"):
+            self._recording(path[len("/recordings/"):])
         elif path == "/snapshot.jpg":
             with S.lock:
                 frame, boxes = S.raw, list(S.boxes)
@@ -564,66 +726,160 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, "text/plain", b"not found")
 
-    MAX_POST = 8192          # a label payload is a few hundred bytes; cap it hard
+    MAX_POST = 8192
+    MAX_FRAME = 200 * 1024
     MAX_ITEMS = 32
 
-    def do_POST(self):
-        if not self._authed():
+    def _json_body(self, limit=8192):
+        try: n = int(self.headers.get("Content-Length", "0"))
+        except ValueError: n = 0
+        if n <= 0 or n > limit: raise ValueError("bad content-length")
+        msg = json.loads(self.rfile.read(n).decode("utf-8", "replace"))
+        if not isinstance(msg, dict): raise ValueError("expected JSON object")
+        return msg
+
+    def _post_frame(self):
+        with PUSH_FRAME_LOCK:
+            return self._post_frame_serialized()
+
+    def _post_frame_serialized(self):
+        if not PUSH_MODE:
+            self._send(404, "application/json", b'{"error":"frame upload disabled"}')
             return
-        path = self.path.split("?")[0]
-        if path != "/labels":
-            self._send(404, "text/plain", b"not found")
-            return
-        try:
-            n = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            n = 0
-        if n <= 0 or n > self.MAX_POST:
-            self._send(413, "application/json", b'{"error":"bad content-length"}')
-            return
+        try: n = int(self.headers.get("Content-Length", "0"))
+        except ValueError: n = 0
+        if n <= 0 or n > self.MAX_FRAME:
+            self._send(413, "application/json", b'{"error":"bad frame length"}'); return
+        k210_enabled = self.headers.get("X-K210-Enabled", "0") == "1"
+        frame_id = self.headers.get("X-Frame-Id", "")
+        k210_frame_id = self.headers.get("X-K210-Frame-Id", "")
+        if k210_enabled and (not frame_id or frame_id != k210_frame_id):
+            self._send(409, "application/json", b'{"error":"fresh K210 inference required"}'); return
         raw = self.rfile.read(n)
-        try:
-            msg = json.loads(raw.decode("utf-8", "replace"))
-        except (ValueError, UnicodeDecodeError) as e:
-            self._send(400, "application/json",
-                       json.dumps({"error": "bad json", "detail": str(e)}).encode())
-            return
-        if not isinstance(msg, dict):
-            self._send(400, "application/json", b'{"error":"expected a json object"}')
-            return
-
-        source = str(msg.get("camera") or msg.get("source") or "unknown")[:64]
-        iw = int(msg.get("iw") or DETECT_WIDTH)
-        ih = int(msg.get("ih") or 240)
-        iw = max(16, min(4096, iw))
-        ih = max(16, min(4096, ih))
-        items = []
-        for d in (msg.get("detections") or [])[:self.MAX_ITEMS]:
-            if not isinstance(d, dict):
-                continue
+        content_type = self.headers.get("Content-Type", "image/jpeg").split(";", 1)[0].strip().lower()
+        if content_type == "application/x-rgb565le":
             try:
-                items.append({"label": str(d.get("label", "?"))[:32],
-                              "conf": max(0.0, min(1.0, float(d.get("conf", 0.0)))),
-                              "x": int(d.get("x", 0)), "y": int(d.get("y", 0)),
-                              "w": max(1, int(d.get("w", 1))), "h": max(1, int(d.get("h", 1)))})
-            except (TypeError, ValueError):
-                continue
-
-        now = time.time()
+                iw = int(self.headers.get("X-Image-Width", "320"))
+                ih = int(self.headers.get("X-Image-Height", "240"))
+                if iw <= 0 or ih <= 0 or iw * ih * 2 != n:
+                    raise ValueError("RGB565 dimensions do not match the frame length")
+                packed = np.frombuffer(raw, dtype="<u2").reshape((ih, iw))
+                frame = np.empty((ih, iw, 3), dtype=np.uint8)
+                frame[:, :, 2] = ((packed >> 11) & 0x1F) * 255 // 31
+                frame[:, :, 1] = ((packed >> 5) & 0x3F) * 255 // 63
+                frame[:, :, 0] = (packed & 0x1F) * 255 // 31
+            except (ValueError, TypeError) as e:
+                self._send(400, "application/json", json.dumps({"error":str(e)}).encode()); return
+        else:
+            frame = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if frame is None:
+                self._send(400, "application/json", b'{"error":"invalid image"}'); return
+        try:
+            header = self.headers.get("X-Detections", "[]")
+            if len(header) > 4096: raise ValueError("detections header too large")
+            items = json.loads(header)
+            if not isinstance(items, list): raise ValueError("detections must be a list")
+            iw = max(16, min(4096, int(self.headers.get("X-Image-Width", 320))))
+            ih = max(16, min(4096, int(self.headers.get("X-Image-Height", 240))))
+        except (ValueError, TypeError) as e:
+            self._send(400, "application/json", json.dumps({"error": str(e)}).encode()); return
+        clean = []
+        for d in items[:self.MAX_ITEMS]:
+            if not isinstance(d, dict): continue
+            try: clean.append({"label":str(d.get("label","?"))[:32],"conf":max(0,min(1,float(d.get("conf",0)))),"x":int(d.get("x",0)),"y":int(d.get("y",0)),"w":max(1,int(d.get("w",1))),"h":max(1,int(d.get("h",1)))})
+            except (ValueError,TypeError): pass
+        now=time.time();boxes=PUSH_MOTION.detect(frame) if MOTION_ENABLED else []
+        fh,fw=frame.shape[:2];sx=fw/float(iw);sy=fh/float(ih)
+        ai_snapshot=[]
+        if k210_enabled:
+            for d in clean:
+                ai_snapshot.append((int(d["x"]*sx),int(d["y"]*sy),int(d["w"]*sx),int(d["h"]*sy),
+                                    d.get("label","?"),float(d.get("conf",0)),"k210"))
         with S.lock:
-            S.ai = items
-            S.ai_iw, S.ai_ih = iw, ih
-            S.ai_ts = now
-            S.ai_source = source
-            S.ai_posts += 1
-            posts = S.ai_posts
-        logged = log_ai_event(source, items) if items else False
-        # wake the stream so a new annotated frame goes out immediately
-        with S.cond:
-            S.cond.notify_all()
-        self._send(200, "application/json",
-                   json.dumps({"ok": True, "accepted": len(items), "posts": posts,
-                               "logged": logged}).encode())
+            S.raw,S.raw_ts,S.boxes=frame,now,boxes
+            S.frame_ai_boxes=ai_snapshot
+            S.mark_frame(now)
+            frames=S.frames
+        if MOTION_ENABLED: PUSH_EVENTS.update(frame,boxes,now)
+        inference_ms = max(0.0, float(self.headers.get("X-K210-Inference-Ms", "0")))
+        store_detections("k210", clean if k210_enabled else [], iw, ih, inference_ms)
+        jpg=encode_jpeg(annotate(frame,boxes,ai_snapshot=ai_snapshot),STREAM_QUALITY)
+        if jpg:
+            with S.cond:S.jpeg=jpg;S.jpeg_id+=1;S.cond.notify_all()
+        self._send(200,"application/json",json.dumps({"ok":True,"frames":frames,"detections":len(clean)}).encode())
+
+    def _camera_ip(self):
+        try:
+            u=urlparse(current_cam_url())
+            return u.hostname
+        except Exception:return None
+
+    def _camera_settings_get(self):
+        if PUSH_MODE:
+            self._send(404,"application/json",b'{"error":"push source has no ESP32 sensor"}');return
+        host=self._camera_ip()
+        try:
+            with urllib.request.urlopen("http://%s/settings"%host,timeout=2) as r:self._send(r.status,"application/json",r.read(4096))
+        except Exception as e:self._send(503,"application/json",json.dumps({"error":str(e)}).encode())
+
+    def _camera_settings_set(self):
+        if PUSH_MODE:
+            self._send(400,"application/json",b'{"error":"push source has no ESP32 sensor"}');return
+        try:
+            msg=self._json_body(); allowed={"framesize","quality","fps","brightness","contrast","sharpness","hmirror","vflip"}
+            values={k:msg[k] for k in allowed if k in msg}
+            q=urllib.parse.urlencode(values);host=self._camera_ip()
+            with urllib.request.urlopen("http://%s/settings?%s"%(host,q),timeout=4) as r:self._send(r.status,"application/json",r.read(4096))
+        except Exception as e:self._send(502,"application/json",json.dumps({"ok":False,"error":str(e)}).encode())
+
+    def _recordings(self):
+        STORAGE.mkdir(parents=True,exist_ok=True)
+        files=sorted(STORAGE.rglob("*.mkv"),key=lambda p:p.stat().st_mtime,reverse=True)[:100]
+        rows=[]
+        for f in files:
+            try:rows.append({"name":str(f.relative_to(STORAGE)).replace("\\\\","/"),"size":f.stat().st_size,"modified":datetime.fromtimestamp(f.stat().st_mtime).isoformat(timespec="seconds"),"url":"/recordings/"+urllib.parse.quote(str(f.relative_to(STORAGE)).replace("\\\\","/"))})
+            except OSError:pass
+        self._send(200,"application/json",json.dumps(rows).encode())
+
+    def _recording(self,name):
+        name=urllib.parse.unquote(name)
+        path=(STORAGE/name).resolve()
+        if not str(path).startswith(str(STORAGE.resolve())+os.sep) or not path.is_file():
+            self._send(404,"text/plain",b"recording not found");return
+        self.send_response(200);self.send_header("Content-Type","video/x-matroska");self.send_header("Content-Length",str(path.stat().st_size));self.send_header("Cache-Control","no-store");self.end_headers()
+        try:
+            with path.open("rb") as f:
+                while True:
+                    part=f.read(65536)
+                    if not part:break
+                    self.wfile.write(part)
+        except (BrokenPipeError,ConnectionResetError,OSError):pass
+
+    def do_POST(self):
+        if not self._authed():return
+        path=self.path.split("?")[0]
+        if path=="/frame.jpg":return self._post_frame()
+        if path=="/ai":
+            try:
+                msg=self._json_body();S.ai_config=msg;PI_AI.configure(msg);self._send(200,"application/json",b'{"ok":true}')
+            except Exception as e:self._send(400,"application/json",json.dumps({"error":str(e)}).encode())
+            return
+        if path=="/settings":return self._camera_settings_set()
+        if path not in ("/labels","/detections"):
+            self._send(404,"text/plain",b"not found");return
+        try:
+            msg=self._json_body(self.MAX_POST)
+            engine="k210" if path=="/labels" else str(msg.get("engine","k210"))
+            if engine not in ("k210","pi","esp32"):raise ValueError("invalid engine")
+            iw=max(16,min(4096,int(msg.get("iw",320))));ih=max(16,min(4096,int(msg.get("ih",240))))
+            items=[]
+            for d in (msg.get("detections") or [])[:self.MAX_ITEMS]:
+                if not isinstance(d,dict):continue
+                try:items.append({"label":str(d.get("label","?"))[:32],"conf":max(0,min(1,float(d.get("conf",0)))),"x":int(d.get("x",0)),"y":int(d.get("y",0)),"w":max(1,int(d.get("w",1))),"h":max(1,int(d.get("h",1)))})
+                except (ValueError,TypeError):pass
+            store_detections(engine,items,iw,ih,float(msg.get("inference_ms",0)))
+            self._send(200,"application/json",json.dumps({"ok":True,"engine":engine,"accepted":len(items)}).encode())
+        except Exception as e:self._send(400,"application/json",json.dumps({"error":str(e)}).encode())
 
     def _stream(self):
         self.send_response(200)
@@ -653,6 +909,8 @@ class Handler(BaseHTTPRequestHandler):
 # ------------------------------------------------------------------ main
 def watchdog():
     while not STOP.wait(10):
+        if PUSH_MODE and S.frames == 0:
+            continue
         if time.time() - S.last_frame_time > WATCHDOG_SECONDS:
             log(f"no frames for {WATCHDOG_SECONDS}s, exiting so systemd restarts me")
             REC.shutdown()
@@ -672,7 +930,7 @@ def main():
     log(f"camera: {CAM_URL}  storage: {STORAGE}  live view: http://<pi-ip>:{STREAM_PORT}/")
     for fn in (capture_loop, writer_loop, watchdog):
         threading.Thread(target=fn, daemon=True).start()
-    srv = ThreadingHTTPServer(("0.0.0.0", STREAM_PORT), Handler)
+    srv = ThreadingHTTPServer((BIND_HOST, STREAM_PORT), Handler)
     srv.daemon_threads = True
     srv.serve_forever()
 
