@@ -35,8 +35,8 @@ MAIX_ID="maixduino-gc0328"
 SENSOR_JPEG="/ram/maix.jpg"
 MAX_JPEG=60000
 MAX_RAW_FRAME=200*1024
-LOCAL_PUBLISH_WIDTH=640
-LOCAL_PUBLISH_HEIGHT=480
+LOCAL_PUBLISH_WIDTH=320
+LOCAL_PUBLISH_HEIGHT=240
 LOCAL_SENSOR_RETRY_MS=5000
 local_sensor_unavailable=False
 local_sensor_retry_at=0
@@ -225,7 +225,7 @@ def ensure_local_sensor():
   else:
    sensor_mod.reset()
   local_sensor_stage='pixel format';sensor_mod.set_pixformat(sensor_mod.RGB565)
-  local_sensor_stage='frame size';sensor_mod.set_framesize(sensor_mod.VGA)
+  local_sensor_stage='frame size';sensor_mod.set_framesize(sensor_mod.QVGA)
   local_sensor_stage='camera run';sensor_mod.run(1)
   local_sensor_stage='skip frames';sensor_mod.skip_frames(2)
   local_sensor_ready=True
@@ -285,10 +285,11 @@ def process_local_camera(post_to_pi=True):
   status=("LOCAL #%d | K210 %dms | %.1f fps"%(local_frames,inference_ms,fps)
           if k210_enabled else "LOCAL #%d | K210 OFF | %.1f fps"%(local_frames,fps))
   jpeg_bytes=0;jpeg_ms=0;post_ms=0
-  local_sensor_stage="LCD preview %d"%i
-  lcd_t0=time.ticks_ms()
-  aiwatch.ui_show(im,show_items,status)
-  lcd_ms=time.ticks_diff(time.ticks_ms(),lcd_t0)
+  # LCD preview is deliberately NOT done here. aiwatch.ui_show() draws the
+  # status text and boxes INTO the frame buffer, and the JPEG below is
+  # encoded from that same buffer, so previewing first burned the debug
+  # overlay into the footage sent to the Pi. Preview happens after encode.
+  lcd_ms=0
   if post_to_pi or LOCAL_BENCHMARK_ENCODE_ONLY or LOCAL_BENCHMARK_RAW_ONLY:
    # Exercise JPEG compression with resident KPU model in encode-only mode.
    # Production streaming frees it only when this experiment is disabled.
@@ -312,6 +313,10 @@ def process_local_camera(post_to_pi=True):
      im.save(SENSOR_JPEG,quality=quality)
      jpeg_bytes=os.stat(SENSOR_JPEG)[6]
     jpeg_ms=time.ticks_diff(time.ticks_ms(),jpeg_t0)
+  local_sensor_stage="LCD preview %d"%i
+  lcd_t0=time.ticks_ms()
+  aiwatch.ui_show(im,show_items,status)
+  lcd_ms=time.ticks_diff(time.ticks_ms(),lcd_t0)
   if not post_to_pi:
    rc=0
   elif LOCAL_BENCHMARK_RAW_ONLY:
