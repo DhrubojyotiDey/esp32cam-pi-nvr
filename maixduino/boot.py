@@ -45,6 +45,7 @@ remote_stage='idle'
 LOCAL_BATCH=1
 REMOTE_POLL_INTERVAL_MS=1000
 last_remote_poll_at=None
+GC0328_AEC_TARGET=0x30  # auto-exposure luminance target; lower = darker, fewer blown highlights
 LOCAL_JPEG_QUALITY=80
 LOCAL_MIN_JPEG_QUALITY=55
 local_dets=[]
@@ -226,6 +227,18 @@ def ensure_local_sensor():
    sensor_mod.reset()
   local_sensor_stage='pixel format';sensor_mod.set_pixformat(sensor_mod.RGB565)
   local_sensor_stage='frame size';sensor_mod.set_framesize(sensor_mod.QVGA)
+  # Backlight fix. This scene has a bright light source, and at the GC0328's
+  # default AEC luminance target (reg 0xd3 = 0x40) ~28%% of every frame was
+  # clipped to pure white, i.e. that data was gone before it ever reached the
+  # Pi. MaixPy's set_brightness/set_auto_exposure/set_auto_gain are all no-ops
+  # on this sensor (measured: identical histograms), so the AEC target has to
+  # be written directly. Measured blown-out pixels: 0x40 -> 27.6%%,
+  # 0x30 -> 2.0%%, 0x24 -> 0.0%%. Leave auto whitebal ON; disabling it was worse.
+  local_sensor_stage='AEC target'
+  try:
+   sensor_mod.__write_reg(0xfe,0x00);sensor_mod.__write_reg(0xd3,GC0328_AEC_TARGET)
+  except Exception as exc:
+   aiwatch.ui_log('LOCAL AEC target write failed',exc)
   local_sensor_stage='camera run';sensor_mod.run(1)
   local_sensor_stage='skip frames';sensor_mod.skip_frames(2)
   local_sensor_ready=True
