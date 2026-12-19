@@ -37,14 +37,20 @@ class T(unittest.TestCase):
             self.assertFalse(d.observe("cam1", P(0.9), b"\xff\xd8x"))
             c.t += 0.5; self.assertFalse(d.observe("cam1", P(0.9), b"\xff\xd8x"))
             c.t += 0.5; self.assertTrue(d.observe("cam1", json.dumps(P(0.9)), b"\xff\xd8x"))
-            self.assertTrue(wait_for(lambda: len(sent) == 1))
-            self.assertIsNone(sent[0][2])  # default: photo stays on the Pi
+            self.assertTrue(wait_for(lambda: len(d.recent()) == 1))
+            self.assertEqual(sent, [])  # no NTFY_URL: nothing leaves the Pi
+            a = d.recent()[0]
+            self.assertEqual((a["id"], a["camera"], a["conf"]), (1, "cam1", 0.9))
+            self.assertIsNotNone(d.photo_path("cam1", a["photo"]))
+            self.assertEqual(d.recent(since=1), [])
+            self.assertIsNone(d.photo_path("cam1", "../doorbell.env"))
+            self.assertIsNone(d.photo_path("other", a["photo"]))
             self.assertTrue(wait_for(lambda: os.path.exists(os.path.join(tmp, "cam1", "events.jsonl"))))
             self.assertTrue(os.listdir(os.path.join(tmp, "cam1", "doorbell")))
 
     def test_attach_photo_opt_in(self):
         with tempfile.TemporaryDirectory() as tmp:
-            d, sent = make(tmp, "CONFIRM_FRAMES=1\nATTACH_PHOTO=1\nLIVE_URL=http://pi.lan:8091/\n")
+            d, sent = make(tmp, "CONFIRM_FRAMES=1\nNTFY_URL=http://x/t\nATTACH_PHOTO=1\nLIVE_URL=http://pi.lan:8091/\n")
             self.assertTrue(d.observe("cam1", P(0.9), b"\xff\xd8x"))
             self.assertTrue(wait_for(lambda: len(sent) == 1))
             self.assertEqual(sent[0][2], b"\xff\xd8x")
@@ -88,7 +94,7 @@ class T(unittest.TestCase):
     def test_sender_failure_is_recorded(self):
         with tempfile.TemporaryDirectory() as tmp:
             def boom(*a): raise OSError("network down")
-            c = Clock(); d, _ = make(tmp, "CONFIRM_FRAMES=1\n", sender=boom, clock=c)
+            c = Clock(); d, _ = make(tmp, "CONFIRM_FRAMES=1\nNTFY_URL=http://x/t\n", sender=boom, clock=c)
             self.assertTrue(d.observe("cam1", P(0.9)))
             self.assertTrue(wait_for(lambda: d.status()["send_errors"] == 1))
             self.assertIn("network down", d.status()["last_error"])
@@ -124,7 +130,7 @@ class T(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             d = doorbell.Doorbell(os.path.join(tmp, "missing.env"))
             with self.assertRaises(RuntimeError): d.send_ntfy("t", "m")
-            self.assertFalse(d.status()["configured"])
+            self.assertFalse(d.status()["push_configured"])
 
 
 if __name__ == "__main__":

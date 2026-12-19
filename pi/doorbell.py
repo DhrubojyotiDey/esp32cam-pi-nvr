@@ -8,11 +8,12 @@ frames inside CONFIRM_WINDOW_S seconds before an alert is sent, so a single
 false detection never pages anyone. After an alert the camera stays quiet for
 COOLDOWN_S seconds: one alert per visitor, not one per frame.
 
-Alerts go to a phone through ntfy (free; can be self-hosted on the Pi). The
-owner's rule is that the doorbell feed goes to the Pi only, so by default the
-alert carries text only and the photo stays on the Pi (ATTACH_PHOTO=0). Point
-NTFY_URL at a self-hosted ntfy on the Pi before turning ATTACH_PHOTO on.
-Nothing is sent at all unless NTFY_URL is set.
+Alerts are shown as notifications on the Pi's streaming page: the page polls
+recent() through the hub, and the photo is served from the Pi. The owner's rule
+is that the doorbell feed stays on the Pi, so nothing leaves the LAN by default.
+
+Optional, off unless NTFY_URL is set: also push a text-only alert through ntfy
+(ATTACH_PHOTO=1 adds the photo; only use that with a self-hosted ntfy on the Pi).
 
 Config: /etc/esp32cam-nvr.d/doorbell.env (KEY=VALUE lines), re-read when it
 changes. Keep the ntfy topic out of git: anyone who knows it can read alerts.
@@ -95,6 +96,8 @@ class Doorbell:
         self.lock = threading.Lock()
         self.hits = {}         # camera -> deque of timestamps with a confirmed-enough person
         self.last_alert = {}   # camera -> time of last alert
+        self.alerts = deque(maxlen=50)  # newest last: dicts for the page
+        self.next_id = 1
         self.stats = {"frames": 0, "person_frames": 0, "alerts": 0, "send_errors": 0,
                       "last_alert": None, "last_error": None}
         self._mtime = None
@@ -197,21 +200,43 @@ class Doorbell:
         live = self.cfg.get("LIVE_URL", "").strip()
         if live:
             msg += " - live view: " + live
-        attach = photo if self.cfg.get("ATTACH_PHOTO", "0").strip() == "1" else None
-        ok, err = False, None
-        try:
-            ok = bool(self.sender(title, msg, attach))
-        except Exception as e:  # noqa: BLE001
-            err = str(e)[:200]
         with self.lock:
+            rec = {"id": self.next_id, "t": datetime.fromtimestamp(now).isoformat(timespec="seconds"),
+                   "camera": cid, "conf": round(conf, 3), "title": title, "message": msg,
+                   "photo": path.name if path else None}
+            self.next_id += 1
+            self.alerts.append(rec)
             self.stats["alerts"] += 1
-            self.stats["last_alert"] = datetime.fromtimestamp(now).isoformat(timespec="seconds")
+            self.stats["last_alert"] = rec["t"]
+        ok, err = None, None
+        if self.cfg.get("NTFY_URL", "").strip():
+            attach = photo if self.cfg.get("ATTACH_PHOTO", "0").strip() == "1" else None
+            try:
+                ok = bool(self.sender(title, msg, attach))
+            except Exception as e:  # noqa: BLE001
+                ok, err = False, str(e)[:200]
             if not ok:
-                self.stats["send_errors"] += 1
-                self.stats["last_error"] = err or "not sent"
+                with self.lock:
+                    self.stats["send_errors"] += 1
+                    self.stats["last_error"] = err or "not sent"
         self._event(cid, {"conf": round(conf, 3), "photo": str(path) if path else None,
-                          "sent": ok, "error": err})
-        _log("alert", cid, "conf=%.2f" % conf, "sent" if ok else "NOT sent", err or "")
+                          "pushed": ok, "error": err})
+        _log("alert", cid, "conf=%.2f" % conf, "photo=%s" % (path.name if path else None),
+             "" if ok is None else ("pushed" if ok else "push FAILED " + (err or "")))
+
+    def recent(self, since=0, cid=None):
+        """Alerts with id > since (newest last), for the streaming page."""
+        with self.lock:
+            return [a for a in self.alerts if a["id"] > since and (cid is None or a["camera"] == cid)]
+
+    def photo_path(self, cid, name):
+        """Safe path of a saved alert photo, or None."""
+        if cid not in self.cameras() or not name or "/" in name or "\\" in name or name.startswith("."):
+            return None
+        if not (name.startswith("person_") and name.endswith(".jpg")):
+            return None
+        p = Path(self.cfg.get("SNAP_ROOT", DEFAULTS["SNAP_ROOT"])) / cid / "doorbell" / name
+        return p if p.is_file() else None
 
     def send_ntfy(self, title, message, photo=None):
         url = self.cfg.get("NTFY_URL", "").strip()
@@ -239,7 +264,7 @@ class Doorbell:
     def status(self):
         with self.lock:
             s = dict(self.stats)
-        s["configured"] = bool(self.cfg.get("NTFY_URL"))
+        s["push_configured"] = bool(self.cfg.get("NTFY_URL"))
         s["cameras"] = sorted(self.cameras())
         s["attach_photo"] = self.cfg.get("ATTACH_PHOTO", "0").strip() == "1"
         s["min_conf"] = self._f("MIN_CONF")
