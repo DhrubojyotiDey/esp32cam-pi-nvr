@@ -8,8 +8,11 @@ frames inside CONFIRM_WINDOW_S seconds before an alert is sent, so a single
 false detection never pages anyone. After an alert the camera stays quiet for
 COOLDOWN_S seconds: one alert per visitor, not one per frame.
 
-Alerts go to a phone through ntfy (https://ntfy.sh, free; can be self-hosted).
-The photo is attached. Nothing is sent unless NTFY_URL is set.
+Alerts go to a phone through ntfy (free; can be self-hosted on the Pi). The
+owner's rule is that the doorbell feed goes to the Pi only, so by default the
+alert carries text only and the photo stays on the Pi (ATTACH_PHOTO=0). Point
+NTFY_URL at a self-hosted ntfy on the Pi before turning ATTACH_PHOTO on.
+Nothing is sent at all unless NTFY_URL is set.
 
 Config: /etc/esp32cam-nvr.d/doorbell.env (KEY=VALUE lines), re-read when it
 changes. Keep the ntfy topic out of git: anyone who knows it can read alerts.
@@ -17,6 +20,8 @@ changes. Keep the ntfy topic out of git: anyone who knows it can read alerts.
   DOORBELL_CAMERAS=maixduino-gc0328   comma-separated camera ids
   NTFY_URL=https://ntfy.sh/<long-random-topic>
   NTFY_TOKEN=                         optional access token (self-hosted ntfy)
+  ATTACH_PHOTO=0                      1 = attach the frame to the alert
+  LIVE_URL=                           optional LAN link added to the alert text
   MIN_CONF=0.6                        YOLO person confidence threshold
   CONFIRM_FRAMES=3
   CONFIRM_WINDOW_S=3
@@ -37,6 +42,8 @@ DEFAULTS = {
     "DOORBELL_CAMERAS": "maixduino-gc0328",
     "NTFY_URL": "",
     "NTFY_TOKEN": "",
+    "ATTACH_PHOTO": "0",
+    "LIVE_URL": "",
     "MIN_CONF": "0.6",
     "CONFIRM_FRAMES": "3",
     "CONFIRM_WINDOW_S": "3",
@@ -187,9 +194,13 @@ class Doorbell:
         when = datetime.fromtimestamp(now).strftime("%H:%M:%S")
         title = "Person at the door"
         msg = "%s saw a person at %s (confidence %.2f)" % (cid, when, conf)
+        live = self.cfg.get("LIVE_URL", "").strip()
+        if live:
+            msg += " - live view: " + live
+        attach = photo if self.cfg.get("ATTACH_PHOTO", "0").strip() == "1" else None
         ok, err = False, None
         try:
-            ok = bool(self.sender(title, msg, photo))
+            ok = bool(self.sender(title, msg, attach))
         except Exception as e:  # noqa: BLE001
             err = str(e)[:200]
         with self.lock:
@@ -230,6 +241,7 @@ class Doorbell:
             s = dict(self.stats)
         s["configured"] = bool(self.cfg.get("NTFY_URL"))
         s["cameras"] = sorted(self.cameras())
+        s["attach_photo"] = self.cfg.get("ATTACH_PHOTO", "0").strip() == "1"
         s["min_conf"] = self._f("MIN_CONF")
         s["confirm_frames"] = int(self._f("CONFIRM_FRAMES"))
         s["confirm_window_s"] = self._f("CONFIRM_WINDOW_S")

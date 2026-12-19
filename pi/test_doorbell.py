@@ -38,9 +38,17 @@ class T(unittest.TestCase):
             c.t += 0.5; self.assertFalse(d.observe("cam1", P(0.9), b"\xff\xd8x"))
             c.t += 0.5; self.assertTrue(d.observe("cam1", json.dumps(P(0.9)), b"\xff\xd8x"))
             self.assertTrue(wait_for(lambda: len(sent) == 1))
-            self.assertEqual(sent[0][2], b"\xff\xd8x")
+            self.assertIsNone(sent[0][2])  # default: photo stays on the Pi
             self.assertTrue(wait_for(lambda: os.path.exists(os.path.join(tmp, "cam1", "events.jsonl"))))
             self.assertTrue(os.listdir(os.path.join(tmp, "cam1", "doorbell")))
+
+    def test_attach_photo_opt_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, sent = make(tmp, "CONFIRM_FRAMES=1\nATTACH_PHOTO=1\nLIVE_URL=http://pi.lan:8091/\n")
+            self.assertTrue(d.observe("cam1", P(0.9), b"\xff\xd8x"))
+            self.assertTrue(wait_for(lambda: len(sent) == 1))
+            self.assertEqual(sent[0][2], b"\xff\xd8x")
+            self.assertIn("http://pi.lan:8091/", sent[0][1])
 
     def test_low_conf_and_other_labels_ignored(self):
         with tempfile.TemporaryDirectory() as tmp:
