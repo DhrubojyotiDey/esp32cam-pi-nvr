@@ -7,6 +7,8 @@
 //         processor cores. Default 640x480.
 //   * Streams to ONE client, the Pi:   http://<camera-ip>:81/stream
 //   * Detects motion on the board and reports it to the Pi page as "motion" boxes.
+//   * Night mode: black and white with more light gain, switched on when the picture gets dark.
+//     To see in full darkness the room also needs an 850 nm infrared lamp (the board has none).
 //   * Keeps the addresses the Pi uses: /info  /pair  /snap  /settings  /ai  (port 80)
 //     and sends browsers that open http://<camera-ip>/ to the Pi page.
 //   Person detection is not included: Espressif's person models do not run on this older chip.
@@ -34,12 +36,18 @@
 #include <math.h>
 #include <lwip/sockets.h>
 #include <lwip/inet.h>
+#include <lwip/api.h>
+#include <lwip/tcp.h>
+#include <lwip/tcpip.h>
+extern "C" {
+#include <lwip/priv/sockets_priv.h>
+}
 #include "esp_http_server.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 
 // ---------------- SETTINGS ----------------
-#define FW_VERSION        "motion-1"
+#define FW_VERSION        "motion-2"
 #define AP_SSID           "ESP32CAM-Setup"
 
 // Defaults. The Pi page (Camera settings) can change them later; the board remembers those changes.
@@ -47,6 +55,10 @@
 #define RAW_CAM_SIZE      "VGA"   // cameras without JPEG: QVGA CIF VGA SVGA (bigger = slower)
 #define DEFAULT_QUALITY   10      // 10 = best and largest, 63 = worst
 #define DEFAULT_FPS       25      // upper limit; the real rate depends on camera and Wi-Fi
+
+// Packets of video that may be on their way to the Pi at once. The Arduino core allows only 4, which held the
+// stream at about 380 KB/s. More = faster, but each needs about 3 KB of memory. 4-14.
+#define DEFAULT_SEND_PACKETS 12
 
 #define MOTION_CHECKS_PER_S  5
 #define MOTION_THRESHOLD     14   // brightness change (0-255) that counts. Lower = more sensitive
@@ -75,6 +87,8 @@
 #define PCLK_GPIO_NUM  22
 #define FLASH_LED_GPIO  4
 
+#define SLOT_HEADROOM 128              // room in front of each picture for its HTTP part header
+
 #pragma GCC optimize("O2")
 
 // ======================= types (kept first: the Arduino IDE generates prototypes) =======================
@@ -84,7 +98,7 @@ struct MBox  { int16_t x, y, w, h; int cells; };       // in grid cells
 struct Slot  { uint8_t* buf; size_t len; uint32_t seq; int refs; bool writing; };
 struct EncJob { const uint8_t* yuv; int w, h, row0, row1; uint8_t* out; size_t cap; size_t len; uint32_t us; };
 struct SizeName { const char* name; framesize_t fs; uint16_t w, h; };
-struct CamSettings { char size[8]; int quality, fps, brightness, contrast, sharpness, hmirror, vflip; };
+struct CamSettings { char size[8]; int quality, fps, brightness, contrast, sharpness, hmirror, vflip, packets, night; };
 
 //==ENCODER-BEGIN==
 // ======================= JPEG encoder for YUYV frames =======================
@@ -401,6 +415,7 @@ static MBox              g_box[MAX_BOXES];
 static int               g_boxes = 0;
 static uint32_t          g_motion_events = 0, g_posts_ok = 0, g_posts_bad = 0;
 static volatile uint32_t g_motion_us = 0, g_encode_us = 0, g_capture_n = 0, g_sent_n = 0;
+static volatile int      g_packets = 0;       // packets in flight allowed on the current stream
 static volatile uint32_t g_last_len = 0, g_dropped = 0;
 static float             g_fps_cam = 0, g_fps_sent = 0;
 
@@ -433,6 +448,8 @@ static void load_settings() {
   g_set.sharpness  = p.getInt("sh", 0);
   g_set.hmirror    = p.getInt("hm", 0);
   g_set.vflip      = p.getInt("vf", 0);
+  g_set.packets    = constrain(p.getInt("pk", DEFAULT_SEND_PACKETS), 4, 14);
+  g_set.night      = constrain(p.getInt("nt", 0), 0, 2);
   g_ai_on          = p.getBool("ai", true);
   p.end();
 }
@@ -444,20 +461,72 @@ static void save_settings() {
   p.putInt("br", g_set.brightness);  p.putInt("ct", g_set.contrast);
   p.putInt("sh", g_set.sharpness);   p.putInt("hm", g_set.hmirror);
   p.putInt("vf", g_set.vflip);       p.putBool("ai", g_ai_on);
+  p.putInt("pk", g_set.packets);     p.putInt("nt", g_set.night);
   p.end();
 }
 
 // ======================= camera =======================
+static SemaphoreHandle_t g_sensor_lock;       // one task at a time talks to the camera's registers
+static bool g_night = false;                  // night mode active now
+static int  g_day_ceiling = 0;                // the driver's own gain limit, restored in the morning
+static int  g_gain = 0, g_light = 0, g_colour = 0;   // sensor gain (16 = 1x), brightness, colourfulness of the picture
+
+static bool has_gain_reg(sensor_t* s) { return s->id.PID == OV3660_PID || s->id.PID == OV5640_PID; }
+
 static void apply_sensor_settings() {
   sensor_t* s = esp_camera_sensor_get();
   if (!s) return;
+  xSemaphoreTake(g_sensor_lock, portMAX_DELAY);
   s->set_hmirror(s, g_set.hmirror);
   s->set_vflip(s, g_set.vflip);
-  if (g_raw) return;                 // the modules without JPEG have no such controls in Espressif's driver
-  s->set_quality(s, g_set.quality);
-  s->set_brightness(s, g_set.brightness);
-  s->set_contrast(s, g_set.contrast);
-  s->set_sharpness(s, g_set.sharpness);
+  if (!g_raw) {                      // the modules without JPEG have no such controls in Espressif's driver
+    // Base values for the OV3660, as tuned on the S3 board with the same module.
+    const bool ov3660 = s->id.PID == OV3660_PID;
+    s->set_quality(s, g_set.quality);
+    s->set_brightness(s, g_set.brightness);
+    s->set_contrast(s, g_set.contrast + (ov3660 ? 1 : 0));
+    s->set_sharpness(s, g_set.sharpness);
+    if (ov3660) {
+      s->set_saturation(s, 2);
+      s->set_ae_level(s, g_night ? 0 : -2);
+    }
+    s->set_special_effect(s, g_night ? 2 : 0);       // 2 = black and white
+    s->set_aec2(s, g_night);                         // longer exposure in the dark
+    if (has_gain_reg(s)) {
+      if (!g_day_ceiling) g_day_ceiling = s->get_reg(s, 0x3A18, 0xFFFF) & 0x3FF;
+      const int c = g_night ? 0x3FF : g_day_ceiling;
+      s->set_reg(s, 0x3A18, 0xFF, c >> 8);
+      s->set_reg(s, 0x3A19, 0xFF, c & 0xFF);
+    }
+  }
+  xSemaphoreGive(g_sensor_lock);
+}
+
+// Called a few times per second with the brightness of the picture. Automatic: dark = the camera is at its
+// gain limit and the picture is still dark; day = it needs little gain again.
+static void night_check(int light) {
+  static uint32_t since = 0, last = 0;
+  sensor_t* s = esp_camera_sensor_get();
+  if (!s || millis() - last < 1000) return;
+  last = millis();
+  g_light = light;
+  bool want = g_night;
+  if (has_gain_reg(s)) {
+    xSemaphoreTake(g_sensor_lock, portMAX_DELAY);
+    g_gain = s->get_reg(s, 0x350A, 0xFFFF) & 0x3FF;
+    xSemaphoreGive(g_sensor_lock);
+    if (!g_night && g_day_ceiling && g_gain >= g_day_ceiling * 9 / 10 && light < 40) want = true;
+    if (g_night && g_gain < g_day_ceiling / 4 && light > 60) want = false;
+  }
+  if (g_set.night) want = g_set.night == 1;
+  if (want == g_night) { since = 0; return; }
+  if (!since) since = millis() | 1;
+  if (!g_set.night && millis() - since < 10000) return;    // must hold for 10 s
+  since = 0;
+  g_night = want;
+  Serial.printf("night mode %s\n", want ? "on" : "off");
+  apply_sensor_settings();
+  motion_reset();                    // the change of picture is not motion
 }
 
 static esp_err_t camera_start(bool raw, uint32_t xclk_hz, const SizeName* size) {
@@ -675,7 +744,8 @@ static void motion_jpeg_task(void*) {
   uint32_t seq = 0;
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(1000 / MOTION_CHECKS_PER_S));
-    if (!g_ai_on || !rgb) continue;
+    if (!rgb) continue;
+    if (!g_ai_on) vTaskDelay(pdMS_TO_TICKS(1000));   // still watch the light for night mode
     int k = slot_take(seq);
     if (k < 0) continue;
     seq = g_slot[k].seq;
@@ -690,8 +760,13 @@ static void motion_jpeg_task(void*) {
     slot_release(k);
     if (!ok || o.width < GW || o.height < GH) continue;
     motion_grid(rgb, o.width, o.height, 3, 1, grid);
-    motion_feed(grid);
+    if (g_ai_on) motion_feed(grid);
     g_motion_us = esp_timer_get_time() - t;
+    uint32_t light = 0, colour = 0, px = 0;
+    for (int i = 0; i < GN; i++) light += grid[i];
+    for (size_t i = 0; i < (size_t)o.width * o.height * 3; i += 24, px++) colour += abs(rgb[i] - rgb[i + 1]) + abs(rgb[i + 2] - rgb[i + 1]);
+    g_colour = colour / px;
+    night_check(light / GN);
   }
 }
 
@@ -742,8 +817,9 @@ static bool start_pipeline() {
   if (g_slot_cap < 24000) g_slot_cap = 24000;
   for (Slot& s : g_slot) {
     s = {};
-    s.buf = (uint8_t*)heap_caps_malloc(g_slot_cap, MALLOC_CAP_SPIRAM);
-    if (!s.buf) { Serial.println("not enough PSRAM for the picture buffers"); return false; }
+    s.buf = (uint8_t*)heap_caps_malloc(SLOT_HEADROOM + g_slot_cap, MALLOC_CAP_SPIRAM);
+    if (s.buf) s.buf += SLOT_HEADROOM;
+    else { Serial.println("not enough PSRAM for the picture buffers"); return false; }
   }
   if (g_raw) {
     g_part = (uint8_t*)heap_caps_malloc(g_slot_cap / 2, MALLOC_CAP_SPIRAM);
@@ -799,41 +875,73 @@ static esp_err_t send_forbidden(httpd_req_t* req) {
 }
 
 // ======================= camera stream (port 81) =======================
+// Lets this connection keep more than the core's 4 packets in flight. `now` is the current allowance in packets.
+static int set_send_packets(int fd, int now, int want) {
+  if (want > now && heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 45000) return now;     // keep memory for Wi-Fi
+  LOCK_TCPIP_CORE();
+  struct lwip_sock* sk = lwip_socket_dbg_get_socket(fd);
+  struct tcp_pcb* pcb = (sk && sk->conn && NETCONNTYPE_GROUP(netconn_type(sk->conn)) == NETCONN_TCP) ? sk->conn->pcb.tcp : NULL;
+  int diff = (want - now) * TCP_MSS;
+  if (pcb && (diff > 0 || pcb->snd_buf > -diff)) { pcb->snd_buf += diff; now = want; }
+  UNLOCK_TCPIP_CORE();
+  return now;
+}
+
+static bool send_all(int fd, const uint8_t* p, size_t n) {
+  while (n) {
+    int k = send(fd, p, n, 0);                       // waits at most 5 s (set by the HTTP server)
+    if (k <= 0) return false;
+    p += k; n -= k;
+  }
+  return true;
+}
+
 static esp_err_t stream_handler(httpd_req_t* req) {
   if (!from_pi(req)) return send_to_pi_page(req);
   if (g_streaming) {  // only one consumer allowed
     httpd_resp_set_status(req, "503 Service Unavailable");
     return httpd_resp_send(req, "busy: one client only", HTTPD_RESP_USE_STRLEN);
   }
-  int one = 1, fd = httpd_req_to_sockfd(req);
-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-  httpd_resp_set_type(req, "multipart/x-mixed-replace;boundary=frame");
-  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  // Written straight to the socket, one block per picture: the server's chunked sending makes many small packets.
+  static const char HEAD[] = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace;boundary=frame\r\n"
+                             "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
+  const int fd = httpd_req_to_sockfd(req);
+  int packets = TCP_SND_BUF / TCP_MSS;
+  bool ok = send_all(fd, (const uint8_t*)HEAD, sizeof(HEAD) - 1);
   g_streaming = true;
   Serial.println("stream: client connected");
 
   uint32_t seq = 0; int empty = 0;
-  esp_err_t res = ESP_OK;
-  while (res == ESP_OK) {
+  while (ok) {
+    if (packets != g_set.packets) packets = set_send_packets(fd, packets, g_set.packets);
+    g_packets = packets;
     int k = slot_take(seq);
     if (k < 0) {
       if (xSemaphoreTake(g_new_frame, pdMS_TO_TICKS(1000)) != pdTRUE && ++empty >= 10) {
-        Serial.println("stream: no pictures for 10 s, closing"); res = ESP_FAIL;
+        Serial.println("stream: no pictures for 10 s, closing"); ok = false;
       }
       continue;
     }
     empty = 0;
     seq = g_slot[k].seq;
-    char part[96];
-    size_t hl = snprintf(part, sizeof(part), "\r\n--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n", (unsigned)g_slot[k].len);
-    res = httpd_resp_send_chunk(req, part, hl);
-    if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char*)g_slot[k].buf, g_slot[k].len);
+    char part[SLOT_HEADROOM];
+    const size_t hl = snprintf(part, sizeof(part), "\r\n--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n", (unsigned)g_slot[k].len);
+    uint8_t* p = g_slot[k].buf - hl;                 // the header goes directly in front of the picture
+    memcpy(p, part, hl);
+    const size_t n = hl + g_slot[k].len, tail = n % TCP_MSS;
+    // Full packets for the body, then push out the rest at once.
+    int nodelay = 0;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    ok = send_all(fd, p, n - tail);
+    nodelay = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    if (ok && tail) ok = send_all(fd, p + n - tail, tail);
     slot_release(k);
-    if (res == ESP_OK) g_sent_n = g_sent_n + 1;
+    if (ok) g_sent_n = g_sent_n + 1;
   }
   g_streaming = false;
-  Serial.printf("stream: ended (0x%x)\n", (unsigned)res);
-  return res;
+  Serial.println("stream: ended");
+  return ESP_FAIL;                                   // tells the server to close this connection
 }
 
 static esp_err_t snap_handler(httpd_req_t* req) {
@@ -916,11 +1024,12 @@ static esp_err_t info_handler(httpd_req_t* req) {
 }
 
 static String status_json() {
-  String j; j.reserve(700);
+  String j; j.reserve(900);
   j = "{\"id\":\"" + g_host + "\",\"fw\":\"" FW_VERSION "\",\"sensor\":\"" + g_sensor + "\",\"camera_makes_jpeg\":" + (g_raw ? "false" : "true") +
       ",\"width\":" + g_w + ",\"height\":" + g_h + ",\"fps_camera\":" + String(g_fps_cam, 1) + ",\"fps_sent\":" + String(g_fps_sent, 1) +
       ",\"jpeg_kb\":" + String(g_last_len / 1024.0f, 1) + ",\"encode_ms\":" + String(g_encode_us / 1000.0f, 1) +
-      ",\"dropped\":" + g_dropped + ",\"motion_enabled\":" + (g_ai_on ? "true" : "false") + ",\"motion\":" + (g_motion ? "true" : "false") +
+      ",\"send_packets\":" + g_packets + ",\"night\":" + (g_night ? "true" : "false") + ",\"gain\":" + g_gain + ",\"gain_limit\":" + g_day_ceiling +
+      ",\"light\":" + g_light + ",\"colour\":" + g_colour + ",\"dropped\":" + g_dropped + ",\"motion_enabled\":" + (g_ai_on ? "true" : "false") + ",\"motion\":" + (g_motion ? "true" : "false") +
       ",\"motion_events\":" + g_motion_events + ",\"motion_ms\":" + String(g_motion_us / 1000.0f, 1) +
       ",\"reports_ok\":" + g_posts_ok + ",\"reports_failed\":" + g_posts_bad +
       ",\"rssi\":" + WiFi.RSSI() + ",\"free_heap\":" + ESP.getFreeHeap() + ",\"min_heap\":" + ESP.getMinFreeHeap() +
@@ -967,6 +1076,8 @@ static esp_err_t settings_handler(httpd_req_t* req) {
     }
     changed |= query_int(q, "quality", 10, 63, &g_set.quality);
     changed |= query_int(q, "fps", 1, 30, &g_set.fps);
+    changed |= query_int(q, "packets", 4, 14, &g_set.packets);
+    changed |= query_int(q, "night", 0, 2, &g_set.night);          // 0 automatic, 1 on, 2 off
     changed |= query_int(q, "brightness", -2, 2, &g_set.brightness);
     changed |= query_int(q, "contrast", -2, 2, &g_set.contrast);
     changed |= query_int(q, "sharpness", -2, 2, &g_set.sharpness);
@@ -977,7 +1088,7 @@ static esp_err_t settings_handler(httpd_req_t* req) {
     if (restart) g_restart_at = (millis() + 1000) | 1;
   }
   String j = String("{\"ok\":true,\"sensor\":\"") + g_sensor + "\",\"framesize\":\"" + (restart ? g_set.size : g_size) +
-             "\",\"quality\":" + g_set.quality + ",\"fps\":" + g_set.fps + ",\"brightness\":" + g_set.brightness +
+             "\",\"quality\":" + g_set.quality + ",\"fps\":" + g_set.fps + ",\"packets\":" + g_set.packets + ",\"night\":" + g_set.night + ",\"brightness\":" + g_set.brightness +
              ",\"contrast\":" + g_set.contrast + ",\"sharpness\":" + g_set.sharpness + ",\"hmirror\":" + g_set.hmirror +
              ",\"vflip\":" + g_set.vflip + ",\"restarting\":" + (restart ? "true" : "false") + "}";
   return send_json(req, j);
@@ -1301,6 +1412,7 @@ void setup() {
     delay(15000);
     ESP.restart();
   }
+  g_sensor_lock = xSemaphoreCreateMutex();
   load_settings();
   if (!init_camera()) {
     Serial.println("camera init failed");
