@@ -30,3 +30,13 @@ The HTTP servers are single-task. While the Pi holds the stream, extra requests 
 - If the ESP32 menu has no upload speed option, use *ESP32 Wrover Module* at 115200; with esptool, `--before no_reset` works with manual boot mode.
 - Camera init error `0x106 not supported`: re-seat the ribbon. Camera init OK but no frames: the diagnostic prints pin activity;
   `VSYNC=0` with PCLK and HREF active means a bad VSYNC connection (the ribbon contact). Re-seating fixed it on the author's board.
+
+## Motion firmware (`firmware/esp32cam_motion/esp32cam_motion.ino`)
+A replacement sketch that works with whichever camera module is fitted. Status 2026-12-25: compiles for AI Thinker ESP32-CAM
+on Arduino-ESP32 3.3.12; its JPEG encoder and motion code were tested on a PC; not yet run on a board.
+
+- OV2640/OV3660/OV5640: camera JPEG, default XGA. Modules without JPEG (GC2145 and others): YUV capture, JPEG made on both cores, default VGA, at most SVGA.
+- Motion detection on a 40x30 grid, about 5 checks/s. Reports go to `POST /api/v1/detections` on the paired Pi (`engine: esp32`, `label: motion`).
+- Same `/info`, `/pair`, `/snap`, `:81/stream`, plus `/settings` and `/ai` (used by the hub) and `/status` (fps, encode time, memory, Wi-Fi level).
+- After pairing, only the Pi can change `/settings` and `/ai`. A new resolution restarts the board.
+- Serial: `i` status, `f` forget Wi-Fi and pairing, `d` default picture settings.
