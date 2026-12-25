@@ -34,7 +34,7 @@ The HTTP servers are single-task. While the Pi holds the stream, extra requests 
 ## Motion firmware (`firmware/esp32cam_motion/esp32cam_motion.ino`)
 A replacement sketch that works with whichever camera module is fitted. `motion-1` ran on the owner's board on 2026-12-25
 (OV3660, 1024x768, 25 fps at the camera, 7-10 fps at the Pi: sending was limited to about 380 KB/s).
-`motion-2` compiles but has not run on a board yet. It adds:
+`motion-2` ran there the same evening: 11-12 fps at the Pi (about 530 KB/s), 5 minutes without a restart. The automatic night switch is not tested yet. It adds:
 - More packets in flight on the stream connection (`/settings?packets=4..14`, default 12; the Arduino core's fixed limit is 4) and one block per picture.
 - Night mode (`/settings?night=0|1|2` = automatic, on, off): black and white, longer exposure, higher gain limit. Full darkness needs an 850 nm lamp.
 - OV3660 colour values from the S3 board (saturation 2, contrast +1, exposure level -2).
