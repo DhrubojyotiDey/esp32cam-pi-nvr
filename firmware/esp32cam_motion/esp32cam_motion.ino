@@ -47,7 +47,7 @@ extern "C" {
 #include "esp_heap_caps.h"
 
 // ---------------- SETTINGS ----------------
-#define FW_VERSION        "motion-2"
+#define FW_VERSION        "motion-3"
 #define AP_SSID           "ESP32CAM-Setup"
 
 // Defaults. The Pi page (Camera settings) can change them later; the board remembers those changes.
@@ -59,6 +59,11 @@ extern "C" {
 // Packets of video that may be on their way to the Pi at once. The Arduino core allows only 4, which held the
 // stream at about 380 KB/s. More = faster, but each needs about 3 KB of memory. 4-14.
 #define DEFAULT_SEND_PACKETS 12
+
+// Wi-Fi lost while running: wait 1 s, 2 s, 4 s, then 5 s between retries. After 60 s the board restarts.
+#define WIFI_RETRY_FIRST_MS  1000
+#define WIFI_RETRY_MAX_MS    5000
+#define WIFI_IP_WAIT_MS      10000 // joined, but no address from the router yet: give it this long before retrying
 
 #define MOTION_CHECKS_PER_S  5
 #define MOTION_THRESHOLD     14   // brightness change (0-255) that counts. Lower = more sensitive
@@ -1394,6 +1399,25 @@ static bool try_saved_wifi(uint32_t timeout_ms) {
   return true;
 }
 
+//==RETRY-BEGIN==
+// Decides when to retry. linked = joined to the router (perhaps still waiting for an address).
+static bool wifi_retry_due(uint32_t now, bool online, bool linked) {
+  static uint32_t wait = 0, last = 0, link_since = 0;
+  if (online) { wait = 0; link_since = 0; return false; }
+  if (!wait) { wait = WIFI_RETRY_FIRST_MS; last = now; }
+  if (!linked) link_since = 0;
+  else {
+    if (!link_since) link_since = now | 1;
+    if ((int32_t)(now - link_since) < WIFI_IP_WAIT_MS) return false;    // a retry now would cut the attempt off
+  }
+  if (now - last < wait) return false;
+  last = now;
+  link_since = 0;
+  wait = wait * 2 > WIFI_RETRY_MAX_MS ? WIFI_RETRY_MAX_MS : wait * 2;
+  return true;
+}
+//==RETRY-END==
+
 static void print_status() {
   Serial.printf("%s %s %dx%d | camera %.1f fps, sent %.1f fps, %.0f KB, encode %.0f ms | motion %s, %.0f ms | Wi-Fi %d dBm | heap %u (min %u)\n",
                 g_host.c_str(), g_sensor, g_w, g_h, g_fps_cam, g_fps_sent, g_last_len / 1024.0f, g_encode_us / 1000.0f,
@@ -1458,15 +1482,16 @@ void loop() {
     return;
   }
 
-  static uint32_t down_since = 0, last = 0, cam0 = 0, sent0 = 0, retry = 0;
+  static uint32_t down_since = 0, last = 0, cam0 = 0, sent0 = 0;
   uint32_t now = millis();
-  if (WiFi.status() != WL_CONNECTED) {
-    if (!down_since) { down_since = now | 1; retry = now; }
-    if (now - down_since > 60000) ESP.restart();
-    if (now - retry > 10000) { retry = now; WiFi.reconnect(); }
-  } else {
-    down_since = 0;
+  const bool online = WiFi.status() == WL_CONNECTED;
+  if (wifi_retry_due(now, online, WiFi.STA.connected())) {
+    Serial.println("Wi-Fi lost, retrying");
+    WiFi.reconnect();                // does nothing if an attempt is already running
   }
+  if (online) down_since = 0;
+  else if (!down_since) down_since = now | 1;
+  else if ((int32_t)(now - down_since) > 60000) ESP.restart();
   if (now - last >= 10000) {
     uint32_t cam = g_capture_n, sent = g_sent_n;
     g_fps_cam  = (cam - cam0) * 1000.0f / (now - last);

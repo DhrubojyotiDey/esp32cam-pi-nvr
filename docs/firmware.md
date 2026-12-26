@@ -41,6 +41,7 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 
 - OV2640/OV3660/OV5640: camera JPEG, default XGA. Modules without JPEG (GC2145 and others): YUV capture, JPEG made on both cores, default VGA, at most SVGA.
 - Motion detection on a 40x30 grid, about 5 checks/s. Reports go to `POST /api/v1/detections` on the paired Pi (`engine: esp32`, `label: motion`).
+- `motion-3` (compiled, not yet run on a board): when Wi-Fi drops, retries after 1, 2 and 4 s, then every 5 s, but gives a joined network 10 s to hand out an address. The restart after 60 s offline is unchanged.
 - Same `/info`, `/pair`, `/snap`, `:81/stream`, plus `/settings` and `/ai` (used by the hub) and `/status` (fps, encode time, memory, Wi-Fi level).
 - After pairing, only the Pi can change `/settings` and `/ai`. A new resolution restarts the board.
 - Serial: `i` status, `f` forget Wi-Fi and pairing, `d` default picture settings.
