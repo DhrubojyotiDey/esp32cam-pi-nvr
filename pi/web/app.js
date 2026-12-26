@@ -15,7 +15,7 @@ const PRESETS = [["Normal", {}], ["Dark", { brightness: -50, contrast: 50 }], ["
   ["Cinematic", { contrast: 50, saturation: -50, warmth: 50 }], ["Mono", { saturation: -100 }]];
 const LOOK = ["brightness", "contrast", "saturation", "warmth", "tint"];
 
-let cams = [], sys = {}, open = null, tab = "picture", failed = 0, dev = store.get("dev", false);
+let loaded = false, cams = [], sys = {}, open = null, tab = "picture", failed = 0, dev = store.get("dev", false);
 const pending = {};            // values just moved by the user, so a status poll can't pull a slider back
 
 async function api(url, body) {
@@ -55,7 +55,7 @@ function drawGrid() {
       e = document.createElement("article"); e.className = "card"; e.dataset.id = c.id;
       e.innerHTML = `<img alt=""><div class="dead" hidden><strong>Camera is offline</strong><span></span></div><div class="fade"></div><button class="open"></button><div class="tags"></div>
         <div class="meta"><div><h2></h2><p></p></div><button class="pill"><i data-i="moon"></i>Night</button></div>`;
-      drawIcons(e); g.append(e);
+      drawIcons(e); g.insertBefore(e, $("#btn-add"));
       $(".open", e).onclick = () => location.hash = c.id;
       $(".pill", e).onclick = () => toggleNight(cam(c.id));
     }
@@ -69,9 +69,9 @@ function drawGrid() {
     const n = $(".pill", e); n.setAttribute("aria-pressed", val(c, "night") === "on");
     $(".tags", e).innerHTML = (c.online ? `<span class="tag live">Live</span>` : `<span class="tag">Offline</span>`) + (c.recording ? `<span class="tag recording">Rec</span>` : "") + (c.online && c.motion ? `<span class="tag move">Motion</span>` : "");
   });
-  if (!cams.length && !failed) g.innerHTML = ""; 
+  $("#btn-add").hidden = !loaded; $("#welcome").hidden = !loaded || cams.length > 0; $("#btn-alerts").hidden = loaded && !cams.length; g.classList.toggle("empty", !cams.length);
   const on = cams.filter(c => c.online).length;
-  $("#summary").textContent = failed > 1 ? "The Pi is not answering. Trying again…" : !cams.length ? "No cameras found yet" :
+  $("#summary").textContent = failed > 1 ? "The Pi is not answering. Trying again…" : !loaded ? "Connecting…" : !cams.length ? "No cameras yet" :
     `${on} of ${cams.length} live` + (sys.disk_free_gb ? ` · ${sys.disk_free_gb >= 1000 ? (sys.disk_free_gb / 1000).toFixed(1) + " TB" : sys.disk_free_gb + " GB"} free` : "");
 }
 
@@ -341,7 +341,7 @@ const suPost = (path, body) => fwPost(path, body, false, "/api/v1/setup");
 const options = (list, value) => list.map(o => `<option value="${esc(o.value)}" ${String(o.value) === String(value) ? "selected" : ""}>${esc(o.label)}${o.tried === false ? " (not tested yet)" : ""}</option>`).join("");
 const seg = (k, list) => `<div class="seg">${list.map(([v, t]) => `<button data-su="${k}" data-v="${v}" aria-pressed="${String(suPick[k]) === String(v)}">${t}</button>`).join("")}</div>`;
 const DETAIL = [{ value: 10, label: "Best" }, { value: 15, label: "High" }, { value: 25, label: "Medium" }, { value: 40, label: "Low, smoothest on weak Wi-Fi" }];
-function setupSheet() { suStep = 0; suId = suError = ""; sheet("Set up new camera", `<div id="su"></div>`); drawSetup(); findBoards() }
+function setupSheet() { suStep = 0; suId = suError = ""; sheet("Add camera assets", `<div id="su"></div>`); drawSetup(); findBoards() }
 async function suRun(text, job) {
   suBusy = text; suError = ""; drawSetup();
   try { await job() } catch (e) { suError = e.message }
@@ -363,11 +363,11 @@ function drawSetup() {
     suStep = 0;
     box.innerHTML = `${note}${su?.boards.map(x => `<button class="fwcam su-board" data-board="${esc(x.id)}" ${wait}><div><strong>${esc(cam(x.id)?.name || x.id)}</strong><span class="soft">${esc([x.facts[0]?.value, x.camera.sensor, x.address].filter(Boolean).join(" · "))}</span></div><i>${icon("right")}</i></button>`).join("") || ""}
       ${su && !su.boards.length && !suBusy ? `<p>No new board found.</p>` : ""}
-      <h3>How to connect a new board</h3><ol class="su-list"><li>Put the starter firmware on it once by USB.</li><li>Join its Wi-Fi network <strong>ESP32CAM-Setup</strong> with your phone and choose your home Wi-Fi.</li><li>Come back here and search again.</li></ol>
+      <h3>Your camera is not listed?</h3><ol class="su-list"><li>Put the starter firmware on it once by USB.</li><li>Join its Wi-Fi network <strong>ESP32CAM-Setup</strong> with your phone and choose your home Wi-Fi. It then shows you its own address.</li><li>Come back here and search again.</li></ol>
       <div class="btns"><button class="btn" data-su-scan ${wait}>Search again</button></div>`;
   } else if (suStep === 1) {
     box.innerHTML = `${head}<h3>Check the hardware</h3>${suImage(b)}${b.camera.problem ? `<p class="err">${esc(b.camera.problem)}</p>` : ""}${b.problem ? `<p class="err">${esc(b.problem)}</p>` : ""}
-      <dl class="kv">${b.facts.map(f => `<dt>${esc(f.label)}</dt><dd>${esc(f.value)}</dd>`).join("")}</dl>
+      <dl class="kv">${b.address ? `<dt>Address</dt><dd><a href="http://${esc(b.address)}/" target="_blank" rel="noopener">${esc(b.address)}</a></dd>` : ""}${b.facts.map(f => `<dt>${esc(f.label)}</dt><dd>${esc(f.value)}</dd>`).join("")}</dl>
       <div class="field"><label class="lab" for="su-w">Board wiring</label><select id="su-w" data-su-sel="wiring" ${wait}>${options(b.wiring.choices, suPick.wiring)}</select><p class="hint">Choosing another one takes a new test picture.</p></div>
       <div class="field"><label class="lab" for="su-f">Firmware</label><select id="su-f" data-su-sel="firmware" ${wait}>${options(b.firmware.choices, suPick.firmware)}</select></div>${note}${nav("Next", b.ready)}`;
   } else if (suStep === 2) {
@@ -480,7 +480,7 @@ addEventListener("hashchange", route);
 let polling = false;
 async function poll() {
   if (polling || document.hidden) return; polling = true;
-  try { const r = await api("/api/v2/cameras"), first = !cams.length; cams = r.cameras; sys = r.system; failed = 0; if (first) route() } catch { failed++ }
+  try { const r = await api("/api/v2/cameras"), first = !cams.length; cams = r.cameras; sys = r.system; failed = 0; loaded = true; if (first) route() } catch { failed++ }
   polling = false; drawGrid(); syncViewer();
 }
 document.addEventListener("visibilitychange", () => { drawGrid(); syncViewer(); poll() });

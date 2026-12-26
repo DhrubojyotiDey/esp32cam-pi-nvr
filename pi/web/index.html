@@ -24,7 +24,6 @@
 <header class="top">
   <div class="brand"><h1>Cameras</h1><p id="summary">Connecting…</p></div>
   <div class="top-actions">
-    <button class="round" id="btn-add" aria-label="Set up a new camera"><i data-i="plus"></i></button>
     <button class="round" id="btn-alerts" aria-label="Alerts"><i data-i="bell"></i><b id="alert-count" hidden></b></button>
     <button class="round" id="btn-theme" aria-label="Switch between light and dark"><i data-i="moon"></i></button>
     <button class="round" id="btn-settings" aria-label="Page settings"><i data-i="gear"></i></button>
@@ -33,7 +32,8 @@
 
 <main>
   <div id="notice" role="status" hidden></div>
-  <section id="grid" class="grid" aria-label="Camera feeds"></section>
+  <div id="welcome" hidden><h2>Welcome</h2><p>Connect your first camera to see its live picture here.</p></div>
+  <section id="grid" class="grid" aria-label="Camera feeds"><button class="add" id="btn-add" hidden><span class="round"><i data-i="plus"></i></span><strong>Add camera assets</strong><small>Set up a camera that has joined your Wi-Fi</small></button></section>
 </main>
 
 <section id="viewer" class="viewer" hidden aria-label="Camera"></section>
