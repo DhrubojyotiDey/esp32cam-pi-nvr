@@ -36,8 +36,9 @@ Cameras are updated one after the other. The first failure stops the rest. The c
 | `POST .../update` | `{"file": id, "cameras": ["id"] or "all"}` | needs `X-Firmware-Password`, answers 202 |
 
 - camera: `id, name, online, version, board, build, last, can_update, note, update` (`update` = `{file, version}` or null)
-- file: `id, board, version, build, size, chip, sha256, added`
-- job: `state` running/done/failed, `file`, `started`, `finished`, `cameras: {id: {state, text, percent}}` with state waiting/sending/restarting/checking/done/failed/skipped
+- file: `id, board, version, build, size, chip, sha256, added, made_for` (`made_for` = the hardware, empty for ready-made files). Files stay until somebody deletes them.
+- `update.file` can be `build:<board>`: the camera runs firmware made for it and the Pi can build a newer version. `POST .../update` takes it like a file id.
+- job: `state` running/done/failed, `file`, `started`, `finished`, `cameras: {id: {state, text, percent}}` with state waiting/searching/building/sending/restarting/checking/done/failed/skipped
 
 ## Tests
 - `python3 pi/test_fw_update.py`: the Pi side against simulated cameras.

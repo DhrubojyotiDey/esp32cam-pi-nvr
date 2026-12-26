@@ -8,17 +8,25 @@
 //   * Modules: cam_module() tells what the detected sensor can do and how it looks best. Settings that a module
 //     can't do are left out of /settings; the Pi then does them itself.
 //   * Settings: -2..2 with 0 = the tuned picture of this module. Same names as on the Pi page.
+//   * build_config.h: written by the Pi when it builds the firmware for one board (pi/fw_build.py). It names the board
+//     type and its wiring, and then only that wiring is used.
 #pragma once
 #include "esp_camera.h"
 #include <string.h>
+#if __has_include("build_config.h")
+#include "build_config.h"
+#endif
 
 struct CamBoard {
   const char* name;
   int8_t pwdn, reset, xclk, sda, scl, d7, d6, d5, d4, d3, d2, d1, d0, vsync, href, pclk;
 };
 
+// The Pi reads this list too (fw_build.py): one board per line.
 inline const CamBoard* cam_boards(int* count) {
-#if CONFIG_IDF_TARGET_ESP32S3
+#if defined(BUILD_WIRING)
+  static const CamBoard b[] = {BUILD_WIRING};
+#elif CONFIG_IDF_TARGET_ESP32S3
   static const CamBoard b[] = {
     {"ESP32-S3 camera board",    -1, -1, 15,  4,  5, 16, 17, 18, 12, 10,  8,  9, 11,  6,  7, 13},   // also ESP32-S3-EYE, Freenove S3
     {"ESP32-S3-CAM-LCD",         -1, -1, 40, 17, 18, 39, 41, 42, 12,  3, 14, 47, 13, 21, 38, 11},

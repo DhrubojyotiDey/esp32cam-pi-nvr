@@ -12,8 +12,11 @@
 //   GET  /info               {"type":"esp32-starter", ...}: how the Pi finds new boards
 //   GET  /hardware           everything that was detected
 //   POST /camera?layout=N    tests wiring N and takes a picture. Answers like /hardware
+//   POST /camera?pins=...    the same with pins that the person entered: 16 numbers with commas in the order of CamBoard
+//                            (camera_module.h), -1 = not connected
 //   GET  /snap               a fresh picture
 //   POST /choose?layout=N    keeps a wiring that has delivered a picture; the camera firmware tries it first
+//   POST /choose?pins=...    the same for entered pins
 //   GET  /pair?port=N        the caller becomes the paired Pi
 //   /update                  see wireless_update.h
 //
@@ -24,6 +27,7 @@
 #include <DNSServer.h>
 #include <Preferences.h>
 #include <lwip/sockets.h>
+#include "driver/gpio.h"
 #include "esp_app_desc.h"
 #include "esp_flash.h"
 #include "esp_http_server.h"
@@ -35,7 +39,7 @@
 #include "wireless_update.h"
 #include "camera_module.h"
 
-#define FW_VERSION "starter-2"
+#define FW_VERSION "starter-3"
 #if CONFIG_IDF_TARGET_ESP32S3
 #include "esp32s3/rom/crc.h"
 #define FW_BOARD   "starter-esp32s3"
@@ -56,7 +60,7 @@ static volatile uint32_t g_restart_at = 0;
 
 // ======================= camera test =======================
 struct CamTest {
-  int layout = -1;                    // the wiring that was tested, -1 = none delivered a picture
+  int layout = -1;                    // the wiring that was tested, -1 = none delivered a picture; after the known ones: entered pins
   bool ok = false, jpeg = false;      // jpeg: the module makes JPEG pictures itself
   char sensor[16] = "", problem[96] = "";
   uint16_t pid = 0;
@@ -65,6 +69,21 @@ struct CamTest {
 };
 static CamTest g_test;
 static bool g_cam_on = false;           // only setup() and the web server's one task use the camera, so no lock is needed
+
+// The wiring that the person entered, for boards that are not in cam_boards().
+#define OWN_NAME "Own pins"
+#define PIN_COUNT 16
+static int8_t g_own_pins[PIN_COUNT];
+static CamBoard g_own = {OWN_NAME, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+static void set_own(const int8_t* p) {
+  memcpy(g_own_pins, p, sizeof(g_own_pins));
+  g_own = {OWN_NAME, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]};
+}
+static int own_layout() { int n; cam_boards(&n); return n; }
+static const CamBoard* board_at(int layout) {
+  int n; const CamBoard* boards = cam_boards(&n);
+  return layout < 0 || layout > n ? NULL : layout == n ? &g_own : &boards[layout];
+}
 
 static esp_err_t cam_open(const CamBoard& b, bool raw, uint32_t xclk) {
   const bool big = psramFound();
@@ -86,11 +105,11 @@ static void cam_close() { if (g_cam_on) esp_camera_deinit(); g_cam_on = false; }
 
 // Takes a picture with one wiring. The camera stays on if that worked.
 static void cam_test(int layout) {
-  int n; const CamBoard* boards = cam_boards(&n);
+  const CamBoard* board = board_at(layout);
   cam_close();
   g_test = CamTest();
-  if (layout < 0 || layout >= n) { strlcpy(g_test.problem, "unknown wiring", sizeof(g_test.problem)); return; }
-  Serial.printf("testing %s: ", boards[layout].name);
+  if (!board) return;
+  Serial.printf("testing %s: ", board->name);
 #if !CONFIG_IDF_TARGET_ESP32S3
   if (!layout) { pinMode(4, OUTPUT); digitalWrite(4, LOW); }     // AI-Thinker: the bright white LED off
 #endif
@@ -98,7 +117,7 @@ static void cam_test(int layout) {
   strlcpy(g_test.problem, "No camera answers with this wiring", sizeof(g_test.problem));
   for (int attempt = 0; attempt < 3 && !g_test.ok; attempt++) {
     const bool raw = attempt == 2;                    // modules without JPEG
-    const esp_err_t e = cam_open(boards[layout], raw, attempt ? 10000000 : 20000000);
+    const esp_err_t e = cam_open(*board, raw, attempt ? 10000000 : 20000000);
     if (e == ESP_ERR_NOT_FOUND) break;                // nothing on the camera's control wires
     if (e != ESP_OK) {
       esp_camera_deinit();
@@ -126,8 +145,12 @@ static void cam_test(int layout) {
 }
 
 static void cam_find() {
-  int n; cam_boards(&n);
-  for (int i = 0; i < n; i++) { cam_test(i); if (g_test.ok) return; }
+  int8_t pins[PIN_COUNT];
+  Preferences p; p.begin("board", true);
+  const bool own = p.getString("name", "") == OWN_NAME && p.getBytes("pins", pins, sizeof(pins)) == sizeof(pins);
+  p.end();
+  if (own) { set_own(pins); cam_test(own_layout()); if (g_test.ok) return; }
+  for (int i = 0; i < own_layout(); i++) { cam_test(i); if (g_test.ok) return; }
   cam_test(-1);
   strlcpy(g_test.problem, "No camera found with any known wiring", sizeof(g_test.problem));
 }
@@ -154,10 +177,55 @@ static esp_err_t json(httpd_req_t* req, const String& j) {
   return httpd_resp_send(req, j.c_str(), j.length());
 }
 
-static int query_layout(httpd_req_t* req) {
-  char q[32], v[8];
-  if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK || httpd_query_key_value(q, "layout", v, sizeof(v)) != ESP_OK || !isdigit(v[0])) return -1;
-  return atoi(v);
+// Could a camera be connected to these pins? The Pi asks the person for them, so say exactly what is wrong. A wrong pin
+// can crash the chip: some don't exist, and some belong to the flash or the extra memory.
+static bool pins_ok(const int* v, char* why, size_t size) {
+  static const char* const names[PIN_COUNT] = {"PWDN", "RESET", "XCLK", "SDA", "SCL", "D7", "D6", "D5", "D4", "D3", "D2", "D1", "D0", "VSYNC", "HREF", "PCLK"};
+  for (int i = 0; i < PIN_COUNT; i++) {
+    const char* bad = NULL;
+#if CONFIG_IDF_TARGET_ESP32S3
+    const bool flash = v[i] >= 26 && v[i] <= 32;
+#if CONFIG_SPIRAM_MODE_OCT
+    const bool memory = v[i] >= 33 && v[i] <= 37 && psramFound();
+#else
+    const bool memory = false;
+#endif
+#else
+    const bool flash = v[i] >= 6 && v[i] <= 11, memory = (v[i] == 16 || v[i] == 17) && psramFound();
+#endif
+    if (v[i] == -1) bad = i < 2 ? NULL : "every camera needs this pin";
+    else if (v[i] < 0 || v[i] >= GPIO_NUM_MAX || !GPIO_IS_VALID_GPIO(v[i])) bad = "this chip has no such pin";
+    else if (flash) bad = "the chip uses this pin for its flash memory";
+    else if (memory) bad = "the chip uses this pin for its extra memory";
+    else if (i < 5 && !GPIO_IS_VALID_OUTPUT_GPIO(v[i])) bad = "this pin can only be an input";
+    if (bad) { snprintf(why, size, "%s = %d: %s", names[i], v[i], bad); return false; }
+  }
+  return true;
+}
+
+// The wiring that a request names, by layout=N or pins=... The answer is its number, or -1 with the reason in why.
+static int query_wiring(httpd_req_t* req, int8_t* pins, char* why, size_t size) {
+  char q[160], text[128];
+  strlcpy(why, "unknown wiring", size);
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK) return -1;
+  if (httpd_query_key_value(q, "layout", text, sizeof(text)) == ESP_OK) {
+    const int layout = isdigit((unsigned char)text[0]) ? atoi(text) : -1;
+    return layout < own_layout() ? layout : -1;
+  }
+  if (httpd_query_key_value(q, "pins", text, sizeof(text)) != ESP_OK) return -1;
+  int v[PIN_COUNT], n = 0;
+  for (char* at = text;; at++) {
+    char* end;
+    const long x = strtol(at, &end, 10);
+    if (end == at || n == PIN_COUNT || (*end && *end != ',')) { n = -1; break; }
+    v[n++] = x < -1 || x > 99 ? 99 : (int)x;         // 99: no chip has it
+    if (!*end) break;
+    at = end;
+  }
+  if (n != PIN_COUNT) { strlcpy(why, "needs 16 pin numbers with commas between them", size); return -1; }
+  if (!pins_ok(v, why, size)) return -1;
+  for (int i = 0; i < PIN_COUNT; i++) pins[i] = (int8_t)v[i];
+  return own_layout();
 }
 
 static esp_err_t info_handler(httpd_req_t* req) {
@@ -169,20 +237,28 @@ static esp_err_t hardware_handler(httpd_req_t* req) {
   esp_flash_get_physical_size(NULL, &flash);
   const esp_partition_t* slot = esp_ota_get_next_update_partition(NULL);
   int n; const CamBoard* boards = cam_boards(&n);
-  String j; j.reserve(900);
+  String j; j.reserve(1000);
   j = "{\"id\":\"" + g_host + "\",\"family\":\"" FAMILY "\",\"chip\":\"" + ESP.getChipModel() + "\",\"revision\":" + ESP.getChipRevision() +
       ",\"cores\":" + ESP.getChipCores() + ",\"mhz\":" + ESP.getCpuFreqMHz() + ",\"flash\":" + flash + ",\"psram\":" + ESP.getPsramSize() +
-      ",\"max_size\":" + (slot ? slot->size : 0) + ",\"rssi\":" + WiFi.RSSI() + ",\"starter\":\"" FW_VERSION "\",\"layouts\":[";
+      ",\"max_size\":" + (slot ? slot->size : 0) + ",\"rssi\":" + WiFi.RSSI() + ",\"starter\":\"" FW_VERSION "\",\"own_pins\":true,\"layouts\":[";
   for (int i = 0; i < n; i++) j += String(i ? "," : "") + "\"" + boards[i].name + "\"";
   j += String("],\"camera\":{\"ok\":") + (g_test.ok ? "true" : "false") + ",\"layout\":" + (g_test.layout < 0 ? String("null") : String(g_test.layout)) +
        ",\"sensor\":\"" + g_test.sensor + "\",\"pid\":" + g_test.pid + ",\"makes_jpeg\":" + (g_test.jpeg ? "true" : "false") +
-       ",\"width\":" + g_test.w + ",\"height\":" + g_test.h + ",\"problem\":\"" + g_test.problem + "\"}}";
+       ",\"width\":" + g_test.w + ",\"height\":" + g_test.h + ",\"problem\":\"" + g_test.problem + "\"";
+  if (g_test.layout == n) {                           // the entered pins
+    for (int i = 0; i < PIN_COUNT; i++) j += (i ? "," : ",\"pins\":[") + String(g_own_pins[i]);
+    j += "]";
+  }
+  j += "}}";
   return json(req, j);
 }
 
 static esp_err_t camera_handler(httpd_req_t* req) {
   if (!from_pi(req)) return wu_reply(req, "403 Forbidden", "only the paired Pi may do this");
-  const int layout = query_layout(req);
+  int8_t pins[PIN_COUNT]; char why[96];
+  const int layout = query_wiring(req, pins, why, sizeof(why));
+  if (layout < 0) return wu_reply(req, "400 Bad Request", why);
+  if (layout == own_layout()) set_own(pins);
   cam_test(layout);
   return hardware_handler(req);
 }
@@ -190,8 +266,7 @@ static esp_err_t camera_handler(httpd_req_t* req) {
 static esp_err_t snap_handler(httpd_req_t* req) {
   if (!g_test.ok) return wu_reply(req, "404 Not Found", "no picture yet");
   if (!g_cam_on) {                                    // an update was started and did not finish
-    int n; const CamBoard* boards = cam_boards(&n);
-    if (cam_open(boards[g_test.layout], !g_test.jpeg, g_test.xclk) != ESP_OK) esp_camera_deinit();
+    if (cam_open(*board_at(g_test.layout), !g_test.jpeg, g_test.xclk) != ESP_OK) esp_camera_deinit();
   }
   camera_fb_t* fb = g_cam_on ? esp_camera_fb_get() : NULL;
   if (!fb) { cam_close(); return wu_reply(req, "503 Service Unavailable", "the camera sends no picture"); }
@@ -233,10 +308,15 @@ static esp_err_t root_handler(httpd_req_t* req) {
 
 static esp_err_t choose_handler(httpd_req_t* req) {
   if (!from_pi(req)) return wu_reply(req, "403 Forbidden", "only the paired Pi may do this");
-  int n; const CamBoard* boards = cam_boards(&n);
-  if (!g_test.ok || g_test.layout != query_layout(req)) return wu_reply(req, "409 Conflict", "this wiring has not delivered a picture yet");
+  int8_t pins[PIN_COUNT]; char why[96];
+  const int layout = query_wiring(req, pins, why, sizeof(why));
+  if (layout < 0) return wu_reply(req, "400 Bad Request", why);
+  const bool own = layout == own_layout();
+  if (!g_test.ok || g_test.layout != layout || (own && memcmp(pins, g_own_pins, sizeof(pins))))
+    return wu_reply(req, "409 Conflict", "this wiring has not delivered a picture yet");
   Preferences p; p.begin("board", false);
-  const bool ok = p.putString("name", boards[g_test.layout].name) > 0;
+  // The pins are for the starter itself: it needs them when it restarts before the camera firmware is on the board.
+  const bool ok = (!own || p.putBytes("pins", pins, sizeof(pins)) == sizeof(pins)) && p.putString("name", board_at(layout)->name) > 0;
   p.end();
   return ok ? wu_reply(req, "200 OK", NULL) : wu_reply(req, "500 Internal Server Error", "could not save the wiring");
 }
@@ -273,26 +353,28 @@ static void start_server() {
 
 // ======================= room for the S3 firmware =======================
 // "Minimal SPIFFS" is the one partition scheme that every board offers, but its two areas of 1.9 MB are too small for
-// the S3 camera firmware. So on an S3 with 16 MB flash the starter gives both areas 6.25 MB, once after the upload.
-// The layout is the S3 camera's own (Espressif's default_16MB); the areas in use now stay where they are.
+// the S3 camera firmware. So on an S3 the starter makes both areas larger, once after the upload: 6.25 MB with 16 MB
+// flash (Espressif's default_16MB), 3.9 MB with 8 MB flash. The areas in use now stay where they are.
+// pi/fw_build.py builds the camera firmware for the same layouts.
 #if CONFIG_IDF_TARGET_ESP32S3
 static void use_all_flash() {
-  static const struct { const char* name; uint8_t type, sub; uint32_t at, size; } want[] = {
-    {"nvs",      PART_TYPE_DATA, PART_SUBTYPE_DATA_WIFI,  0x9000,   0x5000},
-    {"otadata",  PART_TYPE_DATA, PART_SUBTYPE_DATA_OTA,   0xe000,   0x2000},
-    {"app0",     PART_TYPE_APP,  PART_SUBTYPE_OTA_FLAG,   0x10000,  0x640000},
-    {"app1",     PART_TYPE_APP,  PART_SUBTYPE_OTA_FLAG + 1, 0x650000, 0x640000},
-    {"spiffs",   PART_TYPE_DATA, 0x82,                    0xc90000, 0x360000},
-    {"coredump", PART_TYPE_DATA, 0x03,                    0xff0000, 0x10000}};
-  const int n = sizeof(want) / sizeof(want[0]);
-  const uint32_t table_at = 0x8000;
-  static uint8_t table[4096], check[4096];
   uint32_t real = 0, known = 0;
   esp_flash_get_physical_size(NULL, &real);
   esp_flash_get_size(NULL, &known);                      // the "Flash Size" of the upload; the bootloader goes by it
   const esp_partition_t* run = esp_ota_get_running_partition();
-  if (real < 0x1000000 || known < 0x1000000 || !run || run->address != 0x10000) return;
+  if (real < known || known < 0x800000 || !run || run->address != 0x10000) return;
 
+  const uint32_t app = known >= 0x1000000 ? 0x640000 : 0x3E0000, spiffs = known >= 0x1000000 ? 0x360000 : 0x20000;
+  const struct { const char* name; uint8_t type, sub; uint32_t at, size; } want[] = {
+    {"nvs",      PART_TYPE_DATA, PART_SUBTYPE_DATA_WIFI,    0x9000,                      0x5000},
+    {"otadata",  PART_TYPE_DATA, PART_SUBTYPE_DATA_OTA,     0xe000,                      0x2000},
+    {"app0",     PART_TYPE_APP,  PART_SUBTYPE_OTA_FLAG,     0x10000,                     app},
+    {"app1",     PART_TYPE_APP,  PART_SUBTYPE_OTA_FLAG + 1, 0x10000 + app,               app},
+    {"spiffs",   PART_TYPE_DATA, 0x82,                      0x10000 + 2 * app,           spiffs},
+    {"coredump", PART_TYPE_DATA, 0x03,                      0x10000 + 2 * app + spiffs,  0x10000}};
+  const int n = sizeof(want) / sizeof(want[0]);
+  const uint32_t table_at = 0x8000;
+  static uint8_t table[4096], check[4096];
   memset(table, 0xFF, sizeof(table));
   esp_partition_info_t* e = (esp_partition_info_t*)table;
   for (int i = 0; i < n; i++) {

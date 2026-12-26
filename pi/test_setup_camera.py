@@ -9,8 +9,9 @@ from pathlib import Path
 
 W = Path(tempfile.mkdtemp())
 (W / "conf").mkdir()
-os.environ.update(CONF_DIR=str(W / "conf"), FIRMWARE_DIR=str(W / "fw"), FIRMWARE_BUNDLED=str(W / "bundled"), SETUP_HOSTS="a,b,c")
+os.environ.update(CONF_DIR=str(W / "conf"), FIRMWARE_DIR=str(W / "fw"), FIRMWARE_BUNDLED=str(W / "bundled"), SETUP_HOSTS="a,b,c", BUILD_ROOT=str(W / "tools"), FIRMWARE_REPO="")
 sys.path.insert(0, str(Path(__file__).parent))
+import fw_build
 import fw_update as fw
 import setup_camera as setup
 
@@ -46,6 +47,9 @@ class Setup(unittest.TestCase):
         if path == "/info":
             return 200, {"type": b.get("type", "esp32-starter"), "id": b["id"]}
         if path.startswith("/camera"):
+            if "pins=" in path:
+                b["camera"] = {**CAM, "layout": 2, "pins": [int(x) for x in path.split("=")[1].split(",")]}
+                return 200, json.loads(json.dumps(b))
             n = int(path.split("=")[1])
             b["camera"] = {**CAM, "layout": n} if n == b.get("real", 0) else {**CAM, "ok": False, "layout": n, "problem": "No camera answers"}
         return 200, json.loads(json.dumps(b))
@@ -78,7 +82,7 @@ class Setup(unittest.TestCase):
     def test_boards_that_are_too_small_say_why(self):
         r = self.scan(a=hw("esp32cam-aaaaaa", psram=0), b=hw("esp32cam-bbbbbb", "ESP32-S3", 8, 8, 3000000),
                       c=hw("esp32cam-cccccc", "ESP32-S3", 16, 2, 6553600))
-        for b, words in (("aaaaaa", "2 MB extra memory"), ("bbbbbb", "16 MB flash, this board has 8 MB"), ("cccccc", "8 MB extra memory")):
+        for b, words in (("aaaaaa", "no extra memory"), ("bbbbbb", "no room"), ("cccccc", "8 MB extra memory")):
             b = r["esp32cam-" + b]
             self.assertFalse(b["ready"])
             self.assertIn(words, b["problem"])
@@ -93,6 +97,48 @@ class Setup(unittest.TestCase):
         self.assertEqual(self.started[0][0:2], ("f1", "esp32cam-aaaaaa"))
         self.assertEqual(self.started[0][3], {"name": "Gate", "settings": {"rotate": 90}})
         self.assertIn(("a", "POST", "/choose?layout=0"), self.asked)
+
+    PINS = dict(zip(fw_build.PINS, (-1, -1, 21, 26, 27, 35, 34, 39, 36, 19, 18, 5, 4, 25, 23, 22)))
+
+    def with_tools(self):
+        kept = fw_build.ready
+        self.addCleanup(lambda: setattr(fw_build, "ready", kept))
+        fw_build.ready = lambda: True
+
+    def test_firmware_made_for_the_board_is_the_first_choice(self):
+        self.with_tools()
+        b = self.scan(a=hw("esp32cam-aaaaaa"), b=hw("esp32cam-bbbbbb", "ESP32-S3", 8, 2, 0x3E0000), c=hw("esp32cam-cccccc", psram=0))
+        a, small, none = b.values()
+        self.assertEqual((a["firmware"]["value"], [c["value"] for c in a["firmware"]["choices"]]), ("build", ["build", "f1"]))
+        self.assertIn("5 minutes", a["firmware"]["choices"][0]["note"])
+        self.assertTrue(small["ready"], small["problem"])                         # no ready-made file fits it
+        self.assertEqual([c["value"] for c in small["firmware"]["choices"]], ["build"])
+        self.assertFalse(none["ready"])
+        s, r = self.install(firmware="build", name="Gate")
+        self.assertEqual(s, 202, r)
+        self.assertEqual((self.started[0][0]["board"], self.started[0][0]["wiring"]), ("esp32-cam-6ecca0", "AI-Thinker ESP32-CAM"))
+        self.files.append({"id": "f4", "board": "esp32-cam-6ecca0", "chip": "ESP32", "version": "motion-99", "size": 1300000})
+        self.assertIn("already on the Pi", self.scan(a=hw("esp32cam-aaaaaa"))["esp32cam-aaaaaa"]["firmware"]["choices"][0]["note"])
+
+    def test_pins_of_the_person(self):
+        self.with_tools()
+        self.assertNotIn("custom", str(self.scan(a=hw("esp32cam-aaaaaa"))))       # an older starter can't test them
+        w = self.scan(a={**hw("esp32cam-aaaaaa"), "own_pins": True})["esp32cam-aaaaaa"]["wiring"]
+        self.assertEqual((w["choices"][-1]["value"], w["pins"][0]["name"], w["pins"][0]["value"]), ("custom", "pwdn", 32))
+        for pin, v, why in (("d0", 6, "flash"), ("sda", 21, "same pin"), ("d7", None, "number"), ("pclk", -1, "needs"), ("xclk", 34, "input"), ("d1", 24, "exist")):
+            s, r = self.call("POST", "/esp32cam-aaaaaa/test", {"wiring": "custom", "pins": {**self.PINS, pin: v}})
+            self.assertEqual(s, 400)
+            self.assertIn(why, r["error"])
+        self.assertNotIn("pins=", str(self.asked))
+        s, r = self.call("POST", "/esp32cam-aaaaaa/test", {"wiring": "custom", "pins": self.PINS})
+        self.assertEqual((s, r["ready"], r["wiring"]["value"], r["wiring"]["pins"][2]["value"]), (200, True, "custom", 21))
+        self.assertEqual(self.install(wiring="custom", pins=self.PINS)[0], 400)   # the ready-made file doesn't know them
+        s, r = self.install(wiring="custom", pins=self.PINS, firmware="build")
+        self.assertEqual(s, 202, r)
+        p = self.started[0][0]
+        self.assertEqual((p["wiring"], p["pins"]), ("Own pins", self.PINS))
+        self.assertEqual(sum("/camera?pins" in x[2] for x in self.asked), 1)      # tested once, not again
+        self.assertIn(("a", "POST", "/choose?pins=" + ",".join(str(x) for x in self.PINS.values())), self.asked)
 
     def test_install_refuses_what_does_not_fit(self):
         self.scan(a=hw("esp32cam-aaaaaa"))

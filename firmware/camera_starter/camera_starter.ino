@@ -10,6 +10,8 @@
 //      ESP32-S3 cameras (N16R8)            ESP32S3 Dev Module    Minimal SPIFFS (*)   16MB (128Mb)      OPI PSRAM
 //
 //      (*) "Minimal SPIFFS (1.9MB APP with OTA/128KB SPIFFS)"
+//      Most ESP32-S3 camera boards are N16R8. It is printed on the chip's metal cover or in the shop's description.
+//      Other kinds: N8... has Flash Size 8MB (64Mb), and ...R2 has PSRAM "QSPI PSRAM". So N8R2 needs both.
 //      A wrong setting stops with a red line that says what to choose. If an upload breaks off, set
 //      Upload Speed to 115200.
 //

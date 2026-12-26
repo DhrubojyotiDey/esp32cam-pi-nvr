@@ -159,10 +159,10 @@ class Test(unittest.TestCase):
 
     def test_file_list(self):
         ids = [call("POST", "/files", raw=image(version=f"v{i}"))[1]["file"]["id"] for i in range(7)]
-        self.assertEqual([f["id"] for f in call("GET", "")[1]["files"]], ids[:1:-1])
+        self.assertEqual([f["id"] for f in call("GET", "")[1]["files"]], ids[::-1])      # all stay until the person deletes them
         self.assertEqual(call("POST", "/files/delete", {"file": "../../x"})[0], 404)
         self.assertEqual(call("POST", "/files/delete", {"file": ids[6]})[0], 200)
-        self.assertEqual(len(list((W / "fw").glob("*.bin"))), 4)
+        self.assertEqual(len(list((W / "fw").glob("*.bin"))), 6)
 
 
 if __name__ == "__main__":

@@ -66,8 +66,12 @@ extern "C" {
 #include "camera_module.h"
 
 // ---------------- SETTINGS ----------------
-#define FW_VERSION        "motion-8"
+#define FW_VERSION        "motion-9"
+#ifdef BUILD_BOARD                                // built by the Pi for one board, see camera_module.h
+#define FW_BOARD          BUILD_BOARD
+#else
 #define FW_BOARD          "esp32cam-aithinker"   // wireless updates are accepted only for the same board type
+#endif
 #define AP_SSID           "ESP32CAM-Setup"
 
 // Defaults. The Pi page (Camera settings) can change them later; the board remembers those changes.
@@ -663,7 +667,7 @@ static bool init_camera() {
   if (ok && saved != g_board->name) p.putString("name", g_board->name);
   p.end();
   if (!ok) g_board = &boards[0];
-  if (g_board == &boards[0]) { pinMode(FLASH_LED_GPIO, OUTPUT); digitalWrite(FLASH_LED_GPIO, LOW); }   // another board's wiring uses this pin
+  if (g_board->pwdn == 32) { pinMode(FLASH_LED_GPIO, OUTPUT); digitalWrite(FLASH_LED_GPIO, LOW); }   // another board's wiring uses this pin
   return ok;
 }
 

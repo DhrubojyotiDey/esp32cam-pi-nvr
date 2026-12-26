@@ -34,14 +34,23 @@
 #include "esp_jpeg_enc.h"
 #include "esp_http_client.h"
 #include "lwip/sockets.h"
-#include "human_face_detect.hpp"
-#include "pedestrian_detect.hpp"
 #include "esp_mac.h"
 #include "wireless_update.h"
 #include "camera_module.h"
 
+#ifdef BUILD_BOARD                       // built by the Pi for one board, see camera_module.h
+#define FW_BOARD   BUILD_BOARD
+#else
 #define FW_BOARD   "esp32s3cam-n16r8"   // wireless updates are accepted only for the same board type
-#define FW_VERSION "s3-1.4"
+#endif
+#define FW_VERSION "s3-1.5"
+#ifndef BUILD_DETECT
+#define BUILD_DETECT 1                   // 0 = without face and person detection, for boards with little memory
+#endif
+#if BUILD_DETECT
+#include "human_face_detect.hpp"
+#include "pedestrian_detect.hpp"
+#endif
 
 static const char *TAG = "bench";
 
@@ -50,7 +59,7 @@ static framesize_t g_fs = FRAMESIZE_XGA;   // 1024x768: 27 fps on the Pi (2026-1
 static int g_q = 12;
 static int g_xclk_mhz = 20;
 static int g_fb = 3;
-static int g_det = 2;     // 0 off, 1 face, 2 person
+static int g_det = BUILD_DETECT ? 2 : 0;     // 0 off, 1 face, 2 person
 static int g_every = 3;   // run detection on every Nth new frame
 static int g_dscale = 2;  // decode scale for detection: 1, 2, 4, 8
 static int g_sat = 2, g_con = 1, g_ae = -2;   // base picture, on top of which g_look works
@@ -87,6 +96,7 @@ static void settings_load(void)
     int32_t v;
     if (nvs_get_i32(h, "fs", &v) == ESP_OK) g_fs = (framesize_t)v;
     for (const Saved &e : SAVED) if (nvs_get_i32(h, e.key, &v) == ESP_OK) *e.value = v;
+    if (!BUILD_DETECT) g_det = 0;
     nvs_close(h);
 }
 static void settings_save(void)
@@ -383,8 +393,10 @@ static void post_task(void *)
 // ---- detection task (core 1) ----
 static void det_task(void *)
 {
+#if BUILD_DETECT
     HumanFaceDetect *face = nullptr;
     PedestrianDetect *ped = nullptr;
+#endif
     uint8_t *jb = nullptr, *rgb = nullptr; size_t jcap = 0, rgb_cap = 0;
     uint32_t seq = 0, seen = 0;
     while (1) {
@@ -425,6 +437,7 @@ static void det_task(void *)
         for (size_t i = 1; i < (size_t)jo.width * jo.height * 3; i += 3 * 61, px++) light += rgb[i];   // green stands for brightness
         if (px) night_check(light / px);
         if (!det) continue;
+#if BUILD_DETECT
         dl::image::img_t img;
         img.data = rgb; img.width = jo.width; img.height = jo.height;
         img.pix_type = g_bgr ? dl::image::DL_IMAGE_PIX_TYPE_BGR888 : dl::image::DL_IMAGE_PIX_TYPE_RGB888;
@@ -472,6 +485,7 @@ static void det_task(void *)
         xSemaphoreTake(g_mux, portMAX_DELAY);
         strlcpy(g_det_json, js, sizeof g_det_json);
         xSemaphoreGive(g_mux);
+#endif
     }
 }
 
@@ -647,7 +661,7 @@ static esp_err_t ai_handler(httpd_req_t *req)
     char q[32], v[8];
     if (httpd_req_get_url_query_str(req, q, sizeof q) == ESP_OK && httpd_query_key_value(q, "state", v, sizeof v) == ESP_OK) {
         if (!from_pi(req)) return forbidden(req);
-        const int det = atoi(v) ? (g_det ? g_det : 2) : 0;
+        const int det = BUILD_DETECT && atoi(v) ? (g_det ? g_det : 2) : 0;
         if (det != g_det) { g_det = det; settings_save(); }
     }
     char out[64];

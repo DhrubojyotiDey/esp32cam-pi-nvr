@@ -27,6 +27,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import fw_build
+
 CONF_DIR = Path(os.environ.get("CONF_DIR", "/etc/esp32cam-nvr.d"))
 CAMERAS_JSON = Path(os.environ.get("CAMERAS_JSON", str(CONF_DIR / "cameras.json")))
 DIR = Path(os.environ.get("FIRMWARE_DIR", "/var/lib/esp32cam-nvr/firmware"))
@@ -36,7 +38,6 @@ CHECK_EVERY = float(os.environ.get("FIRMWARE_CHECK_EVERY", "60"))
 RESULT_WAIT = float(os.environ.get("FIRMWARE_RESULT_WAIT", "480"))    # longer than the camera's own 5 minute trial
 POLL_EVERY = float(os.environ.get("FIRMWARE_POLL_EVERY", "3"))
 MAX_FILE = 8 << 20
-KEEP_FILES = 5                                                        # per board type
 ID_RE = re.compile(r"^[a-z0-9-]{3,40}$")
 TAG_RE = re.compile(rb"ESPCAM-FIRMWARE\|([a-z0-9-]{3,39})\|([A-Za-z0-9._-]{1,31})\|END")
 CHIPS = {0: "ESP32", 9: "ESP32-S3"}
@@ -134,6 +135,7 @@ def files():
 
 
 def add_file(data):
+    """Files stay until the person deletes them."""
     info = inspect(data)
     with _LOCK:
         DIR.mkdir(parents=True, exist_ok=True)
@@ -142,14 +144,7 @@ def add_file(data):
         tmp = DIR / (info["id"] + ".tmp")
         tmp.write_bytes(data)
         os.replace(tmp, DIR / (info["id"] + ".bin"))
-        rest = [f for f in files() if f["id"] != info["id"]]
-        busy = _JOB.get("file", {}).get("id") if running() else None
-        same = [f for f in rest if f["board"] == info["board"]]
-        for f in same[KEEP_FILES - 1:]:
-            if f["id"] != busy:
-                rest.remove(f)
-                (DIR / (f["id"] + ".bin")).unlink(missing_ok=True)
-        _write("files.json", [info] + rest)
+        _write("files.json", [info] + [f for f in files() if f["id"] != info["id"]])
     log(f"new file: {info['board']} {info['version']} ({info['size']} bytes)")
     return info
 
@@ -314,9 +309,54 @@ def refresh(only=None):
             _STATE[cid] = {"seen": time.time(), "st": st}
 
 
+# ------------------------------------------------------------------ firmware made for one board, see fw_build.py
+def finished(p):
+    """The newest file here that is made for this plan and not older than what a build would give, or None."""
+    least = fw_build.number(fw_build.version(p["family"]))
+    fit = [f for f in files() if f["board"] == p["board"] and fw_build.number(f["version"]) >= least]
+    return max(fit, key=lambda f: fw_build.number(f["version"]), default=None)
+
+
+def _obtain(cid, p):
+    """The firmware for a plan: one that is here, else a finished one from GitHub, else built now."""
+    f = finished(p)
+    if f:
+        return f
+    _step(cid, "searching", "In your GitHub repository")
+    got = fw_build.search(p, log)
+    if got:
+        try:
+            if inspect(got[1])["board"] == p["board"]:
+                return add_file(got[1])
+            log("the file from GitHub is for another board")
+        except Problem as e:
+            log(f"the file from GitHub can't be used: {e}")
+    if not fw_build.ready():
+        raise Problem("There is no finished firmware for this board, and the Pi can't build one, because its build tools are not installed")
+    begin, whole = time.time(), fw_build.minutes(p) * 60
+
+    def progress(text, percent):
+        gone = time.time() - begin
+        left = gone * (100 - percent) / percent if percent and gone > 60 else max(60, whole - gone)
+        _step(cid, "building", text or f"About {max(1, round(left / 60))} min left", percent)
+    try:
+        return add_file(fw_build.build(p, progress))
+    except fw_build.Failed as e:
+        raise Problem(str(e))
+
+
+def _plans():
+    return _read("plans.json", {})
+
+
 # ------------------------------------------------------------------ updating
 def running():
     return _JOB.get("state") == "running"
+
+
+def making():
+    """Is the job still getting its firmware? The cameras are not touched yet then."""
+    return running() and _JOB["file"]["id"] is None
 
 
 def _step(cid, state, text="", percent=None):
@@ -385,7 +425,16 @@ def _result(cid, cam, info, sent):
 def _run(cids, info, resume=None):
     ok = True
     try:
-        data = b"" if resume else (DIR / (info["id"] + ".bin")).read_bytes()
+        if info.get("plan"):
+            try:
+                info = _obtain(cids[0], info["plan"])
+            except Problem as e:
+                _step(cids[0], "failed", str(e))
+                cids, ok = [], False
+            else:
+                with _LOCK:
+                    _JOB["file"] = info
+        data = b"" if resume or not cids else (DIR / (info["id"] + ".bin")).read_bytes()
         cams = {**cameras(), **_JOB.get("extra", {})}
         for cid in cids:
             try:
@@ -427,20 +476,31 @@ def _run(cids, info, resume=None):
 
 
 def start_setup(fid, cid, cam, choices):
-    """Installs camera firmware on a new board that still runs the starter."""
+    """Installs camera firmware on a new board that still runs the starter. fid can also be a plan of fw_build.py:
+    then the firmware for it is found or built first."""
     with _LOCK:
         if running():
             raise Problem("An update is already running", 409)
-        info = next((f for f in files() if f["id"] == fid), None)
+        if isinstance(fid, dict):
+            _write("plans.json", {**_plans(), fid["board"]: fid})          # for later updates of this camera
+            info = _planned(fid)
+        else:
+            info = next((f for f in files() if f["id"] == fid), None)
         if not info:
             raise Problem("File not found", 404)
         _begin([cid], info, extra={cid: cam}, setup=choices)
+
+
+def _planned(p):
+    return {"id": None, "board": p["board"], "version": fw_build.version(p["family"]), "build": "", "plan": p}
 
 
 def _begin(cids, info, **more):
     _JOB.clear()
     _JOB.update(state="running", started=time.time(), finished=None, file=info,
                 cameras={c: {"state": "waiting", "text": "", "percent": None} for c in cids}, **more)
+    if more.get("setup"):
+        _JOB["cameras"][cids[0]]["name"] = more["setup"].get("name") or ""
     _write("job.json", _JOB)
     threading.Thread(target=_run, args=(cids, info), daemon=True).start()
 
@@ -449,7 +509,8 @@ def start_update(fid, want):
     with _LOCK:
         if running():
             raise Problem("An update is already running", 409)
-        info = next((f for f in files() if f["id"] == fid), None)
+        p = _plans().get(fid[6:]) if fid.startswith("build:") else None
+        info = _planned(p) if p else next((f for f in files() if f["id"] == fid), None)
         if not info:
             raise Problem("File not found", 404)
         known = {c["id"]: c for c in overview()["cameras"]}
@@ -466,7 +527,7 @@ def start_update(fid, want):
 
 # ------------------------------------------------------------------ for the page
 def overview():
-    have, out = files(), []
+    have, out, plans = files(), [], _plans()
     for cid, cam in cameras().items():
         rec = _STATE.get(cid) or {}
         st = rec.get("st")
@@ -490,11 +551,16 @@ def overview():
             c["note"] = "Accepts updates from another Pi only. Upload the firmware once by USB to reset that"
         else:
             c["can_update"] = True
-            if newest and newest["build"] != c["build"]:
+            p = plans.get(c["board"])
+            if p and not finished(p) and fw_build.number(fw_build.version(p["family"])) > fw_build.number(c["version"]):
+                c["update"] = {"file": "build:" + c["board"], "version": fw_build.version(p["family"])}
+            elif newest and newest["build"] != c["build"]:
                 c["update"] = {"file": newest["id"], "version": newest["version"]}
         out.append(c)
     with _LOCK:
         job = json.loads(json.dumps(_JOB)) or None
+    for f in have:
+        f["made_for"] = plans.get(f["board"], {}).get("text", "")
     return {"password_set": (DIR / "password.json").is_file(), "cameras": out, "files": have, "job": job}
 
 
@@ -566,7 +632,7 @@ def _route(method, path, headers, rfile):
 def _loop():
     while True:
         try:
-            if not running():
+            if not running() or making():
                 refresh()
         except Exception as e:
             log(f"check failed: {e!r}")
@@ -582,7 +648,10 @@ def start():
     _JOB.update(old)
     if running():
         waiting = [c for c, x in _JOB["cameras"].items() if x["state"] in ("restarting", "checking")]
-        if waiting:
+        if making():
+            _step(next(iter(_JOB["cameras"])), "waiting")
+            threading.Thread(target=_run, args=(list(_JOB["cameras"]), _JOB["file"]), daemon=True).start()
+        elif waiting:
             threading.Thread(target=_run, args=(waiting, _JOB["file"], waiting[0]), daemon=True).start()
         else:
             for c in _JOB["cameras"].values():
