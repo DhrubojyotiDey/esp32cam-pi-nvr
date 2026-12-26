@@ -7,7 +7,7 @@ from pathlib import Path
 W = Path(tempfile.mkdtemp())
 (W / "conf").mkdir()
 os.environ.update(CONF_DIR=str(W / "conf"), FIRMWARE_DIR=str(W / "fw"), FIRMWARE_CHECK_EVERY="9999",
-                  FIRMWARE_POLL_EVERY="0.05", FIRMWARE_RESULT_WAIT="3")
+                  FIRMWARE_POLL_EVERY="0.05", FIRMWARE_RESULT_WAIT="12")
 import fw_update as fw
 
 

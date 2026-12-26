@@ -436,6 +436,7 @@ $("#sheet").addEventListener("change", e => {
 let alerts = [], lastAlert = null;
 const alertCam = a => cam(a.camera)?.name || a.camera;
 const alertTime = a => new Date(a.t).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+let pairAt = 0;
 async function pollHub() {
   if (document.hidden) return;
   try {
@@ -444,6 +445,8 @@ async function pollHub() {
     if (lastAlert !== null && newest > lastAlert) { const a = alerts[0]; toast(`Person seen: ${alertCam(a)}`, () => location.hash = a.camera); if (store.get("sound", true)) beep() }
     lastAlert = newest; const n = alerts.filter(a => a.t > store.get("seen", "")).length, b = $("#alert-count"); b.hidden = !n; b.textContent = n > 9 ? "9+" : n;
   } catch {}
+  if (Date.now() - pairAt < 20000) return;   // the hub reads these from its database, so ask rarely
+  pairAt = Date.now();
   try {
     const p = (await api("/api/v1/pair-requests")).filter(x => x.status === "pending"), n = $("#notice"); n.hidden = !p.length;
     const h = p.map(x => `<div><strong>New camera wants to join</strong><div class="row"><span>${esc(x.camera)} at ${esc(x.ip)}</span><button class="btn main" data-pair="${esc(x.camera)}" data-d="approved">Allow</button><button class="btn" data-pair="${esc(x.camera)}" data-d="rejected">Refuse</button></div></div>`).join("");
@@ -456,7 +459,7 @@ $("#btn-alerts").onclick = () => {
   if (alerts[0]) store.set("seen", alerts[0].t); $("#alert-count").hidden = true;
   sheet("Alerts", alerts.length ? alerts.map(a => `<a class="alert" href="${a.photo ? `/api/v1/doorbell/photo/${esc(a.camera)}/${esc(a.photo)}` : "#" + esc(a.camera)}" ${a.photo ? 'target="_blank"' : "data-close"}>${a.photo ? `<img alt="" loading="lazy" src="/api/v1/doorbell/photo/${esc(a.camera)}/${esc(a.photo)}">` : "<span></span>"}<span><strong>Person at ${esc(alertCam(a))}</strong><br><span class="soft">${esc(alertTime(a))}</span></span></a>`).join("") : `<p>No alerts yet. You'll see people spotted by the cameras here.</p>`);
 };
-$("#notice").onclick = async e => { const b = e.target.closest("[data-pair]"); if (b) { try { await api("/api/v1/pair-requests/" + b.dataset.pair, { status: b.dataset.d }) } catch (x) { toast(x.message) } pollHub() } };
+$("#notice").onclick = async e => { const b = e.target.closest("[data-pair]"); if (b) { try { await api("/api/v1/pair-requests/" + b.dataset.pair, { status: b.dataset.d }) } catch (x) { toast(x.message) } pairAt = 0; pollHub() } };
 
 // ---------- events ----------
 const v = $("#viewer");

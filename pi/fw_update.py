@@ -199,7 +199,7 @@ def cameras():
         except OSError:
             continue
         cid = env.get("CAM_ID", f.stem)
-        if ID_RE.fullmatch(cid):
+        if ID_RE.fullmatch(cid) and env.get("STREAM_PORT"):     # doorbell.env and the like are not cameras
             out[cid] = {"name": names.get(cid) or cid, "push": env.get("PUSH_MODE") == "1",
                         "host": urlsplit(env.get("CAM_URL", "")).hostname}
     return out
