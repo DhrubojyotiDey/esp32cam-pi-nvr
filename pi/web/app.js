@@ -43,8 +43,14 @@ function play(img, url) {
 // ---------- home ----------
 const ago = s => s == null ? "No picture yet" : s < 90 ? `Last picture ${Math.round(s)} s ago` : s < 5400 ? `Last picture ${Math.round(s / 60)} min ago` : `Last picture ${Math.round(s / 3600)} h ago`;
 const label = c => c.sensor && !c.name.includes(c.sensor) ? c.sensor : c.board || (c.sensor ? "" : "Not identified yet");
-function nightNext(c) { const n = val(c, "night"); return n === "on" ? (c.controls.night.auto && store.get("auto." + c.id, false) ? "auto" : "off") : "on" }
-function toggleNight(c) { if (val(c, "night") !== "on") store.set("auto." + c.id, val(c, "night") === "auto"); return set(c.id, { night: nightNext(c) }) }
+// The button switches between On and Off, so that "off" always brings the colour back. Auto is chosen in the picture settings.
+function toggleNight(c) {
+  const was = val(c, "night");
+  if (was !== "on") store.set("auto." + c.id, was === "auto");
+  else if (store.get("auto." + c.id, false)) toast("Night mode is off. You can choose Auto again in the picture settings.");
+  return set(c.id, { night: was === "on" ? "off" : "on" });
+}
+const nightText = c => val(c, "night") === "auto" ? "Night auto" : "Night";
 
 function drawGrid() {
   const g = $("#grid");
@@ -54,7 +60,7 @@ function drawGrid() {
     if (!e) {
       e = document.createElement("article"); e.className = "card"; e.dataset.id = c.id;
       e.innerHTML = `<img alt=""><div class="dead" hidden><strong>Camera is offline</strong><span></span></div><div class="fade"></div><button class="open"></button><div class="tags"></div>
-        <div class="meta"><div><h2></h2><p></p></div><button class="pill"><i data-i="moon"></i>Night</button></div>`;
+        <div class="meta"><div><h2></h2><p></p></div><button class="pill"><i data-i="moon"></i><span>Night</span></button></div>`;
       drawIcons(e); g.insertBefore(e, $("#btn-add"));
       $(".open", e).onclick = () => location.hash = c.id;
       $(".pill", e).onclick = () => toggleNight(cam(c.id));
@@ -66,7 +72,7 @@ function drawGrid() {
     img.hidden = !c.online; $(".dead", e).hidden = c.online; $(".dead span", e).textContent = ago(c.frame_age_s);
     $("h2", e).textContent = c.name; $(".meta p", e).textContent = [label(c), c.online && `${Math.round(c.fps)} fps`].filter(Boolean).join(" · ");
     $(".open", e).setAttribute("aria-label", `Open ${c.name}`);
-    const n = $(".pill", e); n.setAttribute("aria-pressed", val(c, "night") === "on");
+    const n = $(".pill", e); n.setAttribute("aria-pressed", val(c, "night") === "on"); $("span", n).textContent = nightText(c);
     $(".tags", e).innerHTML = (c.online ? `<span class="tag live">Live</span>` : `<span class="tag">Offline</span>`) + (c.recording ? `<span class="tag recording">Rec</span>` : "") + (c.online && c.motion ? `<span class="tag move">Motion</span>` : "");
   });
   $("#btn-add").hidden = !loaded; $("#welcome").hidden = !loaded || cams.length > 0; $("#btn-alerts").hidden = loaded && !cams.length; g.classList.toggle("empty", !cams.length);
@@ -102,7 +108,7 @@ function openCam(id) {
     <div class="vbody"><aside class="panel"><div class="tabs" role="tablist"></div><div id="tab"></div></aside>
     <div class="stagecol"><div class="stage"><img alt="Live picture"><div class="dead" hidden><strong>Camera is offline</strong><span></span></div><span class="tag zoomed" hidden></span><button class="round exit" data-a="full" aria-label="Leave full screen"><i data-i="close"></i></button></div>
     <div class="quick">${[["night", "moon", "Night"], ["mirror", "mirror", "Mirror"], ["rotate", "rotate", "Rotate"], ["photo", "photo", "Photo"], ["rec", "film", "Recordings"], ["full", "expand", "Full screen"]]
-      .map(([a, i, t]) => `<button data-a="${a}"><span class="round"><i data-i="${i}"></i></span>${t}</button>`).join("")}</div><div class="presets" aria-label="Picture presets"></div></div></div>`;
+      .map(([a, i, t]) => `<button data-a="${a}"><span class="round"><i data-i="${i}"></i></span><span>${t}</span></button>`).join("")}</div><div class="presets" aria-label="Picture presets"></div></div></div>`;
   drawIcons(v); $$('[data-a=prev],[data-a=next]', v).forEach(b => b.hidden = cams.length < 2);
   zoom.bind($(".stage", v)); drawPresets(c); drawTab(); syncViewer(); drawGrid();
   $("[data-a=back]", v).focus({ preventScroll: true });
@@ -160,7 +166,7 @@ function syncViewer() {
   const img = $(".stage img", v); play(img, c.online && !document.hidden ? src(c.id, "stream", { full: 1 }) : ""); img.hidden = !c.online;
   if (c.width) $(".stage", v).style.setProperty("--ar", `${c.width}/${c.height}`);
   $(".stage .dead", v).hidden = c.online; $(".stage .dead span", v).textContent = ago(c.frame_age_s);
-  $("[data-a=night]", v).setAttribute("aria-pressed", val(c, "night") === "on"); $("[data-a=mirror]", v).setAttribute("aria-pressed", !!val(c, "mirror")); $("[data-a=photo]", v).disabled = !c.online;
+  $("[data-a=night]", v).setAttribute("aria-pressed", val(c, "night") === "on"); $("[data-a=night] > span:last-child", v).textContent = nightText(c); $("[data-a=mirror]", v).setAttribute("aria-pressed", !!val(c, "mirror")); $("[data-a=photo]", v).disabled = !c.online;
   const p = matchPreset(c); $$("[data-preset]", v).forEach(b => b.setAttribute("aria-pressed", b.dataset.preset === p));
   $$("[data-k]", v).forEach(e => { const x = val(c, e.dataset.k) ?? 0; if (document.activeElement !== e || pending[c.id]?.[e.dataset.k] === undefined) e.value = x;
     const o = $("output", e.closest(".field")); if (o) o.textContent = e.dataset.k === "fps" ? x : x > 0 ? "+" + x : x; });
