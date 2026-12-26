@@ -46,6 +46,7 @@ struct WirelessUpdate {
   bool (*from_pi)(httpd_req_t*);        // is the caller the paired Pi?
   void (*stop_camera)(void);            // stop everything that uses the camera, the flash or much memory
   bool (*healthy)(void);                // true once the camera delivers pictures
+  bool any_board;                       // only for the starter: takes files for every board type with the same chip
 };
 
 static WirelessUpdate wu_cfg;
@@ -256,7 +257,7 @@ static esp_err_t wu_update_handler(httpd_req_t* req) {
     return wu_reply(req, "400 Bad Request", "missing or bad headers");
   snprintf(text, sizeof(text), "%s|%s|%u|%s", nonce, board, (unsigned)req->content_len, sha_hex);
   if (!wu_hmac(key, text, right) || !wu_equal(mac, right, 32)) return wu_reply(req, "403 Forbidden", "wrong key");
-  if (strcmp(board, wu_cfg.board)) return wu_reply(req, "409 Conflict", "this file is for another board");
+  if (!wu_cfg.any_board && strcmp(board, wu_cfg.board)) return wu_reply(req, "409 Conflict", "this file is for another board");
   if (wu_trial) return wu_reply(req, "409 Conflict", "the last update is still on trial");
   const esp_partition_t* to = esp_ota_get_next_update_partition(NULL);
   if (!to || to == esp_ota_get_running_partition()) return wu_reply(req, "409 Conflict", "no second firmware area: flash once by USB");

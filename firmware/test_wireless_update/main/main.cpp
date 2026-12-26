@@ -3,6 +3,7 @@
 #include "esp_app_desc.h"
 #include "esp_eth.h"
 #include "esp_event.h"
+#include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_partition.h"
 #include "nvs_flash.h"
@@ -18,11 +19,13 @@ static void stop_camera() { puts("camera stopped"); }
 static bool healthy() { return T_MODE != 2 && esp_timer_get_time() > 2000000; }
 
 // "wifi" stands for the saved Wi-Fi: set once by the test, must survive updates and vanish after a USB upload.
+// "?ns=board&key=name" reads another saved text, for ../test_starter.
 static esp_err_t saved(httpd_req_t* req) {
-  nvs_handle_t h; char v[16] = ""; size_t n = sizeof(v);
-  if (nvs_open("wifi", NVS_READWRITE, &h) == ESP_OK) {
+  nvs_handle_t h; char v[40] = "", q[48], ns[16] = "wifi", key[16] = "ssid"; size_t n = sizeof(v);
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) { httpd_query_key_value(q, "ns", ns, sizeof(ns)); httpd_query_key_value(q, "key", key, sizeof(key)); }
+  if (nvs_open(ns, NVS_READWRITE, &h) == ESP_OK) {
     if (req->method == HTTP_POST) { nvs_set_str(h, "ssid", "home"); nvs_commit(h); }
-    nvs_get_str(h, "ssid", v, &n); nvs_close(h);
+    nvs_get_str(h, key, v, &n); nvs_close(h);
   }
   return httpd_resp_sendstr(req, v);
 }
@@ -32,7 +35,10 @@ extern "C" void app_main() {
   puts(WU_FILE_TAG(T_BOARD, T_VERSION));
   nvs_flash_init();
   clean_after_upload();
-  static const WirelessUpdate update = {T_BOARD, T_VERSION, "esp32cam-test01", from_pi, stop_camera, healthy};
+  static char id[24]; uint8_t mac[6];
+  esp_read_mac(mac, ESP_MAC_WIFI_STA);
+  snprintf(id, sizeof(id), "esp32cam-%02x%02x%02x", mac[3], mac[4], mac[5]);
+  static const WirelessUpdate update = {T_BOARD, T_VERSION, id, from_pi, stop_camera, healthy};
   wu_begin(update);
   esp_netif_init(); esp_event_loop_create_default();
   esp_netif_config_t nc = ESP_NETIF_DEFAULT_ETH();

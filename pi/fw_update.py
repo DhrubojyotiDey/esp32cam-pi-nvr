@@ -30,6 +30,7 @@ from urllib.parse import urlsplit
 CONF_DIR = Path(os.environ.get("CONF_DIR", "/etc/esp32cam-nvr.d"))
 CAMERAS_JSON = Path(os.environ.get("CAMERAS_JSON", str(CONF_DIR / "cameras.json")))
 DIR = Path(os.environ.get("FIRMWARE_DIR", "/var/lib/esp32cam-nvr/firmware"))
+BUNDLED = Path(os.environ.get("FIRMWARE_BUNDLED", str(Path(__file__).resolve().parent / "firmware")))   # .bin files that come with the web app
 BOARD_PORT = int(os.environ.get("BOARD_PORT", "80"))
 CHECK_EVERY = float(os.environ.get("FIRMWARE_CHECK_EVERY", "60"))
 RESULT_WAIT = float(os.environ.get("FIRMWARE_RESULT_WAIT", "480"))    # longer than the camera's own 5 minute trial
@@ -39,12 +40,14 @@ KEEP_FILES = 5                                                        # per boar
 ID_RE = re.compile(r"^[a-z0-9-]{3,40}$")
 TAG_RE = re.compile(rb"ESPCAM-FIRMWARE\|([a-z0-9-]{3,39})\|([A-Za-z0-9._-]{1,31})\|END")
 CHIPS = {0: "ESP32", 9: "ESP32-S3"}
+STARTERS = {"starter-esp32": "ESP32", "starter-esp32s3": "ESP32-S3"}   # new boards, see setup_camera.py
 
 _LOCK = threading.RLock()                                             # files on disk and the values below
 _BOARD_LOCK = threading.Lock()                                        # one conversation with the cameras at a time
 _STATE, _HOSTS, _WRONG = {}, {}, []
 _JOB = {}
 _LAST_SCAN = {}
+ON_SETUP = []                                                         # called with (camera id, choices) after a new board was set up
 
 
 def log(*a):
@@ -149,6 +152,21 @@ def add_file(data):
         _write("files.json", [info] + rest)
     log(f"new file: {info['board']} {info['version']} ({info['size']} bytes)")
     return info
+
+
+def import_bundled():
+    """Offers the firmware that was installed with the web app. Each file once, so a deleted one stays deleted."""
+    seen = _read("bundled.json", [])
+    for p in sorted(BUNDLED.glob("*.bin")) if BUNDLED.is_dir() else []:
+        try:
+            data = p.read_bytes()
+            fid = hashlib.sha256(data).hexdigest()[:16]
+            if fid not in seen:
+                add_file(data)
+                seen.append(fid)
+                _write("bundled.json", seen)
+        except (OSError, Problem) as e:
+            log(f"{p.name} not used: {e}")
 
 
 def delete_file(fid):
@@ -317,7 +335,7 @@ def _send(cid, cam, info, data):
         raise Problem("The camera is offline")
     if "nonce" not in st:
         raise Problem("Upload firmware with wireless update support once by USB first")
-    if st["board"] != info["board"]:
+    if st["board"] != info["board"] and STARTERS.get(st["board"], "-") != info["chip"]:
         raise Problem(f"This file is for {info['board']}, the camera is {st['board']}")
     if st["trial"]:
         raise Problem("The camera is still testing its last update. Try again in a few minutes")
@@ -358,6 +376,8 @@ def _result(cid, cam, info, sent):
                 return
             _step(cid, "checking", "The new version is running and being tested")
         elif st["uptime_s"] < time.time() - sent:
+            if st["board"] in STARTERS:
+                raise Problem("The camera firmware did not get a picture or could not reach the Pi, so the board went back to the starter")
             raise Problem(f"The new version did not work, so the camera went back to {st['version']}")
     raise Problem("The camera did not come back" if st is None else "The camera did not confirm the new version")
 
@@ -366,7 +386,7 @@ def _run(cids, info, resume=None):
     ok = True
     try:
         data = b"" if resume else (DIR / (info["id"] + ".bin")).read_bytes()
-        cams = cameras()
+        cams = {**cameras(), **_JOB.get("extra", {})}
         for cid in cids:
             try:
                 if cid not in cams:
@@ -392,12 +412,37 @@ def _run(cids, info, resume=None):
     except Exception as e:                             # never leave the page showing a job that has died
         log(f"update stopped: {e!r}")
         ok = False
+    if ok and _JOB.get("setup"):
+        for fn in ON_SETUP:
+            try:
+                fn(cids[0], _JOB["setup"])
+            except Exception as e:
+                log(f"{cids[0]}: could not store the choices: {e!r}")
     with _LOCK:
         for c in _JOB["cameras"].values():
             if c["state"] not in ("done", "failed"):
                 c.update(state="skipped", text="Not updated", percent=None)
         _JOB.update(state="done" if ok else "failed", finished=time.time())
         _write("job.json", _JOB)
+
+
+def start_setup(fid, cid, cam, choices):
+    """Installs camera firmware on a new board that still runs the starter."""
+    with _LOCK:
+        if running():
+            raise Problem("An update is already running", 409)
+        info = next((f for f in files() if f["id"] == fid), None)
+        if not info:
+            raise Problem("File not found", 404)
+        _begin([cid], info, extra={cid: cam}, setup=choices)
+
+
+def _begin(cids, info, **more):
+    _JOB.clear()
+    _JOB.update(state="running", started=time.time(), finished=None, file=info,
+                cameras={c: {"state": "waiting", "text": "", "percent": None} for c in cids}, **more)
+    _write("job.json", _JOB)
+    threading.Thread(target=_run, args=(cids, info), daemon=True).start()
 
 
 def start_update(fid, want):
@@ -416,11 +461,7 @@ def start_update(fid, want):
             if not isinstance(want, list) or not want or not all(isinstance(c, str) and c in known for c in want):
                 raise Problem("Camera not found", 404)
             cids = list(dict.fromkeys(want))
-        _JOB.clear()
-        _JOB.update(state="running", started=time.time(), finished=None, file=info,
-                    cameras={c: {"state": "waiting", "text": "", "percent": None} for c in cids})
-        _write("job.json", _JOB)
-    threading.Thread(target=_run, args=(cids, info), daemon=True).start()
+        _begin(cids, info)
 
 
 # ------------------------------------------------------------------ for the page
@@ -441,6 +482,8 @@ def overview():
             c["note"] = "Offline"
         elif "nonce" not in st:
             c["note"] = "Needs one USB upload of firmware with wireless update support"
+        elif st["board"] in STARTERS:
+            c["note"] = "New board. Use \"Setup new camera asset\""
         elif not st["max_size"]:
             c["note"] = "Needs one USB upload to make room for wireless updates"
         elif st["has_key"] and cid not in _read("keys.json", {}):
@@ -533,6 +576,7 @@ def _loop():
 def start():
     """Starts the background check. Picks up an update that was running when the Pi or the service restarted."""
     DIR.mkdir(parents=True, exist_ok=True)
+    import_bundled()
     old = _read("job.json", {})
     _JOB.clear()
     _JOB.update(old)

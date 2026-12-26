@@ -1,6 +1,7 @@
 # Firmware updates over Wi-Fi
 
 Covers the ESP32-CAM (`firmware/esp32cam_motion`, from `motion-7`) and the ESP32-S3 camera (`firmware/s3-ov3660-bench`, from `s3-1.2`).
+New boards are easier with the starter, see [new-cameras.md](new-cameras.md).
 The MaixDuino is not covered: its K210 chip can only be written over USB.
 
 ## Once per camera, by USB
