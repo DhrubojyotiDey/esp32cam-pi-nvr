@@ -26,7 +26,10 @@
 //   "ESP32CAM-Setup". Join it with a phone, the setup page opens (or go to http://192.168.4.1).
 //
 // SERIAL MONITOR (115200): a status line every 10 s. Send  i = status now,  f = forget Wi-Fi and pairing,
-//   d = back to default picture settings.
+//   d = back to default picture settings,  z = next zoom step (1x, 1.5x, 2x) in the middle of the picture.
+//
+// ZOOM (experimental, OV3660 only): /settings?zoom=200&zoom_x=50&zoom_y=50 from the Pi. zoom is in percent, up to 200 at
+//   XGA and 320 at VGA; zoom_x and zoom_y (0-100) choose the part of the view. Motion detection then sees only that part.
 
 #include "esp_camera.h"
 #include "jpeg_decoder.h"
@@ -53,7 +56,7 @@ extern "C" {
 #include "nvs_flash.h"
 
 // ---------------- SETTINGS ----------------
-#define FW_VERSION        "motion-5"
+#define FW_VERSION        "motion-6c"
 #define AP_SSID           "ESP32CAM-Setup"
 
 // Defaults. The Pi page (Camera settings) can change them later; the board remembers those changes.
@@ -105,6 +108,7 @@ extern "C" {
 // ======================= types (kept first: the Arduino IDE generates prototypes) =======================
 struct JHuff { uint16_t code; uint8_t len; };
 struct JBits { uint8_t* p; uint32_t acc; int n; };
+struct ZoomWindow { int x0, y0, x1, y1, total_x, total_y; bool scale; };   // part of the sensor to read
 struct MBox  { int16_t x, y, w, h; int cells; };       // in grid cells
 struct Slot  { uint8_t* buf; size_t len; uint32_t seq; int refs; bool writing; };
 struct EncJob { const uint8_t* yuv; int w, h, row0, row1; uint8_t* out; size_t cap; size_t len; uint32_t us; };
@@ -513,6 +517,75 @@ static void apply_sensor_settings() {
   xSemaphoreGive(g_sensor_lock);
 }
 
+// ---- zoom (OV3660 only, experimental) ----
+// The full view joins 2x2 sensor pixels into one. Zooming reads a smaller part of the sensor with every pixel, so
+// it shows real extra detail. It ends where the part is as small as the picture: 2x at XGA, 3.2x at VGA.
+// Not saved: a restart brings the full view back.
+static volatile int      g_zoom = 100, g_zoom_x = 50, g_zoom_y = 50;   // percent; x 0 = left edge, y 0 = top edge
+static volatile uint32_t g_skip_until = 0;     // pictures taken while the sensor changes over are thrown away
+
+//==ZOOM-BEGIN==
+// Largest part of the 2048x1536 sensor that has the shape of the picture (as in Espressif's driver).
+static void zoom_base(int out_w, int out_h, int* w, int* h) {
+  if (out_w * 9 == out_h * 16)     { *w = 1920; *h = 1080; }
+  else if (out_w * 4 == out_h * 5) { *w = 1920; *h = 1536; }
+  else                             { *w = 2048; *h = 1536; }
+}
+
+static int zoom_max(int out_w, int out_h) {
+  int w, h;
+  zoom_base(out_w, out_h, &w, &h);
+  const int a = w * 100 / out_w, b = h * 100 / out_h;
+  return a < b ? a : b;
+}
+
+static ZoomWindow zoom_window(int out_w, int out_h, int zoom, int x_pct, int y_pct) {
+  int w, h;
+  zoom_base(out_w, out_h, &w, &h);
+  w = (w * 100 / zoom) & ~3;                  // even positions keep the colour pattern of the pixels intact
+  h = (w * out_h / out_w) & ~1;               // same shape as the picture
+  if (w < out_w) w = out_w;                   // the sensor can only scale down
+  if (h < out_h) h = out_h;
+  ZoomWindow z;
+  z.x0 = ((2048 - w) * x_pct / 100) & ~1;
+  z.y0 = ((1536 - h) * y_pct / 100) & ~1;
+  z.x1 = z.x0 + w + 32 - 1;                   // the sensor needs a border of 16 and 6 pixels around the picture
+  z.y1 = z.y0 + h + 12 - 1;
+  z.total_x = 2300;
+  z.total_y = h + 12 + 32;                    // fewer lines to read = the frame rate stays up
+  z.scale = w != out_w || h != out_h;
+  return z;
+}
+//==ZOOM-END==
+
+static bool zoom_supported() {
+  sensor_t* s = esp_camera_sensor_get();
+  return s && !g_raw && s->id.PID == OV3660_PID;
+}
+
+static bool set_zoom(int zoom, int x_pct, int y_pct) {
+  if (!zoom_supported()) return false;
+  sensor_t* s = esp_camera_sensor_get();
+  zoom  = constrain(zoom, 100, zoom_max(g_w, g_h));
+  x_pct = constrain(x_pct, 0, 100);
+  y_pct = constrain(y_pct, 0, 100);
+  xSemaphoreTake(g_sensor_lock, portMAX_DELAY);
+  g_skip_until = (millis() + 2000) | 1;
+  int e;
+  if (zoom == 100) e = s->set_framesize(s, s->status.framesize);
+  else {
+    // A mirrored picture starts at the other end of the sensor.
+    const ZoomWindow z = zoom_window(g_w, g_h, zoom, g_set.hmirror ? 100 - x_pct : x_pct, g_set.vflip ? 100 - y_pct : y_pct);
+    e = s->set_res_raw(s, z.x0, z.y0, z.x1, z.y1, 16, 6, z.total_x, z.total_y, g_w, g_h, z.scale, false);
+  }
+  if (e == 0) { g_zoom = zoom; g_zoom_x = x_pct; g_zoom_y = y_pct; }
+  g_skip_until = (millis() + 250) | 1;
+  xSemaphoreGive(g_sensor_lock);
+  motion_reset();                             // the scene looks different now: learn it again
+  Serial.printf("zoom %d.%02dx at %d%%,%d%%: %s\n", zoom / 100, zoom % 100, x_pct, y_pct, e == 0 ? "ok" : "the camera refused it");
+  return e == 0;
+}
+
 // Called a few times per second with the brightness of the picture. Automatic: dark = the camera is at its
 // gain limit and the picture is still dark; day = it needs little gain again.
 static void night_check(int light) {
@@ -795,10 +868,15 @@ static void camera_task(void*) {
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) {
       Serial.printf("camera: no picture (%d)\n", ++fails);
+      if (fails == 2 && g_zoom != 100) set_zoom(100, 50, 50);
       if (fails >= 5) { Serial.println("camera: giving up, restarting the board"); delay(200); ESP.restart(); }
       continue;
     }
     fails = 0;
+    if (g_skip_until) {
+      if ((int32_t)(millis() - g_skip_until) < 0) { esp_camera_fb_return(fb); continue; }
+      g_skip_until = 0;
+    }
     if (g_raw && fb->len != (size_t)g_w * g_h * 2) { g_dropped = g_dropped + 1; esp_camera_fb_return(fb); continue; }
 
     if (g_raw && g_ai_on && (int32_t)(millis() - next_motion) >= 0) {
@@ -1039,7 +1117,7 @@ static String status_json() {
   j = "{\"id\":\"" + g_host + "\",\"fw\":\"" FW_VERSION "\",\"sensor\":\"" + g_sensor + "\",\"camera_makes_jpeg\":" + (g_raw ? "false" : "true") +
       ",\"width\":" + g_w + ",\"height\":" + g_h + ",\"fps_camera\":" + String(g_fps_cam, 1) + ",\"fps_sent\":" + String(g_fps_sent, 1) +
       ",\"jpeg_kb\":" + String(g_last_len / 1024.0f, 1) + ",\"encode_ms\":" + String(g_encode_us / 1000.0f, 1) +
-      ",\"send_packets\":" + g_packets + ",\"night\":" + (g_night ? "true" : "false") + ",\"gain\":" + g_gain + ",\"gain_limit\":" + g_day_ceiling +
+      ",\"zoom\":" + g_zoom + ",\"send_packets\":" + g_packets + ",\"night\":" + (g_night ? "true" : "false") + ",\"gain\":" + g_gain + ",\"gain_limit\":" + g_day_ceiling +
       ",\"light\":" + g_light + ",\"colour\":" + g_colour + ",\"dropped\":" + g_dropped + ",\"motion_enabled\":" + (g_ai_on ? "true" : "false") + ",\"motion\":" + (g_motion ? "true" : "false") +
       ",\"motion_events\":" + g_motion_events + ",\"motion_ms\":" + String(g_motion_us / 1000.0f, 1) +
       ",\"reports_ok\":" + g_posts_ok + ",\"reports_failed\":" + g_posts_bad +
@@ -1094,14 +1172,24 @@ static esp_err_t settings_handler(httpd_req_t* req) {
     changed |= query_int(q, "sharpness", -2, 2, &g_set.sharpness);
     changed |= query_int(q, "hmirror", 0, 1, &g_set.hmirror);
     changed |= query_int(q, "vflip", 0, 1, &g_set.vflip);
+    const bool flipped = changed && (httpd_query_key_value(q, "hmirror", v, sizeof(v)) == ESP_OK || httpd_query_key_value(q, "vflip", v, sizeof(v)) == ESP_OK);
     if (changed) { save_settings(); apply_sensor_settings(); }
+    int zoom = g_zoom, zx = g_zoom_x, zy = g_zoom_y;               // not saved, see set_zoom()
+    bool move = query_int(q, "zoom", 100, 640, &zoom);
+    move |= query_int(q, "zoom_x", 0, 100, &zx);
+    move |= query_int(q, "zoom_y", 0, 100, &zy);
+    if ((move || (flipped && zoom != 100)) && !set_zoom(zoom, zx, zy)) {
+      httpd_resp_set_status(req, "400 Bad Request");
+      return send_json(req, "{\"ok\":false,\"error\":\"zoom needs an OV3660 camera\"}");
+    }
     // The picture buffers are sized at start-up, so a new resolution needs a restart (about 10 s).
     if (restart) g_restart_at = (millis() + 1000) | 1;
   }
   String j = String("{\"ok\":true,\"sensor\":\"") + g_sensor + "\",\"framesize\":\"" + (restart ? g_set.size : g_size) +
              "\",\"quality\":" + g_set.quality + ",\"fps\":" + g_set.fps + ",\"packets\":" + g_set.packets + ",\"night\":" + g_set.night + ",\"brightness\":" + g_set.brightness +
              ",\"contrast\":" + g_set.contrast + ",\"sharpness\":" + g_set.sharpness + ",\"hmirror\":" + g_set.hmirror +
-             ",\"vflip\":" + g_set.vflip + ",\"restarting\":" + (restart ? "true" : "false") + "}";
+             ",\"vflip\":" + g_set.vflip + ",\"zoom\":" + g_zoom + ",\"zoom_x\":" + g_zoom_x + ",\"zoom_y\":" + g_zoom_y +
+             ",\"zoom_max\":" + (zoom_supported() ? zoom_max(g_w, g_h) : 100) + ",\"restarting\":" + (restart ? "true" : "false") + "}";
   return send_json(req, j);
 }
 
@@ -1189,13 +1277,13 @@ h1{font-size:22px;font-weight:700;margin:52px 0 0;line-height:32px;overflow-wrap
 section{display:flex;flex-direction:column;flex:1}
 .g{background:#2c2c2e;border-radius:27px;margin-top:36px;overflow:hidden}
 #l{max-height:315px;overflow-y:auto}
-.r{display:flex;align-items:center;width:100%;height:63px;padding:0 29px 0 0;background:none;border:0;color:inherit;
+.r{display:flex;align-items:center;width:100%;height:63px;padding:0 29px;background:none;border:0;color:inherit;
  font:inherit;text-align:left;cursor:pointer;position:relative}
-.r:after{content:"";position:absolute;left:40px;right:0;bottom:0;height:1px;background:#3c3c3e}
-.r>i{width:52px;padding-left:25px;flex:none;visibility:hidden;line-height:0}.r[aria-checked=true]>i{visibility:visible}
+.r:after{content:"";position:absolute;left:29px;right:0;bottom:0;height:1px;background:#3c3c3e}
+.r[aria-checked=true],.r:active{background:#34609c}
 .r>span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .r>svg{flex:none;margin-left:13px}
-.k{color:#408ff8;background:none;border:0;font:inherit;cursor:pointer;padding:0 40px;height:68px;text-align:left;width:100%}
+.k{color:#408ff8;background:none;border:0;font:inherit;cursor:pointer;padding:0 29px;height:68px;text-align:left;width:100%}
 .b{width:365px;max-width:100%;height:52px;border-radius:26px;border:1px solid #6db2e9;background:#408ff8;color:#acffff;
  font:inherit;font-weight:600;margin:auto auto 0;flex:none;cursor:pointer}
 .b:disabled{opacity:.4}
@@ -1212,7 +1300,7 @@ section{display:flex;flex-direction:column;flex:1}
 .w{width:44px;height:44px;margin:70px auto 0;border-radius:50%;border:4px solid #3c3c3e;border-top-color:#408ff8;animation:a 1s linear infinite}
 @keyframes a{to{transform:rotate(1turn)}}
 @media(max-width:600px){main{padding:30px 20px 24px;min-height:min(738px,calc(100dvh - 24px))}h1{margin-top:28px}.g{margin-top:22px}
- .r{padding-right:18px}.r>i{width:44px;padding-left:18px}.r:after{left:32px}.r>svg{margin-left:9px}.k{padding:0 0 0 32px;white-space:nowrap}.k.t{padding:14px 0 0}}
+ .r{padding:0 20px}.r:after{left:20px}.r>svg{margin-left:9px}.k{padding:0 0 0 20px;white-space:nowrap}.k.t{padding:14px 0 0}}
 @media(max-width:380px){body{font-size:16px}}
 @media(max-height:760px){main{min-height:0}h1{margin-top:24px}.g{margin-top:20px}#l{max-height:max(126px,calc(100vh - 420px))}}
 </style>
@@ -1231,16 +1319,15 @@ section{display:flex;flex-direction:column;flex:1}
 const $=i=>document.getElementById(i);let nets=[],sel=null,other=false,open=false,timer;
 const wifi=n=>'<svg width=16 height=12 viewBox="0 0 62 45" fill=none stroke=#fff stroke-width=8.6><path d="M3.4 16.4a39 39 0 0 1 55.2 0"'+(n<3?' opacity=".3"':'')+'/><path d="M13.3 26.3a25 25 0 0 1 35.4 0"'+(n<2?' opacity=".3"':'')+'/><path d="M31 44l-9.2-9.2a13 13 0 0 1 18.4 0z" fill=#fff stroke=none /></svg>';
 const lock='<svg width=11 height=15 viewBox="0 0 11 15"><path d="M2.6 7V4.2a2.9 2.9 0 0 1 5.8 0V7" fill=none stroke=#fff stroke-width=1.6 /><rect y=6.2 width=11 height=8.6 rx=1.8 fill=#fff /></svg>';
-const tick='<svg width=16 height=17 viewBox="0 0 16 17" fill=none stroke=#408ff8 stroke-width=2.2 stroke-linecap=round stroke-linejoin=round><path d="M1.5 9.5l4.3 5.5L14.5 2"/></svg>';
 function show(n){for(const i of[1,2,3])$('s'+i).hidden=i!=n}
 function draw(){
  const l=$('l');l.innerHTML='';
- if(!nets.some(n=>n.s==sel))sel=nets.length?nets[0].s:null;
+ if(!nets.some(n=>n.s==sel))sel=null;
  for(const n of nets){const b=document.createElement('button');b.className='r';b.setAttribute('role','radio');
   b.setAttribute('aria-checked',n.s==sel);
-  b.innerHTML='<i>'+tick+'</i><span></span>'+(n.o?lock:'')+wifi(n.r>-62?3:n.r>-74?2:1);
-  b.children[1].textContent=n.s;
-  b.onclick=()=>{sel=n.s;for(const x of l.children)x.setAttribute('aria-checked',x==b)};l.append(b)}
+  b.innerHTML='<span></span>'+(n.o?lock:'')+wifi(n.r>-62?3:n.r>-74?2:1);
+  b.firstChild.textContent=n.s;
+  b.onclick=()=>{sel=n.s;$('c').disabled=false;for(const x of l.children)x.setAttribute('aria-checked',x==b)};l.append(b)}
  $('c').disabled=!sel;
  $('m').textContent=nets.length?'This camera can only use 2.4 GHz networks.':'No networks found. Looking again…'}
 async function load(){clearTimeout(timer);
@@ -1622,6 +1709,10 @@ void loop() {
     Serial.println("Picture settings back to default, restarting...");
     delay(500);
     ESP.restart();
+  }
+  if (c == 'z' && !g_portal) {
+    const int next = g_zoom < 150 ? 150 : g_zoom < 200 ? 200 : 100;
+    if (!set_zoom(next > zoom_max(g_w, g_h) ? 100 : next, 50, 50)) Serial.println("zoom needs an OV3660 camera");
   }
   if (g_restart_at && (int32_t)(millis() - g_restart_at) > 0) ESP.restart();
 

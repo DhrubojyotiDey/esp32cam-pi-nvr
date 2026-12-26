@@ -41,7 +41,10 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 
 - OV2640/OV3660/OV5640: camera JPEG, default XGA. Modules without JPEG (GC2145 and others): YUV capture, JPEG made on both cores, default VGA, at most SVGA.
 - Motion detection on a 40x30 grid, about 5 checks/s. Reports go to `POST /api/v1/detections` on the paired Pi (`engine: esp32`, `label: motion`).
-- `motion-5` (compiled; the clean start was checked in the QEMU emulator, the setup page in a browser; not yet run on a board):
+- `motion-6c` (compiled, clean start checked in the QEMU emulator, setup page in a browser; zoom NOT yet tried on a camera):
+  - Setup page: no tick. Nothing is selected at first; the touched row is highlighted and Continue becomes available.
+  - Experimental zoom, OV3660 only: `/settings?zoom=200&zoom_x=50&zoom_y=50` (percent) or `z` in the Serial Monitor. It reads a smaller part of the 2048x1536 sensor, so it adds real detail. Limit: 2x at XGA, 3.2x at VGA, because the sensor only scales down. Calculated sensor limit at XGA: 17 fps at 1.25x, 20 at 1.5x, 27 at 2x. Not saved, and two missed pictures return it to the full view.
+- `motion-5` (flashed by the owner on 2026-12-26):
   - The first start after every upload erases the saved Wi-Fi, pairing and settings. The sketch leaves a note at the end of the `otadata` flash area, which each upload overwrites; restarts and power cuts keep everything.
   - New setup page (dark card, network list, password screen). Joining runs in the background: `POST /save` starts it, `/state` reports `trying`, `ok` with the address, or `failed` with the reason. Nothing is saved unless the join works.
 - Since `motion-4`: when Wi-Fi drops, waits 3, 5, 8, 13, then 20 s between retries, but gives a joined network 10 s to hand out an address. The restart after 60 s offline is unchanged.
