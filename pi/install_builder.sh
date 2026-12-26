@@ -18,6 +18,8 @@ case $arch in aarch64) cli=ARM64;; x86_64) cli=64bit;; *) echo "No build tools f
 [ -d "$ROOT" ] || mkdir -p "$ROOT" 2>/dev/null || sudo install -d -o "$(id -un)" -g "$(id -gn)" "$ROOT"
 cd "$ROOT"; mkdir -p done download bin
 ROOT=$PWD
+NINJA_SHA_aarch64=5c25c6570b0155e95fce5918cb95f1ad9870df5768653afe128db822301a05a1
+curl() { command curl --connect-timeout 10 "$@"; }    # one of GitHub's servers did not answer from the owner's network
 say() { echo "$(date +%H:%M:%S) $*"; }
 once() { [ -e "done/$1" ] || { say "$1"; "step_$1"; touch "done/$1"; }; }
 # get <url> <sha256> <file>
@@ -78,7 +80,17 @@ step_idf() {
 }
 step_idf_parts() { git -C idf submodule --quiet update --init --depth 1 --recursive --jobs 4; }
 step_idf_tools() {
-  IDF_TOOLS_PATH=$ROOT/idf-tools python3 idf/tools/idf_tools.py --non-interactive install xtensa-esp-elf cmake ninja esp-rom-elfs > download/idf-tools.log 2>&1 \
+  local ninja=ninja mirror=
+  if [ "$arch" = aarch64 ]; then                      # ESP-IDF v6.0 has no ninja for it, so the same version from its makers
+    ninja=
+    get $GH/ninja-build/ninja/releases/download/v1.12.1/ninja-linux-aarch64.zip $NINJA_SHA_aarch64 download/ninja.zip
+    mkdir -p idf-tools/tools/ninja/1.12.1
+    python3 -c 'import sys,shutil; shutil.unpack_archive(*sys.argv[1:])' download/ninja.zip idf-tools/tools/ninja/1.12.1
+    chmod +x idf-tools/tools/ninja/1.12.1/ninja
+  fi
+  if curl -fsSI -o /dev/null https://dl.espressif.com/ 2>/dev/null; then mirror=dl.espressif.com/github_assets; fi
+  # shellcheck disable=SC2086
+  IDF_GITHUB_ASSETS=$mirror IDF_TOOLS_PATH=$ROOT/idf-tools python3 idf/tools/idf_tools.py --non-interactive install xtensa-esp-elf cmake $ninja esp-rom-elfs > download/idf-tools.log 2>&1 \
     || { tail -n 5 download/idf-tools.log; return 1; }
   rm -rf idf-tools/dist
 }
