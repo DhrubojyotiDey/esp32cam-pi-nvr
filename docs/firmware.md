@@ -61,5 +61,5 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 - Serial: `i` status, `f` forget Wi-Fi and pairing, `d` default picture settings.
 
 ## ESP32-S3 camera (`firmware/s3-ov3660-bench`)
-ESP-IDF v6.0. `s3-1.4` (compiled, NOT yet on the board) has the same `/settings`, `/info` and `/ai` as the ESP32-CAM, night mode, a frame rate limit (`fps`), wiring detection for two S3 boards (the one that worked is remembered),
+ESP-IDF v6.0. `s3-1.6` (compiled, NOT yet on the board) has the same `/settings`, `/info` and `/ai` as the ESP32-CAM, night mode, a frame rate limit (`fps`), wiring detection for two S3 boards (the one that worked is remembered),
 and works with modules without JPEG (YUV, compressed on the board, at most VGA). `/set` and `/status` still work; `sat`, `con` and `ae_level` there are the base picture, `/settings` works on top of it.
