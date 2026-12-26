@@ -280,7 +280,8 @@ $("#btn-settings").onclick = () => {
 
 // ---------- camera firmware (fw_update.py on the Pi) ----------
 let fw = null, fwPass = "", fwTimer, fwBusy = "";      // the password is kept only until the page is reloaded
-const STATES = { waiting: "Waiting", sending: "Sending", restarting: "Restarting", checking: "Testing the new version", done: "Updated", failed: "Failed", skipped: "Not updated" };
+const STATES = { waiting: "Waiting", searching: "Looking for a finished firmware", building: "Building the firmware", sending: "Sending", restarting: "Restarting", checking: "Testing the new version", done: "Updated", failed: "Failed", skipped: "Not updated" };
+const stateText = j => [STATES[j.state] + (j.percent != null && ["building", "sending"].includes(j.state) ? ` ${j.percent} %` : ""), j.text].filter(Boolean).join(". ");
 const fwOpen = () => $("#sheet").open && $("#fw");
 function firmwareSheet() { sheet("Camera firmware", `<div id="fw"><p class="soft">Loading…</p></div>`); clearTimeout(fwTimer); loadFirmware() }
 async function loadFirmware() {
@@ -296,14 +297,14 @@ function drawFirmware() {
   box.innerHTML = fw.cameras.map(c => {
     const j = fw.job?.cameras[c.id], show = j && (run || Date.now() / 1000 - fw.job.finished < 3600);
     return `<div class="fwcam"><div><strong>${esc(cam(c.id)?.name || c.name)}</strong><span class="soft">${esc([c.version && "Version " + c.version, c.note].filter(Boolean).join(" · ") || "Version unknown")}</span>
-      ${show ? `<span class="${j.state === "failed" ? "err" : "soft"}">${esc([STATES[j.state] + (j.percent != null && j.state === "sending" ? ` ${j.percent} %` : ""), j.text].filter(Boolean).join(". "))}</span>${j.state === "sending" ? `<progress max="100" value="${j.percent || 0}"></progress>` : ""}` : ""}</div>
+      ${show ? `<span class="${j.state === "failed" ? "err" : "soft"}">${esc(stateText(j))}</span>${j.state === "sending" || j.state === "building" ? `<progress max="100" value="${j.percent || 0}"></progress>` : ""}` : ""}</div>
       ${c.can_update && c.update ? `<button class="btn main" data-up="${esc(c.id)}" data-file="${esc(c.update.file)}" ${lock}>Install ${esc(c.update.version)}</button>` : ""}</div>` }).join("")
     + newest.map(f => `<div class="btns" style="margin:14px 0"><button class="btn main" data-up="all" data-file="${esc(f.id)}" ${lock}>Update all ${esc(f.board)} cameras to ${esc(f.version)}</button></div>`).join("")
     + (fwPass ? "" : `<form class="field" id="fw-pass" style="margin-top:20px"><label class="lab" for="fw-pw">${fw.password_set ? "Firmware password" : "Choose a firmware password"}</label><input type="password" id="fw-pw" autocomplete="${fw.password_set ? "current" : "new"}-password" required>
       <p class="hint">${fw.password_set ? "Needed to add or install firmware." : "It protects your cameras from firmware changes by others on your network. Don't use your Wi-Fi password."}</p><div class="btns" style="margin-top:10px"><button class="btn">${fw.password_set ? "Unlock" : "Save password"}</button></div></form>`)
-    + `<h3>Firmware files</h3>${fw.files.map(f => `<div class="fwcam"><div><strong>${esc(f.version)}</strong><span class="soft">${esc(f.board)} · ${(f.size / 1e6).toFixed(1)} MB · ${esc(new Date(f.added * 1000).toLocaleDateString([], { dateStyle: "medium" }))}</span></div>${fwPass ? `<button class="btn" data-del="${esc(f.id)}" aria-label="Delete ${esc(f.version)}" ${lock}>Delete</button>` : ""}</div>`).join("") || `<p class="soft">None yet.</p>`}`
+    + `<h3>Firmware files</h3>${fw.files.map(f => `<div class="fwcam"><div><strong>${esc(f.version)}</strong><span class="soft">${f.made_for ? `Made for ${esc(f.made_for)}` : esc(f.board)} · ${(f.size / 1e6).toFixed(1)} MB · ${esc(new Date(f.added * 1000).toLocaleDateString([], { dateStyle: "medium" }))}</span></div>${fwPass ? `<button class="btn" data-del="${esc(f.id)}" aria-label="Delete ${esc(f.version)}" ${lock}>Delete</button>` : ""}</div>`).join("") || `<p class="soft">None yet.</p>`}`
     + (fwPass ? `<div class="btns" style="margin-top:14px"><label class="btn main">${esc(fwBusy || "Add a .bin file")}<input type="file" id="fw-file" accept=".bin" class="hidden-file" ${lock}></label></div>` : "")
-    + `<p class="hint">Cameras update one at a time and are offline for about a minute. If a new version doesn't work, the camera goes back to its old one.</p>`;
+    + `<p class="hint">Cameras update one at a time and are offline for about a minute. If a new version doesn't work, the camera goes back to its old one. Firmware files stay on the Pi until you delete them.</p>`;
 }
 async function fwPost(path, body, raw, base = "/api/v1/firmware") {
   const r = await fetch(base + path, { method: "POST", headers: { "Content-Type": raw ? "application/octet-stream" : "application/json", "X-Firmware-Password": fwPass }, body: raw ? body : JSON.stringify(body) });
@@ -328,6 +329,7 @@ $("#sheet").addEventListener("change", async e => {
 $("#sheet").addEventListener("click", async e => {
   const b = e.target.closest("[data-up],[data-del]"); if (!b) return;
   if (!fwPass) return $("#fw-pw").focus();
+  if (b.dataset.del && !b.dataset.sure) { b.dataset.sure = 1; b.textContent = "Tap again to delete"; return }
   b.disabled = true;
   try { await (b.dataset.del ? fwPost("/files/delete", { file: b.dataset.del }) : fwPost("/update", { file: b.dataset.file, cameras: b.dataset.up === "all" ? "all" : [b.dataset.up] })) } catch (x) { toast(x.message) }
   loadFirmware();
@@ -335,13 +337,34 @@ $("#sheet").addEventListener("click", async e => {
 
 // ---------- set up a new camera (setup_camera.py on the Pi) ----------
 // The board runs a small starter firmware and tells what hardware it has. Steps: 0 find, 1 hardware, 2 name and picture, 3 check and install.
-let su = null, suStep = 0, suId = "", suPick = {}, suBusy = "", suError = "", suTimer;
+let su = null, suTested = true, suStep = 0, suId = "", suPick = {}, suBusy = "", suError = "", suTimer;
 const suOpen = () => $("#sheet").open && $("#su"), suBoard = () => su?.boards.find(b => b.id === suId);
 const suPost = (path, body) => fwPost(path, body, false, "/api/v1/setup");
 const options = (list, value) => list.map(o => `<option value="${esc(o.value)}" ${String(o.value) === String(value) ? "selected" : ""}>${esc(o.label)}${o.tried === false ? " (not tested yet)" : ""}</option>`).join("");
 const seg = (k, list) => `<div class="seg">${list.map(([v, t]) => `<button data-su="${k}" data-v="${v}" aria-pressed="${String(suPick[k]) === String(v)}">${t}</button>`).join("")}</div>`;
 const DETAIL = [{ value: 10, label: "Best" }, { value: 15, label: "High" }, { value: 25, label: "Medium" }, { value: 40, label: "Low, smoothest on weak Wi-Fi" }];
-function setupSheet() { suStep = 0; suId = suError = ""; sheet("Add camera assets", `<div id="su"></div>`); drawSetup(); findBoards() }
+async function setupSheet() {
+  suStep = 0; suId = suError = ""; sheet("Add camera assets", `<div id="su"></div>`); drawSetup();
+  let job; try { ({ job } = await api("/api/v1/setup")) } catch {}
+  if (!suOpen() || suStep) return;
+  if (job?.state !== "running") return findBoards();
+  // A build takes minutes and goes on when the page is closed, so show it again.
+  const ids = Object.keys(job.cameras); suId = ids.find(i => !["done", "failed", "skipped", "waiting"].includes(job.cameras[i].state)) || ids[0];
+  suPick = { name: job.cameras[suId]?.name || cam(suId)?.name || "" }; su = { boards: [], job }; suStep = 4; drawSetup(); watchSetup();
+}
+const pinList = b => { const p = b.wiring.pins || []; return Array.isArray(p) ? p : Object.entries(p).map(([name, value]) => ({ name, value })) };
+function badPins(b) {
+  const max = /S3/.test(b.facts[0]?.value) ? 48 : 39, used = {};
+  for (const { name, label } of pinList(b)) {
+    const v = suPick.pins[name], n = label || name.toUpperCase();
+    if (!Number.isInteger(v) || v < -1 || v > max) return `${n}: enter a pin number from 0 to ${max}, or -1 if it is not connected`;
+    if (v >= 0 && used[v]) return `${n} and ${used[v]} have the same pin number`;
+    used[v] = n;
+  }
+}
+const testWiring = body => suRun("Taking a test picture with this wiring. This can take 20 seconds.", async () => {
+  const r = await suPost(`/${suId}/test`, body), n = r.board || r; su.boards = su.boards.map(x => x.id === suId ? n : x); suTested = true;
+});
 async function suRun(text, job) {
   suBusy = text; suError = ""; drawSetup();
   try { await job() } catch (e) { suError = e.message }
@@ -349,8 +372,8 @@ async function suRun(text, job) {
 }
 const findBoards = () => suRun("Looking for new boards. This takes about 10 seconds.", async () => { su = await suPost("/scan", {}) });
 function pickBoard(id) {
-  suId = id; const b = suBoard(); suStep = 1; suError = "";
-  suPick = { wiring: b.wiring.value, firmware: b.firmware.value, name: cam(id)?.name || "", rotate: 0, mirror: false, flip: false, night: "auto", framesize: "XGA", quality: 10 };
+  suId = id; const b = suBoard(); suStep = 1; suError = ""; suTested = true;
+  suPick = { pins: Object.fromEntries(pinList(b).map(p => [p.name, p.value])), wiring: b.wiring.value, firmware: b.firmware.value, name: cam(id)?.name || "", rotate: 0, mirror: false, flip: false, night: "auto", framesize: "XGA", quality: 10 };
 }
 const suImage = b => /^(\/|data:image\/)/.test(b.camera.picture || "") ? `<div class="su-pic"><img alt="Test picture from the new camera" src="${esc(b.camera.picture)}" style="transform:${suStep > 1 ? `scale(${suPick.mirror ? -1 : 1},${suPick.flip ? -1 : 1}) rotate(${suPick.rotate}deg)${suPick.rotate % 180 ? " scale(.75)" : ""}` : "none"}"></div>` : "";
 function drawSetup() {
@@ -361,16 +384,19 @@ function drawSetup() {
   if (suStep === 4) return drawSetupJob(box);
   if (!suStep || !b) {
     suStep = 0;
-    box.innerHTML = `${note}${su?.boards.map(x => `<button class="fwcam su-board" data-board="${esc(x.id)}" ${wait}><div><strong>${esc(cam(x.id)?.name || x.id)}</strong><span class="soft">${esc([x.facts[0]?.value, x.camera.sensor, x.address].filter(Boolean).join(" · "))}</span></div><i>${icon("right")}</i></button>`).join("") || ""}
+    const last = su?.job?.state !== "running" && Date.now() / 1000 - su?.job?.finished < 3600 ? Object.entries(su.job.cameras).filter(([, j]) => j.state === "failed") : [];
+    box.innerHTML = `${note}${last.map(([id, j]) => `<p class="err">${esc(cam(id)?.name || j.name || id)}: ${esc(stateText(j))}</p>`).join("")}${su?.boards.map(x => `<button class="fwcam su-board" data-board="${esc(x.id)}" ${wait}><div><strong>${esc(cam(x.id)?.name || x.id)}</strong><span class="soft">${esc([x.facts[0]?.value, x.camera.sensor, x.address].filter(Boolean).join(" · "))}</span></div><i>${icon("right")}</i></button>`).join("") || ""}
       ${su && !su.boards.length && !suBusy ? `<p>No new board found.</p>` : ""}
       ${removed.length ? `<h3>Removed from this page</h3>${removed.map(x => `<div class="fwcam"><div><strong>${esc(x.name)}</strong><span class="soft">Still recording on the Pi</span></div><button class="btn" data-restore="${esc(x.id)}">Put back</button></div>`).join("")}` : ""}
       <h3>Your camera is not listed?</h3><ol class="su-list"><li>Put the starter firmware on it once by USB.</li><li>Join its Wi-Fi network <strong>ESP32CAM-Setup</strong> with your phone and choose your home Wi-Fi. It then shows you its own address.</li><li>Come back here and search again.</li></ol>
       <div class="btns"><button class="btn" data-su-scan ${wait}>Search again</button></div>`;
   } else if (suStep === 1) {
+    const own = suPick.wiring === "custom", f = b.firmware.choices.find(o => o.value === suPick.firmware);
     box.innerHTML = `${head}<h3>Check the hardware</h3>${suImage(b)}${b.camera.problem ? `<p class="err">${esc(b.camera.problem)}</p>` : ""}${b.problem ? `<p class="err">${esc(b.problem)}</p>` : ""}
       <dl class="kv">${b.address ? `<dt>Address</dt><dd><a href="http://${esc(b.address)}/" target="_blank" rel="noopener">${esc(b.address)}</a></dd>` : ""}${b.facts.map(f => `<dt>${esc(f.label)}</dt><dd>${esc(f.value)}</dd>`).join("")}</dl>
-      <div class="field"><label class="lab" for="su-w">Board wiring</label><select id="su-w" data-su-sel="wiring" ${wait}>${options(b.wiring.choices, suPick.wiring)}</select><p class="hint">Choosing another one takes a new test picture.</p></div>
-      <div class="field"><label class="lab" for="su-f">Firmware</label><select id="su-f" data-su-sel="firmware" ${wait}>${options(b.firmware.choices, suPick.firmware)}</select></div>${note}${nav("Next", b.ready)}`;
+      <div class="field"><label class="lab" for="su-w">Board wiring</label><select id="su-w" data-su-sel="wiring" ${wait}>${options(b.wiring.choices, suPick.wiring)}</select><p class="hint">${own ? "You find the numbers in the pin table of your board's maker. Enter -1 for a pin that is not connected." : "Choosing another one takes a new test picture."}</p></div>
+      ${own ? `<div class="su-pins">${pinList(b).map(p => `<label>${esc(p.label || p.name.toUpperCase())}<input type="number" inputmode="text" min="-1" max="48" data-pin="${esc(p.name)}" value="${esc(suPick.pins[p.name] ?? "")}" ${wait}></label>`).join("")}</div><div class="btns" style="margin:12px 0 20px"><button class="btn" data-su-pins ${wait}>Take a test picture</button></div>` : ""}
+      <div class="field"><label class="lab" for="su-f">Firmware</label><select id="su-f" data-su-sel="firmware" ${wait}>${options(b.firmware.choices, suPick.firmware)}</select>${f?.note ? `<p class="hint">${esc(f.note)}</p>` : ""}</div>${note}${nav("Next", b.ready && suTested)}`;
   } else if (suStep === 2) {
     box.innerHTML = `${head}<h3>Name and picture</h3>${suImage(b)}
       <div class="field"><label class="lab" for="su-n">Camera name</label><input type="text" id="su-n" maxlength="40" value="${esc(suPick.name)}" placeholder="For example Front door"></div>
@@ -383,15 +409,17 @@ function drawSetup() {
     const of = (l, v) => l.find(o => String(o.value) === String(v))?.label || "–";
     box.innerHTML = `${head}<h3>Install the firmware</h3><dl class="kv">${[["Name", suPick.name.trim() || b.id], ["Board wiring", of(b.wiring.choices, suPick.wiring)], ["Camera module", b.camera.sensor || "Unknown"], ["Firmware", of(b.firmware.choices, suPick.firmware)],
         ["Position", [suPick.rotate ? suPick.rotate + "°" : "", suPick.mirror && "mirrored", suPick.flip && "flipped"].filter(Boolean).join(", ") || "As it is"], ["Night mode", suPick.night[0].toUpperCase() + suPick.night.slice(1)], ["Picture", `${suPick.framesize}, ${of(DETAIL, suPick.quality).split(",")[0].toLowerCase()} detail`]].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
-      <p class="hint">Keep the board powered. It takes about a minute and restarts by itself.</p>${note}${nav("Update firmware")}`;
+      <p class="hint">${suPick.firmware === "build" ? "Keep the board powered. If the Pi has to build the firmware first, it can take up to 20 minutes. You can close this page and come back." : "Keep the board powered. It takes about a minute and restarts by itself."}</p>${note}${nav("Update firmware")}`;
   }
 }
 function drawSetupJob(box) {
   const j = su?.job?.cameras[suId], run = su?.job?.state === "running";
-  const text = j ? [STATES[j.state] + (j.percent != null && j.state === "sending" ? ` ${j.percent} %` : ""), j.text].filter(Boolean).join(". ") : "Starting";
-  box.innerHTML = `<h3>${esc(suPick.name.trim() || suId)}</h3><p role="status" class="${j?.state === "failed" ? "err" : ""}">${esc(text)}</p><progress max="100" ${!j || j.state === "restarting" || j.state === "checking" ? "" : `value="${j.state === "done" ? 100 : j.percent || 0}"`} ${j?.state === "failed" ? "hidden" : ""}></progress>
+  const lost = !j && su && su.job !== undefined && !run, moving = !j || ["searching", "restarting", "checking"].includes(j.state) || (j.state === "building" && j.percent == null);
+  const text = j ? stateText(j) : lost ? "This setup is not running any more. The Pi may have restarted. Search again to repeat it." : "Starting";
+  box.innerHTML = `<h3>${esc(suPick.name.trim() || suId)}</h3><p role="status" class="${j?.state === "failed" ? "err" : ""}">${esc(text)}</p><progress max="100" ${moving ? "" : `value="${j.state === "done" ? 100 : j.percent || 0}"`} ${j?.state === "failed" || lost ? "hidden" : ""}></progress>
+    ${j?.state === "searching" || j?.state === "building" ? `<p class="hint">You can close this page. The Pi carries on, and "Add camera assets" shows the progress again.</p>` : ""}
     ${j?.state === "done" ? `<p>The camera is ready. It appears on the home page within about 3 minutes.</p>` : ""}${suError ? `<p class="err">${esc(suError)}</p>` : ""}
-    ${!run && j ? `<div class="btns su-nav">${j.state === "done" ? `<button class="btn main" data-close>Done</button>` : `<button class="btn" data-su-scan>Search again</button>`}</div>` : ""}`;
+    ${!run && (j || lost) ? `<div class="btns su-nav">${j?.state === "done" ? `<button class="btn main" data-close>Done</button>` : `<button class="btn" data-su-scan>Search again</button>`}</div>` : ""}`;
 }
 async function watchSetup() {
   clearTimeout(suTimer); if (!suOpen() || suStep !== 4) return;
@@ -402,10 +430,10 @@ async function suGo(n) {
   if (n < 4) { suStep = n; suError = ""; drawSetup(); $("#sheet").scrollTop = 0; return }
   let ok = false;
   await suRun("Starting…", async () => {
-    const { wiring, firmware, name, ...settings } = suPick;
-    await suPost(`/${suId}/install`, { wiring, firmware, name: name.trim(), settings }); ok = true;
+    const { wiring, pins, firmware, name, ...settings } = suPick;
+    await suPost(`/${suId}/install`, { wiring, ...(wiring === "custom" ? { pins } : {}), firmware, name: name.trim(), settings }); ok = true;
   });
-  if (ok) { suStep = 4; su.job = null; drawSetup(); watchSetup() }
+  if (ok) { suStep = 4; su.job = undefined; drawSetup(); watchSetup() }
 }
 $("#btn-add").onclick = setupSheet;
 $("#sheet").addEventListener("click", async e => {
@@ -417,14 +445,20 @@ $("#sheet").addEventListener("click", e => {
   if (d.board) { pickBoard(d.board); drawSetup() }
   else if (d.suScan !== undefined) { suStep = 0; findBoards() }
   else if (d.suGo) suGo(+d.suGo);
+  else if (d.suPins !== undefined) { suError = badPins(suBoard()) || ""; if (suError) drawSetup(); else testWiring({ wiring: "custom", pins: suPick.pins }) }
   else if (d.su) { suPick[d.su] = d.v === undefined ? !suPick[d.su] : d.su === "rotate" ? +d.v : d.v; const top = $("#sheet").scrollTop; drawSetup(); $("#sheet").scrollTop = top; $(`[data-su="${d.su}"]${d.v === undefined ? "" : `[data-v="${d.v}"]`}`).focus({ preventScroll: true }) }
 });
-$("#sheet").addEventListener("input", e => { if (e.target.id === "su-n") suPick.name = e.target.value });
+$("#sheet").addEventListener("input", e => { if (e.target.id === "su-n") suPick.name = e.target.value;
+  const pin = e.target.dataset.pin; if (!pin) return;
+  suPick.pins[pin] = e.target.value === "" ? null : +e.target.value; suTested = false; $('#su [data-su-go="2"]').disabled = true;      // a changed pin needs a new test picture
+});
 $("#sheet").addEventListener("change", e => {
   const k = e.target.dataset.suSel; if (!k) return;
   const list = k === "wiring" || k === "firmware" ? suBoard()[k].choices : null, v = list ? list.find(o => String(o.value) === e.target.value).value : k === "quality" ? +e.target.value : e.target.value;
   suPick[k] = v;
-  if (k === "wiring") suRun("Taking a test picture with this wiring. This can take 20 seconds.", async () => { const r = await suPost(`/${suId}/test`, { wiring: v }), n = r.board || r; su.boards = su.boards.map(x => x.id === suId ? n : x) });
+  if (k === "firmware") drawSetup();
+  if (k !== "wiring") return;
+  if (v === "custom") { suTested = false; suError = ""; drawSetup() } else testWiring({ wiring: v });
 });
 
 // ---------- alerts and new cameras (from the hub) ----------
