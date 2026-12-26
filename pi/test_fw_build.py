@@ -166,8 +166,9 @@ class Getting(unittest.TestCase):
         self.builder(lambda key: self.bin())
         fw._begin(["cam-n"], fw._planned(self.p), extra={"cam-n": {"name": "", "push": False, "host": "127.0.0.1"}}, setup={"name": "", "settings": {}})
         t = time.time()
-        while self.states[-1:] != ["building"] and time.time() - t < 5: time.sleep(.01)
-        saved = fw._read("job.json", {})
+        saved = {}
+        while saved.get("cameras", {}).get("cam-n", {}).get("state") != "building" and time.time() - t < 5:
+            time.sleep(.01); saved = fw._read("job.json", {})
         while fw.running(): time.sleep(.02)
         self.assertEqual(saved["cameras"]["cam-n"]["state"], "building")
         self.cam.build, self.cam.version, self.cam.boot = "22" * 8, "s", time.time() - 100; fw._write("job.json", saved)
