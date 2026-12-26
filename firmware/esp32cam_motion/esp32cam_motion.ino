@@ -66,7 +66,7 @@ extern "C" {
 #include "camera_module.h"
 
 // ---------------- SETTINGS ----------------
-#define FW_VERSION        "motion-9"
+#define FW_VERSION        "motion-10"
 #ifdef BUILD_BOARD                                // built by the Pi for one board, see camera_module.h
 #define FW_BOARD          BUILD_BOARD
 #else
@@ -1210,7 +1210,7 @@ static esp_err_t settings_handler(httpd_req_t* req) {
              "\",\"quality\":" + g_set.quality + ",\"fps\":" + g_set.fps + ",\"packets\":" + g_set.packets +
              ",\"hmirror\":" + g_set.look.hmirror + ",\"vflip\":" + g_set.look.vflip;
   // Only what this module can do: the Pi does the rest itself.
-  if (g_module.look) j += String(",\"night\":") + g_set.night + ",\"brightness\":" + g_set.look.brightness +
+  if (g_module.look) j += String(",\"night\":") + g_set.night + ",\"night_on\":" + (g_night.on ? "true" : "false") + ",\"brightness\":" + g_set.look.brightness +
                           ",\"contrast\":" + g_set.look.contrast + ",\"saturation\":" + g_set.look.saturation;
   if (g_module.detail) j += String(",\"sharpness\":") + g_set.look.sharpness + ",\"denoise\":" + g_set.look.denoise;
   j += String(",\"zoom\":") + g_zoom + ",\"zoom_x\":" + g_zoom_x + ",\"zoom_y\":" + g_zoom_y +

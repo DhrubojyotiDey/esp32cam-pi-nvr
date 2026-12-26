@@ -43,7 +43,7 @@
 #else
 #define FW_BOARD   "esp32s3cam-n16r8"   // wireless updates are accepted only for the same board type
 #endif
-#define FW_VERSION "s3-1.5"
+#define FW_VERSION "s3-1.6"
 #ifndef BUILD_DETECT
 #define BUILD_DETECT 1                   // 0 = without face and person detection, for boards with little memory
 #endif
@@ -714,8 +714,8 @@ static esp_err_t settings_handler(httpd_req_t *req)
     int n = snprintf(out, sizeof out, "{\"ok\":true,\"board\":\"%s\",\"sensor\":\"%s\",\"framesize\":\"%s\",\"quality\":%d,\"fps\":%d,\"hmirror\":%d,\"vflip\":%d",
                      g_board ? g_board->name : "", g_sensor, fs_name(g_fs), g_q, g_fps, g_look.hmirror, g_look.vflip);
     // Only what this module can do: the Pi does the rest itself.
-    if (g_module.look) n += snprintf(out + n, sizeof out - n, ",\"night\":%d,\"brightness\":%d,\"contrast\":%d,\"saturation\":%d",
-                                     g_night_mode, g_look.brightness, g_look.contrast, g_look.saturation);
+    if (g_module.look) n += snprintf(out + n, sizeof out - n, ",\"night\":%d,\"night_on\":%s,\"brightness\":%d,\"contrast\":%d,\"saturation\":%d",
+                                     g_night_mode, g_night.on ? "true" : "false", g_look.brightness, g_look.contrast, g_look.saturation);
     if (g_module.detail) n += snprintf(out + n, sizeof out - n, ",\"sharpness\":%d,\"denoise\":%d", g_look.sharpness, g_look.denoise);
     snprintf(out + n, sizeof out - n, ",\"restarting\":false}");
     return send_json(req, out);

@@ -41,7 +41,11 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 
 - OV2640/OV3660/OV5640: camera JPEG, default XGA. Modules without JPEG (GC2145 and others): YUV capture, JPEG made on both cores, default VGA, at most SVGA.
 - Motion detection on a 40x30 grid, about 5 checks/s. Reports go to `POST /api/v1/detections` on the paired Pi (`engine: esp32`, `label: motion`).
-- `motion-8` (compiled, NOT yet on the board): finds the board wiring by itself (AI-Thinker first, then WROVER-KIT, M5Stack, ESP-EYE; the one that worked is remembered), adds
+- `motion-10` (compiled, rule tested on a PC, NOT yet on the board): colour comes back after night mode. Changing from `night=1` to `night=0` (automatic) starts with colour at once, and
+  automatic night ends when the night picture needs no more gain than the day limit (248) for 10 s. Before, it had to fall below a quarter of that (62). On 2026-12-26 the camera stood at 157 in night mode with a bright picture (light 145) and stayed black and white; with more light it was at 34 and colour came back after 10-15 s.
+  `/settings` also reports `night_on`: whether night mode is active now. The S3 has the same from `s3-1.6`.
+- `motion-9`: adds `build_config.h` for firmware built by the Pi for one board, see [firmware-builds.md](firmware-builds.md).
+- `motion-8` (on the board since 2026-12-26 21:29 IST, installed by the Pi's setup wizard): finds the board wiring by itself (AI-Thinker first, then WROVER-KIT, M5Stack, ESP-EYE; the one that worked is remembered), adds
   `saturation` and `denoise` to `/settings`, and leaves out settings the camera module can't do, so that the Pi does them. Fixes the automatic night switch, which could act at once instead of after 10 s.
   Shared with the S3: [camera_module.h](../firmware/common/camera_module.h), test in `firmware/test_camera_module`.
 - `motion-7` (compiled; update code tested in the QEMU emulator, NOT yet on the board): updates over Wi-Fi from the Pi, see [wireless-updates.md](wireless-updates.md). Needs the "Minimal SPIFFS" partition scheme, so one more USB upload.
