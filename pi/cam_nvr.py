@@ -141,6 +141,18 @@ def stamp(img, text=None):
 
 
 AI_BOX_TTL = _env("AI_BOX_TTL", 5.0, float)   # seconds a pushed label stays on the live view
+# Areas where detections are ignored, in source-frame pixels: "x,y,w,h;x,y,w,h". A detection whose
+# centre falls inside is dropped (e.g. a bracket the Pi model keeps calling "person"). Empty = none.
+def _zones(v):
+    out = []
+    for part in (v or "").split(";"):
+        try:
+            x, y, w, h = [int(float(n)) for n in part.split(",")]
+            out.append((x, y, w, h))
+        except ValueError:
+            pass
+    return out
+AI_IGNORE_ZONES = _zones(_env("AI_IGNORE_ZONES", ""))
 
 
 AI_BOX_TTL = _env("AI_BOX_TTL", 5.0, float)
@@ -149,6 +161,9 @@ ENGINE_TAGS = {"k210": "K210", "pi": "PI", "esp32": "ESP32"}
 
 def store_detections(engine, items, iw, ih, inference_ms=0):
     now = time.time()
+    if AI_IGNORE_ZONES and items:
+        items = [d for d in items if not any(zx <= d["x"] + d["w"] / 2.0 < zx + zw and zy <= d["y"] + d["h"] / 2.0 < zy + zh
+                                             for zx, zy, zw, zh in AI_IGNORE_ZONES)]
     with S.lock:
         S.detections[engine] = {"items": list(items), "iw": iw, "ih": ih, "ts": now,
                                 "inference_ms": inference_ms}
@@ -800,10 +815,13 @@ class Handler(BaseHTTPRequestHandler):
             S.frame_ai_boxes=ai_snapshot
             S.mark_frame(now)
             frames=S.frames
+        PI_AI.offer(frame)   # push mode: Pi NanoDet runs when its engine is on (ticked, or fallback with K210 off);
+                             # 2026-12-26: also alongside K210, whose VOC model misses or mislabels some objects
         if MOTION_ENABLED: PUSH_EVENTS.update(frame,boxes,now)
         inference_ms = max(0.0, float(self.headers.get("X-K210-Inference-Ms", "0")))
         store_detections("k210", clean if k210_enabled else [], iw, ih, inference_ms)
-        jpg=encode_jpeg(annotate(frame,boxes,ai_snapshot=ai_snapshot),STREAM_QUALITY)
+        pi_boxes=[b for b in ai_boxes_for(frame) if b[6]=="pi"]   # latest Pi NanoDet result (bounded TTL)
+        jpg=encode_jpeg(annotate(frame,boxes,ai_snapshot=ai_snapshot+pi_boxes),STREAM_QUALITY)
         if jpg:
             with S.cond:S.jpeg=jpg;S.jpeg_id+=1;S.cond.notify_all()
         self._send(200,"application/json",json.dumps({"ok":True,"frames":frames,"detections":len(clean)}).encode())
