@@ -35,6 +35,9 @@ undo() {
 }
 if [ "${1:-}" = "--undo" ]; then undo "${2:?backup folder}"; exit; fi
 
+for f in esp32cam_motion s3-ov3660-bench; do
+  [ -d "$HERE/../firmware/$f" ] || { echo "firmware/$f is missing next to pi/. Copy the whole repository. Nothing installed."; exit 1; }
+done
 now=$(sha256sum "$OPT/cam_nvr.py" | cut -d' ' -f1)
 if [ "$now" != "$KNOWN" ] && ! grep -q 'from view import View' "$OPT/cam_nvr.py"; then
   echo "The recorder on this Pi was changed by someone else ($now). Nothing installed."; exit 1
