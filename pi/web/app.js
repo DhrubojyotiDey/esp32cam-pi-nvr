@@ -268,7 +268,8 @@ $("#btn-theme").onclick = () => setTheme(document.documentElement.dataset.theme 
 $("#btn-settings").onclick = () => {
   const d = sheet("Page settings", `<div class="field"><div class="lab">Appearance</div><div class="seg">${["light", "dark"].map(t => `<button data-t="${t}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}</div></div>
     <button class="sw" role="switch" id="sw-dev"><span>Developer mode<small>Adds a histogram and technical readings under Details</small></span></button>
-    <button class="sw" role="switch" id="sw-snd"><span>Sound for new alerts</span></button><p class="hint" id="pi-line"></p>`);
+    <button class="sw" role="switch" id="sw-snd"><span>Sound for new alerts</span></button><div class="btns" style="margin-top:14px"><button class="btn" id="btn-fw">Camera firmware</button></div><p class="hint" id="pi-line"></p>`);
+  $("#btn-fw").onclick = firmwareSheet;
   const paint = () => { $$("[data-t]", d).forEach(b => b.setAttribute("aria-pressed", b.dataset.t === document.documentElement.dataset.theme)); $("#sw-dev").setAttribute("aria-checked", dev); $("#sw-snd").setAttribute("aria-checked", store.get("sound", true)) };
   $$("[data-t]", d).forEach(b => b.onclick = () => { setTheme(b.dataset.t); paint() });
   $("#sw-dev").onclick = () => { dev = !dev; store.set("dev", dev); paint(); if (open && tab === "info") drawTab() };
@@ -276,6 +277,61 @@ $("#btn-settings").onclick = () => {
   if (sys.load != null) $("#pi-line").textContent = `Raspberry Pi: ${[sys.cpu_pct != null && `processor ${sys.cpu_pct} %`, sys.temp_c && `${sys.temp_c} °C`, sys.disk_total_gb && `${sys.disk_free_gb} of ${sys.disk_total_gb} GB free`].filter(Boolean).join(", ")}`;
   paint();
 };
+
+// ---------- camera firmware (fw_update.py on the Pi) ----------
+let fw = null, fwPass = "", fwTimer, fwBusy = "";      // the password is kept only until the page is reloaded
+const STATES = { waiting: "Waiting", sending: "Sending", restarting: "Restarting", checking: "Testing the new version", done: "Updated", failed: "Failed", skipped: "Not updated" };
+const fwOpen = () => $("#sheet").open && $("#fw");
+function firmwareSheet() { sheet("Camera firmware", `<div id="fw"><p class="soft">Loading…</p></div>`); clearTimeout(fwTimer); loadFirmware() }
+async function loadFirmware() {
+  let error; try { fw = await api("/api/v1/firmware") } catch (e) { error = e.message }
+  if (!fwOpen()) return;
+  if (error && !fw) $("#fw").innerHTML = `<p>Firmware information could not be loaded: ${esc(error)}</p>`; else drawFirmware();
+  clearTimeout(fwTimer); fwTimer = setTimeout(() => fwOpen() && loadFirmware(), fw?.job?.state === "running" ? 1000 : 8000);
+}
+function drawFirmware() {
+  const box = $("#fw"), run = fw.job?.state === "running", lock = run || fwBusy ? "disabled" : "";
+  if (box.contains(document.activeElement) && document.activeElement.matches("input[type=password]")) return;      // don't wipe what is being typed
+  const newest = [...new Map([...fw.files].reverse().map(f => [f.board, f])).values()].filter(f => fw.cameras.filter(c => c.update?.file === f.id && c.online).length > 1);
+  box.innerHTML = fw.cameras.map(c => {
+    const j = fw.job?.cameras[c.id], show = j && (run || Date.now() / 1000 - fw.job.finished < 3600);
+    return `<div class="fwcam"><div><strong>${esc(cam(c.id)?.name || c.name)}</strong><span class="soft">${esc([c.version && "Version " + c.version, c.note].filter(Boolean).join(" · ") || "Version unknown")}</span>
+      ${show ? `<span class="${j.state === "failed" ? "err" : "soft"}">${esc([STATES[j.state] + (j.percent != null && j.state === "sending" ? ` ${j.percent} %` : ""), j.text].filter(Boolean).join(". "))}</span>${j.state === "sending" ? `<progress max="100" value="${j.percent || 0}"></progress>` : ""}` : ""}</div>
+      ${c.can_update && c.update ? `<button class="btn main" data-up="${esc(c.id)}" data-file="${esc(c.update.file)}" ${lock}>Install ${esc(c.update.version)}</button>` : ""}</div>` }).join("")
+    + newest.map(f => `<div class="btns" style="margin:14px 0"><button class="btn main" data-up="all" data-file="${esc(f.id)}" ${lock}>Update all ${esc(f.board)} cameras to ${esc(f.version)}</button></div>`).join("")
+    + (fwPass ? "" : `<form class="field" id="fw-pass" style="margin-top:20px"><label class="lab" for="fw-pw">${fw.password_set ? "Firmware password" : "Choose a firmware password"}</label><input type="password" id="fw-pw" autocomplete="${fw.password_set ? "current" : "new"}-password" required>
+      <p class="hint">${fw.password_set ? "Needed to add or install firmware." : "It protects your cameras from firmware changes by others on your network. Don't use your Wi-Fi password."}</p><div class="btns" style="margin-top:10px"><button class="btn">${fw.password_set ? "Unlock" : "Save password"}</button></div></form>`)
+    + `<h3>Firmware files</h3>${fw.files.map(f => `<div class="fwcam"><div><strong>${esc(f.version)}</strong><span class="soft">${esc(f.board)} · ${(f.size / 1e6).toFixed(1)} MB · ${esc(new Date(f.added * 1000).toLocaleDateString([], { dateStyle: "medium" }))}</span></div>${fwPass ? `<button class="btn" data-del="${esc(f.id)}" aria-label="Delete ${esc(f.version)}" ${lock}>Delete</button>` : ""}</div>`).join("") || `<p class="soft">None yet.</p>`}`
+    + (fwPass ? `<div class="btns" style="margin-top:14px"><label class="btn main">${esc(fwBusy || "Add a .bin file")}<input type="file" id="fw-file" accept=".bin" class="hidden-file" ${lock}></label></div>` : "")
+    + `<p class="hint">Cameras update one at a time and are offline for about a minute. If a new version doesn't work, the camera goes back to its old one.</p>`;
+}
+async function fwPost(path, body, raw) {
+  const r = await fetch("/api/v1/firmware" + path, { method: "POST", headers: { "Content-Type": raw ? "application/octet-stream" : "application/json", "X-Firmware-Password": fwPass }, body: raw ? body : JSON.stringify(body) });
+  const x = await r.json().catch(() => ({}));
+  if (r.status === 401 || r.status === 403) fwPass = "";
+  if (!r.ok) throw Error(x.error || `the Pi answered ${r.status}`);
+  return x;
+}
+$("#sheet").addEventListener("submit", async e => {
+  if (e.target.id !== "fw-pass") return; e.preventDefault(); const pw = $("#fw-pw").value.trim();
+  if (/[^ -~]/.test(pw)) return toast("Use only plain letters, digits and symbols in the password");      // it travels in a request header
+  document.activeElement.blur();
+  try { if (!fw.password_set) await fwPost("/password", { password: pw }); fwPass = pw } catch (x) { toast(x.message) }
+  loadFirmware();
+});
+$("#sheet").addEventListener("change", async e => {
+  const f = e.target.id === "fw-file" && e.target.files[0]; if (!f) return;
+  fwBusy = "Uploading…"; drawFirmware();
+  try { const r = await fwPost("/files", f, true); toast(`Added ${r.file.version} for ${r.file.board}`) } catch (x) { toast("Not added: " + x.message) }
+  fwBusy = ""; loadFirmware();
+});
+$("#sheet").addEventListener("click", async e => {
+  const b = e.target.closest("[data-up],[data-del]"); if (!b) return;
+  if (!fwPass) return $("#fw-pw").focus();
+  b.disabled = true;
+  try { await (b.dataset.del ? fwPost("/files/delete", { file: b.dataset.del }) : fwPost("/update", { file: b.dataset.file, cameras: b.dataset.up === "all" ? "all" : [b.dataset.up] })) } catch (x) { toast(x.message) }
+  loadFirmware();
+});
 
 // ---------- alerts and new cameras (from the hub) ----------
 let alerts = [], lastAlert = null;

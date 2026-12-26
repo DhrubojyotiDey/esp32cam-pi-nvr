@@ -38,7 +38,7 @@ echo "backup: $B"
 was=(); for i in $(instances); do online "$i" && was+=("$i"); done
 echo "online before: ${was[*]:-none}"
 
-install -m 644 "$HERE/view.py" "$HERE/webapp.py" "$HERE/cam_nvr.py" "$OPT/"
+install -m 644 "$HERE/view.py" "$HERE/fw_update.py" "$HERE/webapp.py" "$HERE/cam_nvr.py" "$OPT/"
 install -d "$OPT/web"; install -m 644 "$HERE"/web/* "$OPT/web/"
 install -d -o pi -g pi "$STATE" "$STATE/view"
 # The Pi's own object detector took about two of the four cores on the MaixDuino picture.

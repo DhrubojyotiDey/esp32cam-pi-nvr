@@ -22,6 +22,8 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import fw_update
+
 PORT = int(os.environ.get("WEBAPP_PORT", "8092"))
 HUB = os.environ.get("HUB_URL", "http://127.0.0.1:8080")
 CONF_DIR = Path(os.environ.get("CONF_DIR", "/etc/esp32cam-nvr.d"))
@@ -400,6 +402,7 @@ TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
          ".svg": "image/svg+xml", ".png": "image/png", ".webmanifest": "application/manifest+json"}
 CAM_GET = re.compile(r"^/cam/([a-z0-9-]{3,40})/(stream|preview\.jpg|snapshot\.jpg|recordings(?:/.*)?|board-status)$")
 HUB_GET = re.compile(r"^/api/v1/(cameras|engines|pair-requests|doorbell/alerts|doorbell/photo/[a-z0-9-]+/[A-Za-z0-9_.-]+)$")
+FIRMWARE = re.compile(r"^/api/v1/firmware(/|$)")
 HUB_SET = re.compile(r"^/api/v1/(cameras/[a-z0-9-]+/ai|pair-requests/[a-z0-9-]+)$")
 
 
@@ -434,9 +437,17 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("expected a JSON object")
         return obj
 
+    def firmware(self):
+        status, ctype, data = fw_update.handle(self.command, self.path, self.headers, self.rfile)
+        if status >= 400:                          # the upload may not have been read to its end
+            self.close_connection = True
+        return self.reply(status, data, ctype)
+
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
         p = u.path
+        if FIRMWARE.match(p) and self.command == "GET":
+            return self.firmware()
         if p == "/api/v2/cameras":
             LAST_ASKED[0] = time.time()
             return self.reply(200, {"cameras": [camera_json(c, w) for c, w in workers().items()], "system": SYSTEM})
@@ -454,6 +465,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         p = urllib.parse.urlsplit(self.path).path
+        if FIRMWARE.match(p):
+            return self.firmware()
         try:
             obj = self.body()
             m = re.match(r"^/api/v2/cameras/([a-z0-9-]{3,40})/(settings|name)$", p)
@@ -526,6 +539,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    fw_update.start()
     for fn in (health_loop, sync_loop):
         threading.Thread(target=fn, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
