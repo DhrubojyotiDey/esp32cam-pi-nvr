@@ -4,9 +4,10 @@
 //   * After joining the router there is no restart. The setup network stays on for a while next to the router, so a
 //     phone that lost it for a moment (it moves to the router's channel) comes back and still sees the address.
 //   * The page shows the board's address on the router as a link. The camera's live picture is already there.
+//   * "Finish setup" copies the address and closes the setup network if the camera is on the router. A page can't close
+//     the phone's sign-in window; the phone does that itself when the network is gone.
 #pragma once
-#define SETUP_KEEP_MS   300000UL     // the setup network closes this long after joining,
-#define SETUP_SEEN_MS   120000UL     // or this long after the page has shown the address
+#define SETUP_KEEP_MS   300000UL     // without "Finish setup" the network closes this long after the page has shown the address
 
 // ======================= captive portal (port 80, setup mode only) =======================
 static DNSServer g_dns;
@@ -76,7 +77,7 @@ section{display:flex;flex-direction:column;flex:1}
 <div class=g><label class=f id=q><input id=s aria-label="Network name" placeholder="Network name" maxlength=32 autocomplete=off autocapitalize=none autocorrect=off spellcheck=false></label>
 <div class=f id=z><input id=p type=password aria-label=Password placeholder=Password maxlength=63 autocomplete=new-password autocapitalize=none autocorrect=off spellcheck=false><button type=button id=v>Show</button></div></div>
 <p class=e id=e role=alert></p><button class=b id=j>Join</button><button type=button class="k t" id=x>Back</button></section></form>
-<section id=s3 hidden role=status><h1 id=d></h1><p class=p id=u></p><a class=a id=a hidden></a><p class=p id=y></p><div class=w id=w></div></section>
+<section id=s3 hidden role=status><h1 id=d></h1><p class=p id=u></p><a class=a id=a hidden></a><p class=p id=y></p><p class=e id=g role=alert></p><div class=w id=w></div><button class=b id=k hidden>Finish setup</button></section>
 </main>
 <script>
 const $=i=>document.getElementById(i);let nets=[],sel=null,other=false,open=false,timer;
@@ -109,10 +110,26 @@ $('s2').onsubmit=e=>{e.preventDefault();const s=other?$('s').value:sel;
  if(!s){$('e').textContent='Type the network name.';return}
  if(!other&&!open&&!$('p').value){$('e').textContent='Type the password.';return}
  join(s,$('p').value)};
-function say(t,x,busy){$('d').textContent=t;$('u').innerHTML='';$('u').append(...x);$('w').hidden=!busy;$('a').hidden=true;$('y').textContent='';show(3)}
-function joined(j){say('Connected',['The camera has joined ',bold(j.ssid),'. Its live picture is at this address:'],false);
- const a=$('a');a.href=a.textContent='http://'+j.ip+'/';a.hidden=false;
- $('y').textContent='Write it down or take a screenshot, then go back to your normal Wi-Fi and open it. To finish, open the camera page of your Pi and tap “Add camera assets”. This setup network closes by itself in 2 minutes.'}
+function say(t,x,busy){$('d').textContent=t;$('u').innerHTML='';$('u').append(...x);$('w').hidden=!busy;$('a').hidden=$('k').hidden=true;$('y').textContent=$('g').textContent='';show(3)}
+let addr='',warned=false;
+function joined(j,msg){say('Connected',['The camera has joined ',bold(j.ssid),'. Its live picture is at this address:'],false);
+ const a=$('a');a.href=a.textContent=addr='http://'+j.ip+'/';a.hidden=$('k').hidden=false;$('g').textContent=msg||'';
+ $('y').textContent='The button copies the address and closes this setup network. Then paste the address into your browser, or tap “Add camera assets” on the camera page of your Pi.';
+ $('k').onclick=()=>finish(j)}
+function copy(t){const x=document.createElement('textarea');x.value=t;x.readOnly=true;x.style='position:fixed;top:0;opacity:0;font-size:16px';
+ document.body.append(x);x.select();x.setSelectionRange(0,t.length);let ok=false;try{ok=document.execCommand('copy')}catch(e){}x.remove();return ok}
+async function finish(j){
+ const copied=copy(addr);
+ if(!copied&&!warned){warned=true;$('g').textContent='Your phone did not allow copying. Write the address down, then tap “Finish setup” again.';return}
+ say('Checking the connection',['Is the camera still on ',bold(j.ssid),'? This can take up to 20 seconds.'],true);
+ let r=null;
+ for(let i=0;i<4&&!r;i++){if(i)await new Promise(f=>setTimeout(f,2000));
+  try{const c=new AbortController();setTimeout(()=>c.abort(),20000);r=await(await fetch('/finish?ip='+j.ip,{method:'POST',signal:c.signal})).json()}catch(e){}}
+ if(!r)return joined(j,'The camera did not answer. Check that your phone is still on the Wi-Fi “ESP32CAM-Setup”, then tap again.');
+ if(!r.ok)return joined(j,'The camera lost its connection to “'+j.ssid+'” and keeps trying. Move it closer to the router, then tap again.');
+ if(r.ip!=j.ip){j.ip=r.ip;return joined(j,'The router gave the camera a new address. Tap again to copy it.')}
+ say('Setup finished',[copied?'Copied: ':'The address: ',bold(addr)],false);
+ $('y').textContent='This window closes by itself and your phone goes back to your normal Wi-Fi. If it stays open, close it.'}
 const bold=t=>{const b=document.createElement('b');b.textContent=t;return b};
 async function join(s,p){
  document.activeElement&&document.activeElement.blur();
@@ -266,12 +283,28 @@ static esp_err_t portal_state(httpd_req_t* req) {
   String j;
   if (g_join == JOIN_OK) {
     j = "{\"state\":\"ok\",\"ip\":\"" + g_join_ip + "\",\"ssid\":\"" + jsonEscape(g_join_ssid) + "\"}";
-    if (!g_join_seen) { g_join_seen = true; g_portal_close = (millis() + SETUP_SEEN_MS) | 1; }
+    if (!g_join_seen) { g_join_seen = true; g_portal_close = (millis() + SETUP_KEEP_MS) | 1; }
   } else if (g_join == JOIN_FAILED) {
     const char* why = is_password_reason(g_join_reason) ? "password" :
                       g_join_reason == WIFI_REASON_NO_AP_FOUND ? "missing" : "other";
     j = String("{\"state\":\"failed\",\"why\":\"") + why + "\"}";
   } else j = g_join == JOIN_TRYING ? "{\"state\":\"trying\"}" : "{\"state\":\"idle\"}";
+  return httpd_resp_send(req, j.c_str(), HTTPD_RESP_USE_STRLEN);
+}
+
+// "Finish setup": closes the setup network if the camera is on the router with the address that the page has copied.
+// Waits for a lost connection; loop() is reconnecting meanwhile.
+static esp_err_t portal_finish(httpd_req_t* req) {
+  if (!on_setup_net(req) || g_join != JOIN_OK) return httpd_resp_send_404(req);
+  char q[32] = "", ip[16] = "";
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) httpd_query_key_value(q, "ip", ip, sizeof(ip));
+  g_portal_close = (millis() + SETUP_KEEP_MS) | 1;
+  for (int i = 0; i < 60 && WiFi.status() != WL_CONNECTED; i++) delay(250);
+  const bool ok = WiFi.status() == WL_CONNECTED;
+  if (ok) g_join_ip = WiFi.localIP().toString();
+  if (ok && g_join_ip == ip) g_portal_close = (millis() + 3000) | 1;       // the answer has to get through first
+  httpd_resp_set_type(req, "application/json");
+  const String j = String("{\"ok\":") + (ok ? "true" : "false") + ",\"ip\":\"" + g_join_ip + "\"}";
   return httpd_resp_send(req, j.c_str(), HTTPD_RESP_USE_STRLEN);
 }
 
@@ -340,6 +373,7 @@ static void portal_register(httpd_handle_t h) {
     {"/rescan", HTTP_GET,  portal_rescan,   NULL},
     {"/save",   HTTP_POST, portal_save,     NULL},
     {"/state",  HTTP_GET,  portal_state,    NULL},
+    {"/finish", HTTP_POST, portal_finish,   NULL},
     {"/*",      HTTP_GET,  portal_redirect, NULL}};
   for (const httpd_uri_t& u : uris) httpd_register_uri_handler(h, &u);
 }

@@ -42,10 +42,10 @@ try:
     r = install("cam-good", wiring=3); check("install refuses a wiring without a picture", r[0] == 400, r[1])
     r = install("cam-s3"); check("install refuses firmware for another chip", r[0] == 400, r[1])
     r = call("POST", f"/{CID}/install", {"wiring": 2, "firmware": files["cam-good"]}, password="wrong!"); check("install needs the password", r[0] == 403, r[1])
-    check("nothing was installed", state()["version"] == "starter-1" and state()["last"] == "none")
+    check("nothing was installed", state()["version"] == "starter-2" and state()["last"] == "none")
 
     r = install("cam-dark"); s = state()
-    check("firmware without a picture: the starter is back", r[0] == "failed" and s["version"] == "starter-1", r)
+    check("firmware without a picture: the starter is back", r[0] == "failed" and s["version"] == "starter-2", r)
     check("the board can be set up again", call("POST", "/scan")[1]["boards"][0]["ready"])
     got = []; fw.ON_SETUP.append(lambda c, x: got.append((c, x)))
     r = install("cam-good", name="Garage", settings={"mirror": True}); s = state()

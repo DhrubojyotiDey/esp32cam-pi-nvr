@@ -35,7 +35,7 @@
 #include "wireless_update.h"
 #include "camera_module.h"
 
-#define FW_VERSION "starter-1"
+#define FW_VERSION "starter-2"
 #if CONFIG_IDF_TARGET_ESP32S3
 #include "esp32s3/rom/crc.h"
 #define FW_BOARD   "starter-esp32s3"
@@ -254,7 +254,7 @@ static esp_err_t pair_handler(httpd_req_t* req) {
 
 static void start_server() {
   httpd_config_t c = HTTPD_DEFAULT_CONFIG();
-  c.stack_size = 8192; c.max_uri_handlers = 16; c.lru_purge_enable = true;
+  c.stack_size = 8192; c.max_uri_handlers = 20; c.lru_purge_enable = true;
   c.uri_match_fn = httpd_uri_match_wildcard;
   httpd_handle_t h = NULL;
   if (httpd_start(&h, &c) != ESP_OK) { Serial.println("web server failed, restarting"); delay(5000); ESP.restart(); }

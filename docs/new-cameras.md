@@ -3,7 +3,7 @@
 One small **starter** goes onto a new board once by USB. Everything after that happens over Wi-Fi from the Pi page.
 
 1. Upload the starter for the board's chip by USB (see below). This erases everything the board remembered.
-2. On a phone, join the Wi-Fi `ESP32CAM-Setup` and choose your Wi-Fi. The page then shows the board's address on your router.
+2. On a phone, join the Wi-Fi `ESP32CAM-Setup` and choose your Wi-Fi. The page then shows the board's address on your router. "Finish setup" copies it, checks that the camera is still on the router, and closes the setup network; the phone then closes the window by itself.
 3. Until the Pi takes over, the live picture is at that address, for everybody in the home network.
 4. On the Pi page: "Add camera assets". It shows what the board found out about itself. Everything can be changed; then "Update firmware".
 5. The board installs the camera firmware, keeps its Wi-Fi, and shows up as a camera.
@@ -53,4 +53,5 @@ The S3 camera firmware is too big for "Minimal SPIFFS". At its first start on an
 ## Tests
 - `python3 pi/test_setup_camera.py`: the Pi side with pretend boards.
 - `firmware/test_starter/run_test.py`: the real starter and the real Pi modules on an emulated ESP32, from the first scan to the installed camera firmware. The emulator has no Wi-Fi and no camera, so those need a real board.
+- `firmware/test_starter/test_portal_page.js` and `test_finish_page.js`: the setup page in a browser, with a pretend board.
 - After changing anything in `firmware/common` or the Wi-Fi code of the ESP32-CAM sketch: `tools/sync_wireless_update.sh`.
