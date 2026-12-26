@@ -75,7 +75,7 @@ function drawGrid() {
     const n = $(".pill", e); n.setAttribute("aria-pressed", val(c, "night") === "on"); $("span", n).textContent = nightText(c);
     $(".tags", e).innerHTML = (c.online ? `<span class="tag live">Live</span>` : `<span class="tag">Offline</span>`) + (c.recording ? `<span class="tag recording">Rec</span>` : "") + (c.online && c.motion ? `<span class="tag move">Motion</span>` : "");
   });
-  $("#btn-add").hidden = !loaded; $("#welcome").hidden = !loaded || cams.length > 0; $("#btn-alerts").hidden = loaded && !cams.length; g.classList.toggle("empty", !cams.length);
+  $("#btn-add").hidden = !loaded; $("#welcome").hidden = !loaded || cams.length > 0; drawBell(); g.classList.toggle("empty", !cams.length);
   const on = cams.filter(c => c.online).length;
   $("#summary").textContent = failed > 1 ? "The Pi is not answering. Trying again…" : !loaded ? "Connecting…" : !cams.length ? "No cameras yet" :
     `${on} of ${cams.length} live` + (sys.disk_free_gb ? ` · ${sys.disk_free_gb >= 1000 ? (sys.disk_free_gb / 1000).toFixed(1) + " TB" : sys.disk_free_gb + " GB"} free` : "");
@@ -473,30 +473,45 @@ $("#sheet").addEventListener("change", e => {
 let alerts = [], lastAlert = null;
 const alertCam = a => cam(a.camera)?.name || a.camera;
 const alertTime = a => new Date(a.t).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
-let pairAt = 0;
+let pairAt = 0, joining = null;      // cameras that wait for "Allow"; null: not asked yet
+function drawBell() {
+  const n = alerts.filter(a => a.t > store.get("seen", "")).length + (joining?.length || 0), b = $("#alert-count");
+  b.hidden = !n; b.textContent = n > 9 ? "9+" : n; $("#btn-alerts").setAttribute("aria-label", n ? `Notifications, ${n} new` : "Notifications");
+  $("#btn-alerts").hidden = loaded && !cams.length && !joining?.length;
+}
 async function pollHub() {
   if (document.hidden) return;
   try {
     const r = await api("/api/v1/doorbell/alerts"); alerts = (r.alerts || r || []).slice(-50).reverse();
     const newest = alerts[0]?.t || "";
     if (lastAlert !== null && newest > lastAlert) { const a = alerts[0]; toast(`Person seen: ${alertCam(a)}`, () => location.hash = a.camera); if (store.get("sound", true)) beep() }
-    lastAlert = newest; const n = alerts.filter(a => a.t > store.get("seen", "")).length, b = $("#alert-count"); b.hidden = !n; b.textContent = n > 9 ? "9+" : n;
+    lastAlert = newest; drawBell();
   } catch {}
   if (Date.now() - pairAt < 20000) return;   // the hub reads these from its database, so ask rarely
   pairAt = Date.now();
   try {
-    const p = (await api("/api/v1/pair-requests")).filter(x => x.status === "pending"), n = $("#notice"); n.hidden = !p.length;
-    const h = p.map(x => `<div><strong>New camera wants to join</strong><div class="row"><span>${esc(x.camera)} at ${esc(x.ip)}</span><button class="btn main" data-pair="${esc(x.camera)}" data-d="approved">Allow</button><button class="btn" data-pair="${esc(x.camera)}" data-d="rejected">Refuse</button></div></div>`).join("");
-    if (n.innerHTML !== h) n.innerHTML = h;
+    const before = joining || []; joining = (await api("/api/v1/pair-requests")).filter(x => x.status === "pending"); drawBell();
+    const fresh = joining.filter(x => !before.some(y => y.camera === x.camera)); if (fresh.length) toast(`${fresh[0].camera} wants to join. Tap to answer.`, notifications);
+    if ($("#sheet").open && $("#joining")) drawJoining();
   } catch {}
 }
+function drawJoining() {
+  $("#joining").innerHTML = (joining || []).map(x => `<div class="join"><strong>New camera wants to join</strong><span class="soft">${esc(x.camera)} at ${esc(x.ip)}</span><div class="btns"><button class="btn main" data-pair="${esc(x.camera)}" data-d="approved">Allow</button><button class="btn" data-pair="${esc(x.camera)}" data-d="rejected">Refuse</button></div></div>`).join("");
+  $("#no-news").hidden = !!(joining?.length || alerts.length);
+}
+function notifications() {
+  if (alerts[0]) store.set("seen", alerts[0].t); drawBell();
+  sheet("Notifications", `<div id="joining"></div>` + alerts.map(a => `<a class="alert" href="${a.photo ? `/api/v1/doorbell/photo/${esc(a.camera)}/${esc(a.photo)}` : "#" + esc(a.camera)}" ${a.photo ? 'target="_blank"' : "data-close"}>${a.photo ? `<img alt="" loading="lazy" src="/api/v1/doorbell/photo/${esc(a.camera)}/${esc(a.photo)}">` : "<span></span>"}<span><strong>Person at ${esc(alertCam(a))}</strong><br><span class="soft">${esc(alertTime(a))}</span></span></a>`).join("") + `<p id="no-news">Nothing new. You'll see people spotted by the cameras and new cameras here.</p>`);
+  drawJoining();
+}
+$("#btn-alerts").onclick = notifications;
+$("#sheet").addEventListener("click", async e => {
+  const b = e.target.closest("[data-pair]"); if (!b) return; $$(`[data-pair="${b.dataset.pair}"]`).forEach(x => x.disabled = true);
+  try { await api("/api/v1/pair-requests/" + b.dataset.pair, { status: b.dataset.d }); joining = joining.filter(x => x.camera !== b.dataset.pair); drawBell(); toast(b.dataset.d === "approved" ? `${b.dataset.pair} is allowed` : `${b.dataset.pair} is refused`) } catch (x) { toast("Not changed: " + x.message) }
+  if ($("#joining")) drawJoining();
+});
 let audio; addEventListener("pointerdown", () => audio ??= window.AudioContext && new AudioContext(), { once: true });
 function beep() { if (!audio) return; const o = audio.createOscillator(), g = audio.createGain(); o.connect(g).connect(audio.destination); o.frequency.value = 880; g.gain.setValueAtTime(.15, audio.currentTime); g.gain.exponentialRampToValueAtTime(.001, audio.currentTime + .5); o.start(); o.stop(audio.currentTime + .5) }
-$("#btn-alerts").onclick = () => {
-  if (alerts[0]) store.set("seen", alerts[0].t); $("#alert-count").hidden = true;
-  sheet("Alerts", alerts.length ? alerts.map(a => `<a class="alert" href="${a.photo ? `/api/v1/doorbell/photo/${esc(a.camera)}/${esc(a.photo)}` : "#" + esc(a.camera)}" ${a.photo ? 'target="_blank"' : "data-close"}>${a.photo ? `<img alt="" loading="lazy" src="/api/v1/doorbell/photo/${esc(a.camera)}/${esc(a.photo)}">` : "<span></span>"}<span><strong>Person at ${esc(alertCam(a))}</strong><br><span class="soft">${esc(alertTime(a))}</span></span></a>`).join("") : `<p>No alerts yet. You'll see people spotted by the cameras here.</p>`);
-};
-$("#notice").onclick = async e => { const b = e.target.closest("[data-pair]"); if (b) { try { await api("/api/v1/pair-requests/" + b.dataset.pair, { status: b.dataset.d }) } catch (x) { toast(x.message) } pairAt = 0; pollHub() } };
 
 // ---------- events ----------
 const v = $("#viewer");

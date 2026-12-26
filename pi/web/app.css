@@ -32,8 +32,7 @@ i[data-i]{display:inline-flex}i svg{width:20px;height:20px;fill:none;stroke:curr
 .round[aria-pressed=true]{color:var(--accent)}
 .round b{position:absolute;top:-3px;right:-3px;min-width:20px;height:20px;padding:0 5px;border-radius:10px;background:#d12f2f;color:#fff;font-size:12px;line-height:20px}
 main{max-width:1500px;margin:auto}
-#notice{margin-bottom:22px;padding:14px 18px;border-radius:18px;background:var(--face);box-shadow:var(--in)}
-#notice .row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:8px}
+.join{margin-bottom:16px;padding:14px 18px;border-radius:18px;background:var(--bg);box-shadow:var(--in)}.join .soft{display:block;margin:2px 0 12px}
 
 /* feed cards */
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,350px),1fr));gap:30px}
