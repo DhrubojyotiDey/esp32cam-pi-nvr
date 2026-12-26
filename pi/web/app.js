@@ -266,12 +266,12 @@ function setTheme(t) { document.documentElement.dataset.theme = t; try { localSt
 function paintTheme() { const dark = document.documentElement.dataset.theme === "dark"; $("#btn-theme i").innerHTML = icon(dark ? "sun" : "moon"); $("meta[name=theme-color]").content = dark ? "#20242c" : "#e9ecf2" }
 $("#btn-theme").onclick = () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
 $("#btn-settings").onclick = () => {
-  const d = sheet("Page settings", `<div class="field"><div class="lab">Appearance</div><div class="seg">${["light", "dark"].map(t => `<button data-t="${t}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}</div></div>
+  sheet("Page settings", `<button class="sw" role="switch" id="sw-dark"><span>Dark mode<small>Turn off for the light look</small></span></button>
     <button class="sw" role="switch" id="sw-dev"><span>Developer mode<small>Adds a histogram and technical readings under Details</small></span></button>
     <button class="sw" role="switch" id="sw-snd"><span>Sound for new alerts</span></button><div class="btns" style="margin-top:14px"><button class="btn" id="btn-fw">Camera firmware</button></div><p class="hint" id="pi-line"></p>`);
   $("#btn-fw").onclick = firmwareSheet;
-  const paint = () => { $$("[data-t]", d).forEach(b => b.setAttribute("aria-pressed", b.dataset.t === document.documentElement.dataset.theme)); $("#sw-dev").setAttribute("aria-checked", dev); $("#sw-snd").setAttribute("aria-checked", store.get("sound", true)) };
-  $$("[data-t]", d).forEach(b => b.onclick = () => { setTheme(b.dataset.t); paint() });
+  const paint = () => { $("#sw-dark").setAttribute("aria-checked", document.documentElement.dataset.theme === "dark"); $("#sw-dev").setAttribute("aria-checked", dev); $("#sw-snd").setAttribute("aria-checked", store.get("sound", true)) };
+  $("#sw-dark").onclick = () => { $("#btn-theme").onclick(); paint() };
   $("#sw-dev").onclick = () => { dev = !dev; store.set("dev", dev); paint(); if (open && tab === "info") drawTab() };
   $("#sw-snd").onclick = () => { store.set("sound", !store.get("sound", true)); paint() };
   if (sys.load != null) $("#pi-line").textContent = `Raspberry Pi: ${[sys.cpu_pct != null && `processor ${sys.cpu_pct} %`, sys.temp_c && `${sys.temp_c} °C`, sys.disk_total_gb && `${sys.disk_free_gb} of ${sys.disk_total_gb} GB free`].filter(Boolean).join(", ")}`;
@@ -355,7 +355,7 @@ function pickBoard(id) {
 const suImage = b => /^(\/|data:image\/)/.test(b.camera.picture || "") ? `<div class="su-pic"><img alt="Test picture from the new camera" src="${esc(b.camera.picture)}" style="transform:${suStep > 1 ? `scale(${suPick.mirror ? -1 : 1},${suPick.flip ? -1 : 1}) rotate(${suPick.rotate}deg)${suPick.rotate % 180 ? " scale(.75)" : ""}` : "none"}"></div>` : "";
 function drawSetup() {
   const box = $("#su"); if (!box) return; const b = suBoard(), wait = suBusy ? "disabled" : "";
-  const note = (suBusy ? `<p class="soft" role="status">${esc(suBusy)}</p>` : "") + (suError ? `<p class="err" role="alert">${esc(suError)}</p>` : "");
+  const note = (suBusy ? `<p class="soft busy" role="status"><i class="spin" aria-hidden="true"></i>${esc(suBusy)}</p>` : "") + (suError ? `<p class="err" role="alert">${esc(suError)}</p>` : "");
   const nav = (next, ok = true) => `<div class="btns su-nav"><button class="btn" data-su-go="${suStep - 1}" ${wait}>Back</button><button class="btn main" data-su-go="${suStep + 1}" ${wait || (ok ? "" : "disabled")}>${next}</button></div>`;
   const head = suStep ? `<p class="su-step">Step ${suStep} of 3</p>` : "";
   if (suStep === 4) return drawSetupJob(box);
