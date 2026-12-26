@@ -1,10 +1,14 @@
 // ESP32-S3 N16R8 + OV3660 bench firmware (2026-12-25).
 //
+// - Board wiring and camera module are detected at start, see camera_module.h. Modules without JPEG (GC2145 ...)
+//   are read as YUV and compressed here.
 // - Camera: JPEG straight from the OV3660's own encoder (the NVR build used the GC2145 path:
 //   RGB565 capture plus software JPEG, which is what made it slow).
 // - :81/stream  MJPEG, the URL the Pi worker esp32cam-580978 already pulls, so the Pi's own
 //   capture_fps is the "fps on the Pi" figure. One part is sent per new camera frame.
 // - :80/status  JSON counters.  :80/set?k=v...  change settings (see set_handler).  :80/capture  JPEG.
+// - :80/settings, /info, /ai  the same names as on the ESP32-CAM; the Pi page uses these. Changes only from the Pi.
+// - Night mode: black and white with more light gain, automatic when the picture gets dark.
 // - Optional detection on core 1: Espressif esp-dl human_face_detect (MSR+MNP) or pedestrian_detect
 //   (pico) on a scaled-down decode of every Nth frame. Results appear in /status, boxes in frame pixels.
 // - :80/update  new firmware over Wi-Fi from the Pi, see wireless_update.h. Wi-Fi and settings are kept.
@@ -27,33 +31,19 @@
 #include "esp_http_server.h"
 #include "esp_camera.h"
 #include "esp_jpeg_dec.h"
+#include "esp_jpeg_enc.h"
 #include "esp_http_client.h"
 #include "lwip/sockets.h"
 #include "human_face_detect.hpp"
 #include "pedestrian_detect.hpp"
 #include "esp_mac.h"
 #include "wireless_update.h"
+#include "camera_module.h"
 
 #define FW_BOARD   "esp32s3cam-n16r8"   // wireless updates are accepted only for the same board type
-#define FW_VERSION "s3-1.2"
+#define FW_VERSION "s3-1.3"
 
 static const char *TAG = "bench";
-
-// ---- camera pins: same map as the NVR firmware's CAMERA_MODEL_ESP32S3_N16R8 ----
-#define PIN_XCLK 15
-#define PIN_SIOD 4
-#define PIN_SIOC 5
-#define PIN_D7 16
-#define PIN_D6 17
-#define PIN_D5 18
-#define PIN_D4 12
-#define PIN_D3 10
-#define PIN_D2 8
-#define PIN_D1 9
-#define PIN_D0 11
-#define PIN_VSYNC 6
-#define PIN_HREF 7
-#define PIN_PCLK 13
 
 // ---- settings (changed with /set) ----
 static framesize_t g_fs = FRAMESIZE_XGA;   // 1024x768: 27 fps on the Pi (2026-12-25 sweep)
@@ -63,15 +53,26 @@ static int g_fb = 3;
 static int g_det = 2;     // 0 off, 1 face, 2 person
 static int g_every = 3;   // run detection on every Nth new frame
 static int g_dscale = 2;  // decode scale for detection: 1, 2, 4, 8
-static int g_sat = 2, g_con = 1, g_ae = -2;
+static int g_sat = 2, g_con = 1, g_ae = -2;   // base picture, on top of which g_look works
+static CamLook g_look = {};                   // brightness ... vflip from /settings
+static int g_night_mode = 0;                  // 0 automatic, 1 on, 2 off
+static int g_fps = 25;                        // upper limit of the stream
 // Pi hub address: the pairing entry the NVR firmware saved (NVS "pair": ip, port). Person detections are
 // POSTed to http://<ip>:<port>/api/v1/detections so the hub's doorbell alerts can use them.
 static char g_hub_ip[40] = "";
 static int g_hub_port = 8080;
+static char g_id[24];                         // esp32cam-xxxxxx, from the MAC address
 static char g_post_body[768];
 static TaskHandle_t g_post_task = nullptr;
 static uint32_t c_post_ok = 0, c_post_fail = 0;   // colour tuning chosen on 2026-12-25
 
+struct Saved { const char *key; int *value; };
+static const Saved SAVED[] = {
+    {"q", &g_q}, {"xclk", &g_xclk_mhz}, {"det", &g_det}, {"every", &g_every}, {"dscale", &g_dscale},
+    {"sat", &g_sat}, {"con", &g_con}, {"ae", &g_ae}, {"night", &g_night_mode}, {"fps", &g_fps},
+    {"l_bri", &g_look.brightness}, {"l_con", &g_look.contrast}, {"l_sat", &g_look.saturation},
+    {"l_sharp", &g_look.sharpness}, {"l_noise", &g_look.denoise}, {"l_hm", &g_look.hmirror}, {"l_vf", &g_look.vflip},
+};
 // Settings survive restarts in NVS namespace "s3bench" (Wi-Fi stays in "wifi").
 static void settings_load(void)
 {
@@ -85,23 +86,15 @@ static void settings_load(void)
     if (nvs_open("s3bench", NVS_READONLY, &h) != ESP_OK) return;
     int32_t v;
     if (nvs_get_i32(h, "fs", &v) == ESP_OK) g_fs = (framesize_t)v;
-    if (nvs_get_i32(h, "q", &v) == ESP_OK) g_q = v;
-    if (nvs_get_i32(h, "xclk", &v) == ESP_OK) g_xclk_mhz = v;
-    if (nvs_get_i32(h, "det", &v) == ESP_OK) g_det = v;
-    if (nvs_get_i32(h, "every", &v) == ESP_OK) g_every = v;
-    if (nvs_get_i32(h, "dscale", &v) == ESP_OK) g_dscale = v;
-    if (nvs_get_i32(h, "sat", &v) == ESP_OK) g_sat = v;
-    if (nvs_get_i32(h, "con", &v) == ESP_OK) g_con = v;
-    if (nvs_get_i32(h, "ae", &v) == ESP_OK) g_ae = v;
+    for (const Saved &e : SAVED) if (nvs_get_i32(h, e.key, &v) == ESP_OK) *e.value = v;
     nvs_close(h);
 }
 static void settings_save(void)
 {
     nvs_handle_t h;
     if (nvs_open("s3bench", NVS_READWRITE, &h) != ESP_OK) return;
-    nvs_set_i32(h, "fs", g_fs); nvs_set_i32(h, "q", g_q); nvs_set_i32(h, "xclk", g_xclk_mhz);
-    nvs_set_i32(h, "det", g_det); nvs_set_i32(h, "every", g_every); nvs_set_i32(h, "dscale", g_dscale);
-    nvs_set_i32(h, "sat", g_sat); nvs_set_i32(h, "con", g_con); nvs_set_i32(h, "ae", g_ae);
+    nvs_set_i32(h, "fs", g_fs);
+    for (const Saved &e : SAVED) nvs_set_i32(h, e.key, *e.value);
     nvs_commit(h); nvs_close(h);
 }
 static int g_bgr = 0;     // treat decoder output as BGR instead of RGB
@@ -137,6 +130,17 @@ static void stop_for_update(void)
     for (int i = 0; i < 800 && !(g_cap_parked && g_det_parked && !g_clients); i++) vTaskDelay(pdMS_TO_TICKS(10));
     if (g_cap_parked && g_cam_ok) esp_camera_deinit();
 }
+static SemaphoreHandle_t g_sensor_mux;        // one task at a time talks to the camera's registers
+static CamModule g_module;                    // what the detected camera can do
+static const CamBoard *g_board = nullptr;     // the wiring that worked
+static const char *g_sensor = "none";
+static CamNight g_night;
+static int g_day_ceiling = 0, g_light = 0;
+static bool g_raw = false;                    // camera without JPEG: compressed here
+static jpeg_enc_handle_t g_enc = nullptr;
+static uint8_t *g_enc_buf = nullptr;
+static int g_enc_cap = 0;
+
 static bool camera_works(void) { return c_cap >= 20; }
 // The Pi's address was saved by the first firmware's pairing. Without one, everybody counts as the Pi until the
 // first update key has been handed over.
@@ -170,64 +174,153 @@ static framesize_t fs_from(const char *s)
     return g_fs;
 }
 
-static bool cam_start(void)
+// Sends all picture settings to the sensor.
+static void apply_look(void)
+{
+    CamModule m = g_module;
+    if (m.pid == OV3660_PID) { m.contrast = g_con; m.saturation = g_sat; m.ae_day = g_ae; }   // tuned with /set
+    xSemaphoreTake(g_sensor_mux, portMAX_DELAY);
+    sensor_t *s = esp_camera_sensor_get();     // null while the camera restarts
+    if (s) cam_apply(s, m, g_look, g_night.on, &g_day_ceiling);
+    xSemaphoreGive(g_sensor_mux);
+}
+
+static void encoder_stop(void)
+{
+    if (g_enc) { jpeg_enc_close(g_enc); g_enc = nullptr; }
+    heap_caps_free(g_enc_buf); g_enc_buf = nullptr;
+}
+
+static bool encoder_start(int w, int h)
+{
+    jpeg_enc_config_t e = DEFAULT_JPEG_ENC_CONFIG();
+    e.width = w; e.height = h;
+    e.quality = cam_limit(100 - g_q, 40, 90);  // our scale: 10 = best, 63 = worst
+    if (jpeg_enc_open(&e, &g_enc) != JPEG_ERR_OK) { g_enc = nullptr; return false; }
+    g_enc_cap = w * h;
+    g_enc_buf = (uint8_t *)heap_caps_aligned_alloc(16, g_enc_cap, MALLOC_CAP_SPIRAM);
+    return g_enc_buf != nullptr;
+}
+
+static bool cam_try(const CamBoard &board, bool raw)
 {
     camera_config_t c = {};
-    c.pin_pwdn = -1; c.pin_reset = -1; c.pin_xclk = PIN_XCLK;
-    c.pin_sccb_sda = PIN_SIOD; c.pin_sccb_scl = PIN_SIOC;
-    c.pin_d7 = PIN_D7; c.pin_d6 = PIN_D6; c.pin_d5 = PIN_D5; c.pin_d4 = PIN_D4;
-    c.pin_d3 = PIN_D3; c.pin_d2 = PIN_D2; c.pin_d1 = PIN_D1; c.pin_d0 = PIN_D0;
-    c.pin_vsync = PIN_VSYNC; c.pin_href = PIN_HREF; c.pin_pclk = PIN_PCLK;
+    cam_set_pins(&c, board);
     c.xclk_freq_hz = g_xclk_mhz * 1000000;
     c.ledc_timer = LEDC_TIMER_0; c.ledc_channel = LEDC_CHANNEL_0;
-    c.pixel_format = PIXFORMAT_JPEG;
-    c.frame_size = g_fs;
+    c.pixel_format = raw ? PIXFORMAT_YUV422 : PIXFORMAT_JPEG;
+    c.frame_size = raw && g_fs > FRAMESIZE_VGA ? FRAMESIZE_VGA : g_fs;   // bigger raw pictures are too slow to compress
     c.jpeg_quality = g_q;
-    c.fb_count = g_fb;
+    c.fb_count = raw ? 2 : g_fb;
     c.fb_location = CAMERA_FB_IN_PSRAM;
     c.grab_mode = CAMERA_GRAB_LATEST;
     esp_err_t e = esp_camera_init(&c);
-    if (e != ESP_OK) { ESP_LOGE(TAG, "camera init %s", esp_err_to_name(e)); return false; }
+    if (e != ESP_OK) { ESP_LOGW(TAG, "%s, %s: %s", board.name, raw ? "raw" : "JPEG", esp_err_to_name(e)); return false; }
+    // Prove that it really delivers pictures.
+    camera_fb_t *fb = nullptr;
+    for (int i = 0; i < 2 && !fb; i++) fb = esp_camera_fb_get();
+    bool ok = fb && fb->len;
+    if (ok && raw) ok = encoder_start(fb->width, fb->height);
+    if (fb) esp_camera_fb_return(fb);
+    if (!ok) { encoder_stop(); esp_camera_deinit(); }
+    return ok;
+}
+
+static bool cam_start(void)
+{
+    int n;
+    const CamBoard *boards = cam_boards(&n);
+    bool ok = false;
+    // A wiring that has worked is kept: a loose camera must not make us drive the pins of another board.
+    for (int t = 0; g_board && t < 2 && !ok; t++) {
+        const bool raw = t ? !g_raw : g_raw;
+        if ((ok = cam_try(*g_board, raw))) g_raw = raw;
+    }
+    for (int i = 0; i < n && !g_board; i++)
+        for (int raw = 0; raw < 2 && !g_board; raw++)
+            if (cam_try(boards[i], raw)) { g_board = &boards[i]; g_raw = raw; ok = true; }
+    if (!ok) { ESP_LOGE(TAG, "no camera found"); return false; }
     sensor_t *s = esp_camera_sensor_get();
-    s->set_saturation(s, g_sat); s->set_contrast(s, g_con); s->set_ae_level(s, g_ae);
-    printf("CAM PID 0x%04x %s q%d xclk %d MHz fb %d sat %d con %d ae %d\n", s->id.PID, fs_name(g_fs), g_q,
-           g_xclk_mhz, g_fb, g_sat, g_con, g_ae);
+    camera_sensor_info_t *info = esp_camera_sensor_get_info(&s->id);
+    g_sensor = info ? info->name : "unknown";
+    g_module = cam_module(s->id.PID);
+    g_day_ceiling = 0;
+    apply_look();
+    printf("CAM %s on %s, PID 0x%04x %s %s q%d xclk %d MHz fb %d sat %d con %d ae %d\n", g_sensor, g_board->name, s->id.PID,
+           g_raw ? "raw" : "JPEG", fs_name(g_fs), g_q, g_xclk_mhz, g_fb, g_sat, g_con, g_ae);
     return true;
 }
 
+// Called about once a second with the brightness of the picture.
+static void night_check(int light)
+{
+    static int64_t last = 0;
+    const int64_t now = esp_timer_get_time();
+    if (now - last < 1000000 || !g_cam_ok || g_reinit) return;
+    last = now;
+    g_light = light;
+    int gain = 0;
+    if (g_module.gain) {
+        xSemaphoreTake(g_sensor_mux, portMAX_DELAY);
+        sensor_t *s = esp_camera_sensor_get();
+        if (s) gain = s->get_reg(s, 0x350A, 0xFFFF) & 0x3FF;
+        xSemaphoreGive(g_sensor_mux);
+    }
+    if (!cam_night_step(&g_night, g_module, g_night_mode, gain, g_day_ceiling, light, now / 1000)) return;
+    printf("NIGHT %s\n", g_night.on ? "on" : "off");
+    apply_look();
+}
+
 // ---- capture task (core 0): newest frame into g_jpg ----
+static void store_frame(const uint8_t *data, size_t len, int w, int h)
+{
+    xSemaphoreTake(g_mux, portMAX_DELAY);
+    int nxt = g_cur < 0 ? 0 : 1 - g_cur;
+    if (len > g_jpg_cap) {
+        size_t cap = len + 64 * 1024;
+        uint8_t *a = (uint8_t *)heap_caps_realloc(g_jpg[0], cap, MALLOC_CAP_SPIRAM);
+        if (a) g_jpg[0] = a;
+        uint8_t *b = (uint8_t *)heap_caps_realloc(g_jpg[1], cap, MALLOC_CAP_SPIRAM);
+        if (b) g_jpg[1] = b;
+        if (a && b) g_jpg_cap = cap;
+        if (!a || !b) g_cur = -1;   // a buffer may have moved or failed: drop the old frame
+        nxt = 0;
+    }
+    if (len <= g_jpg_cap) {
+        memcpy(g_jpg[nxt], data, len);
+        g_jpg_len[nxt] = len;
+        g_cur = nxt; g_w = w; g_h = h;
+        g_seq++;
+        c_cap++; c_last_bytes = len;
+    }
+    xSemaphoreGive(g_mux);
+}
+
 static void cap_task(void *)
 {
     while (1) {
         park_for_update(&g_cap_parked);
         if (g_reinit || !g_cam_ok) {
-            if (g_cam_ok) { esp_camera_deinit(); g_cam_ok = false; }
+            if (g_cam_ok) {
+                xSemaphoreTake(g_sensor_mux, portMAX_DELAY);
+                g_cam_ok = false;
+                esp_camera_deinit();
+                xSemaphoreGive(g_sensor_mux);
+                encoder_stop();
+            }
             g_cam_ok = cam_start();
             g_reinit = false;
             if (!g_cam_ok) { vTaskDelay(pdMS_TO_TICKS(1000)); continue; }
         }
         camera_fb_t *fb = esp_camera_fb_get();
         if (!fb) { c_cap_fail++; continue; }
-        xSemaphoreTake(g_mux, portMAX_DELAY);
-        int nxt = g_cur < 0 ? 0 : 1 - g_cur;
-        if (fb->len > g_jpg_cap) {
-            size_t cap = fb->len + 64 * 1024;
-            uint8_t *a = (uint8_t *)heap_caps_realloc(g_jpg[0], cap, MALLOC_CAP_SPIRAM);
-            if (a) g_jpg[0] = a;
-            uint8_t *b = (uint8_t *)heap_caps_realloc(g_jpg[1], cap, MALLOC_CAP_SPIRAM);
-            if (b) g_jpg[1] = b;
-            if (a && b) g_jpg_cap = cap;
-            if (!a || !b) g_cur = -1;   // a buffer may have moved or failed: drop the old frame
-            nxt = 0;
+        if (!g_raw) store_frame(fb->buf, fb->len, fb->width, fb->height);
+        else {
+            int n = 0;
+            if (jpeg_enc_process(g_enc, fb->buf, fb->len, g_enc_buf, g_enc_cap, &n) == JPEG_ERR_OK && n > 0)
+                store_frame(g_enc_buf, n, fb->width, fb->height);
+            else c_cap_fail++;
         }
-        if (fb->len <= g_jpg_cap) {
-            memcpy(g_jpg[nxt], fb->buf, fb->len);
-            g_jpg_len[nxt] = fb->len;
-            g_cur = nxt; g_w = fb->width; g_h = fb->height;
-            g_seq++;
-            c_cap++; c_last_bytes = fb->len;
-        }
-        xSemaphoreGive(g_mux);
         esp_camera_fb_return(fb);
     }
 }
@@ -281,12 +374,12 @@ static void det_task(void *)
     while (1) {
         park_for_update(&g_det_parked);
         int det = g_det;
-        if (!det) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
+        if (!det) vTaskDelay(pdMS_TO_TICKS(1000));    // still watch the light for night mode
         uint16_t w = 0, h = 0;
         size_t n = take_frame(&seq, &jb, &jcap, &w, &h);
         if (!n) { vTaskDelay(pdMS_TO_TICKS(2)); continue; }
         int every = g_every < 1 ? 1 : g_every;
-        if (++seen % every) continue;
+        if (det && ++seen % every) continue;
         int ds = g_dscale >= 8 ? 8 : g_dscale >= 4 ? 4 : g_dscale >= 2 ? 2 : 1;
         // esp_new_jpeg (SIMD decoder, as esp-dl uses) scaled to w/ds x h/ds; sizes must be multiples of 8.
         int ow = (w / ds) & ~7, oh = (h / ds) & ~7;
@@ -312,6 +405,10 @@ static void det_task(void *)
         if (!ok) { c_det_err++; continue; }
         struct { uint16_t width, height; } jo = { (uint16_t)(ds > 1 ? ow : hi.width), (uint16_t)(ds > 1 ? oh : hi.height) };
         int64_t t1 = esp_timer_get_time();
+        uint32_t light = 0, px = 0;
+        for (size_t i = 1; i < (size_t)jo.width * jo.height * 3; i += 3 * 61, px++) light += rgb[i];   // green stands for brightness
+        if (px) night_check(light / px);
+        if (!det) continue;
         dl::image::img_t img;
         img.data = rgb; img.width = jo.width; img.height = jo.height;
         img.pix_type = g_bgr ? dl::image::DL_IMAGE_PIX_TYPE_BGR888 : dl::image::DL_IMAGE_PIX_TYPE_RGB888;
@@ -337,8 +434,8 @@ static void det_task(void *)
         snprintf(js + o, sizeof js - o, "]");
         if (!res->empty() && det == 2 && g_post_task) {
             char pb[768]; int po = snprintf(pb, sizeof pb,
-                "{\"camera\":\"esp32cam-580978\",\"engine\":\"esp32\",\"iw\":%u,\"ih\":%u,\"inference_ms\":%.0f,\"detections\":[",
-                w, h, last_det_ms);
+                "{\"camera\":\"%s\",\"engine\":\"esp32\",\"iw\":%u,\"ih\":%u,\"inference_ms\":%.0f,\"detections\":[",
+                g_id, w, h, last_det_ms);
             int k = 0;
             for (auto &r : *res) {
                 if (po > (int)sizeof pb - 120 || r.box.size() < 4) break;
@@ -372,9 +469,15 @@ static esp_err_t stream_handler(httpd_req_t *req)
     char hdr[128];
     esp_err_t e = ESP_OK;
     g_clients++;
+    int64_t next = 0;
     while (e == ESP_OK && !g_updating) {
+        const int64_t now = esp_timer_get_time();
+        if (now < next) { vTaskDelay(pdMS_TO_TICKS(2)); continue; }
         size_t n = take_frame(&seq, &buf, &cap, nullptr, nullptr);
         if (!n) { vTaskDelay(pdMS_TO_TICKS(2)); continue; }
+        // The camera's rhythm and the limit never match exactly: a picture may be a third of a step early.
+        const int64_t step = 1000000 / g_fps;
+        next = (next && now - next < step ? next : now - step / 3) + step;
         int hl = snprintf(hdr, sizeof hdr, "\r\n--" BOUNDARY "\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",
                           (unsigned)n);
         e = httpd_resp_send_chunk(req, hdr, hl);
@@ -413,10 +516,14 @@ static esp_err_t status_handler(httpd_req_t *req)
     strlcpy(det, g_det_json, sizeof det);
     uint16_t w = g_w, h = g_h;
     xSemaphoreGive(g_mux);
-    char *out = (char *)malloc(2048);
+    int rssi = 0;
+    esp_wifi_sta_get_rssi(&rssi);
+    char *out = (char *)malloc(2560);
     if (!out) { httpd_resp_send_500(req); return ESP_FAIL; }
-    int n = snprintf(out, 2048,
-        "{\"size\":\"%s\",\"w\":%u,\"h\":%u,\"q\":%d,\"xclk\":%d,\"fb\":%d,\"cap_fps\":%.2f,\"sent_fps\":%.2f,"
+    int n = snprintf(out, 2560,
+        "{\"id\":\"%s\",\"fw\":\"" FW_VERSION "\",\"board\":\"%s\",\"chip\":\"ESP32-S3\",\"sensor\":\"%s\",\"rssi\":%d,"
+        "\"fps_camera\":%.1f,\"fps_sent\":%.1f,\"jpeg_kb\":%.1f,\"night\":%s,\"gain\":%d,\"light\":%d,\"free_heap\":%u,\"uptime_s\":%lld,"
+        "\"size\":\"%s\",\"w\":%u,\"h\":%u,\"q\":%d,\"xclk\":%d,\"fb\":%d,\"cap_fps\":%.2f,\"sent_fps\":%.2f,"
         "\"frames\":%lu,\"sent\":%lu,\"cap_fail\":%lu,\"bytes\":%lu,\"clients\":%d,"
         "\"det\":%d,\"every\":%d,\"dscale\":%d,\"bgr\":%d,\"det_runs\":%lu,\"det_hits\":%lu,\"det_err\":%lu,"
         "\"det_fps\":%.2f,\"decode_ms\":%.1f,\"det_ms\":%.1f,\"boxes\":%s,"
@@ -424,6 +531,8 @@ static esp_err_t status_handler(httpd_req_t *req)
         "\"aec2\":%d,\"ae_level\":%d,\"aec_value\":%d,\"agc\":%d,\"agc_gain\":%d,\"gainceiling\":%d,\"lenc\":%d,"
         "\"bpc\":%d,\"wpc\":%d,\"raw_gma\":%d,\"denoise\":%d,\"hmirror\":%d,\"vflip\":%d,"
         "\"hub\":\"%s:%d\",\"post_ok\":%lu,\"post_fail\":%lu,\"heap\":%u,\"psram\":%u,\"up_s\":%lld}",
+        g_id, g_board ? g_board->name : "", g_sensor, rssi, fc, fsent, c_last_bytes / 1024.0f, g_night.on ? "true" : "false",
+        g_night.gain, g_light, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (long long)(now / 1000000),
         fs_name(g_fs), w, h, g_q, g_xclk_mhz, g_fb, fc, fsent, (unsigned long)c_cap, (unsigned long)c_sent,
         (unsigned long)c_cap_fail, (unsigned long)c_last_bytes, g_clients, g_det, g_every, g_dscale, g_bgr,
         (unsigned long)c_det_runs, (unsigned long)c_det_hits, (unsigned long)c_det_err, fd, last_decode_ms,
@@ -489,16 +598,108 @@ static esp_err_t set_handler(httpd_req_t *req)
     if (httpd_query_key_value(q, "sat", v, sizeof v) == ESP_OK) g_sat = atoi(v);
     if (httpd_query_key_value(q, "con", v, sizeof v) == ESP_OK) g_con = atoi(v);
     if (httpd_query_key_value(q, "ae_level", v, sizeof v) == ESP_OK) g_ae = atoi(v);
+    // Not through the sensor's own names above: keep our base picture and the page's settings together.
+    if (httpd_query_key_value(q, "sat", v, sizeof v) == ESP_OK || httpd_query_key_value(q, "con", v, sizeof v) == ESP_OK ||
+        httpd_query_key_value(q, "ae_level", v, sizeof v) == ESP_OK) apply_look();
     if (httpd_query_key_value(q, "save", v, sizeof v) != ESP_OK || atoi(v) != 0) settings_save();  // save=0 to try without saving
     return status_handler(req);
+}
+
+// ---- the names the Pi page uses, as on the ESP32-CAM ----
+static esp_err_t send_json(httpd_req_t *req, const char *text, const char *status = "200 OK")
+{
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, text);
+}
+static esp_err_t forbidden(httpd_req_t *req)
+{
+    return send_json(req, "{\"ok\":false,\"error\":\"only the paired Pi may do this\"}", "403 Forbidden");
+}
+
+static esp_err_t info_handler(httpd_req_t *req)
+{
+    char out[256];
+    snprintf(out, sizeof out, "{\"type\":\"esp32cam\",\"id\":\"%s\",\"stream_port\":81,\"board\":\"%s\",\"sensor\":\"%s\",\"fw\":\"" FW_VERSION "\"}",
+             g_id, g_board ? g_board->name : "", g_sensor);
+    return send_json(req, out);
+}
+
+// GET /ai -> state, GET /ai?state=1|0 -> person detection on or off
+static esp_err_t ai_handler(httpd_req_t *req)
+{
+    char q[32], v[8];
+    if (httpd_req_get_url_query_str(req, q, sizeof q) == ESP_OK && httpd_query_key_value(q, "state", v, sizeof v) == ESP_OK) {
+        if (!from_pi(req)) return forbidden(req);
+        const int det = atoi(v) ? (g_det ? g_det : 2) : 0;
+        if (det != g_det) { g_det = det; settings_save(); }
+    }
+    char out[64];
+    snprintf(out, sizeof out, "{\"ai_enabled\":%s,\"model\":\"%s\"}", g_det ? "true" : "false", g_det == 1 ? "face" : "person");
+    return send_json(req, out);
+}
+
+static bool query_int(const char *q, const char *key, int lo, int hi, int *val)
+{
+    char v[12];
+    if (httpd_query_key_value(q, key, v, sizeof v) != ESP_OK || !v[0]) return false;
+    const int n = cam_limit(atoi(v), lo, hi);
+    if (n == *val) return false;
+    *val = n;
+    return true;
+}
+
+// GET /settings -> current values, GET /settings?framesize=VGA&brightness=1&... -> change and save them
+static esp_err_t settings_handler(httpd_req_t *req)
+{
+    char q[256], v[12];
+    if (httpd_req_get_url_query_str(req, q, sizeof q) == ESP_OK && q[0]) {
+        if (!from_pi(req)) return forbidden(req);
+        bool look = false, restart = false, other = false;
+        if (httpd_query_key_value(q, "framesize", v, sizeof v) == ESP_OK && strcasecmp(v, fs_name(g_fs))) {
+            const framesize_t f = fs_from(v);
+            if (f == g_fs) return send_json(req, "{\"ok\":false,\"error\":\"unknown framesize\"}", "400 Bad Request");
+            if (g_raw && f > FRAMESIZE_VGA) return send_json(req, "{\"ok\":false,\"error\":\"this camera has no JPEG: VGA is the largest size\"}", "400 Bad Request");
+            g_fs = f; restart = true;
+        }
+        restart |= query_int(q, "quality", 10, 63, &g_q);
+        other |= query_int(q, "fps", 1, 30, &g_fps);
+        if (g_module.look) {
+            other |= query_int(q, "night", 0, 2, &g_night_mode);
+            look |= query_int(q, "brightness", -2, 2, &g_look.brightness);
+            look |= query_int(q, "contrast", -2, 2, &g_look.contrast);
+            look |= query_int(q, "saturation", -2, 2, &g_look.saturation);
+        }
+        if (g_module.detail) {
+            look |= query_int(q, "sharpness", -2, 2, &g_look.sharpness);
+            look |= query_int(q, "denoise", 0, 2, &g_look.denoise);
+        }
+        look |= query_int(q, "hmirror", 0, 1, &g_look.hmirror);
+        look |= query_int(q, "vflip", 0, 1, &g_look.vflip);
+        if (look || restart || other) settings_save();
+        if (restart) g_reinit = true;                   // the camera starts again with everything, about a second
+        else if (look) apply_look();
+    }
+    char out[512];
+    int n = snprintf(out, sizeof out, "{\"ok\":true,\"board\":\"%s\",\"sensor\":\"%s\",\"framesize\":\"%s\",\"quality\":%d,\"fps\":%d,\"hmirror\":%d,\"vflip\":%d",
+                     g_board ? g_board->name : "", g_sensor, fs_name(g_fs), g_q, g_fps, g_look.hmirror, g_look.vflip);
+    // Only what this module can do: the Pi does the rest itself.
+    if (g_module.look) n += snprintf(out + n, sizeof out - n, ",\"night\":%d,\"brightness\":%d,\"contrast\":%d,\"saturation\":%d",
+                                     g_night_mode, g_look.brightness, g_look.contrast, g_look.saturation);
+    if (g_module.detail) n += snprintf(out + n, sizeof out - n, ",\"sharpness\":%d,\"denoise\":%d", g_look.sharpness, g_look.denoise);
+    snprintf(out + n, sizeof out - n, ",\"restarting\":false}");
+    return send_json(req, out);
 }
 
 static void http_start(void)
 {
     httpd_config_t c = HTTPD_DEFAULT_CONFIG();
-    c.server_port = 80; c.ctrl_port = 32768; c.core_id = 0; c.stack_size = 8192;
+    c.server_port = 80; c.max_uri_handlers = 12; c.ctrl_port = 32768; c.core_id = 0; c.stack_size = 8192;
     httpd_handle_t h = nullptr;
     if (httpd_start(&h, &c) == ESP_OK) {
+        static const httpd_uri_t page[] = {{"/settings", HTTP_GET, settings_handler, nullptr},
+                                           {"/info", HTTP_GET, info_handler, nullptr}, {"/ai", HTTP_GET, ai_handler, nullptr}};
+        for (const httpd_uri_t &u : page) httpd_register_uri_handler(h, &u);
         httpd_uri_t u1 = {}; u1.uri = "/status"; u1.method = HTTP_GET; u1.handler = status_handler;
         httpd_uri_t u2 = {}; u2.uri = "/set"; u2.method = HTTP_GET; u2.handler = set_handler;
         httpd_uri_t u3 = {}; u3.uri = "/capture"; u3.method = HTTP_GET; u3.handler = capture_handler;
@@ -558,11 +759,12 @@ extern "C" void app_main(void)
 {
     if (nvs_flash_init() != ESP_OK) printf("NVS init failed (left as is)\n");
     g_mux = xSemaphoreCreateMutex();
+    g_sensor_mux = xSemaphoreCreateMutex();
     puts(WU_FILE_TAG(FW_BOARD, FW_VERSION));     // the Pi looks for this text in the .bin file
-    static char id[24]; uint8_t mac[6];
+    uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
-    snprintf(id, sizeof id, "esp32cam-%02x%02x%02x", mac[3], mac[4], mac[5]);
-    static const WirelessUpdate update = {FW_BOARD, FW_VERSION, id, from_pi, stop_for_update, camera_works};
+    snprintf(g_id, sizeof g_id, "esp32cam-%02x%02x%02x", mac[3], mac[4], mac[5]);
+    static const WirelessUpdate update = {FW_BOARD, FW_VERSION, g_id, from_pi, stop_for_update, camera_works};
     wu_begin(update);
     settings_load();
     wifi_start();

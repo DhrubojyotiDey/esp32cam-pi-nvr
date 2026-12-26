@@ -1,7 +1,8 @@
 // ESP32-CAM (AI-Thinker) camera for the Pi recorder: best picture the fitted camera allows + motion detection.
 //
 // WHAT IT DOES
-//   * Finds out which camera module is plugged in, by itself:
+//   * Finds out which board it runs on (AI-Thinker, WROVER-KIT, M5Stack, ESP-EYE) and which camera module is
+//     plugged in, by itself; see camera_module.h. For each module:
 //       - OV2640 / OV3660 / OV5640: the camera makes the JPEG. Default 1024x768.
 //       - GC2145 and other modules without JPEG: this sketch makes the JPEG, using both
 //         processor cores. Default 640x480.
@@ -16,7 +17,7 @@
 // HOW TO FLASH (Arduino IDE, "esp32 by Espressif Systems" 3.3.x)
 //   Tools > Board            : AI Thinker ESP32-CAM
 //   Tools > Partition Scheme : Minimal SPIFFS (1.9MB APP with OTA/128KB SPIFFS)
-//   Keep the files wireless_update.h and partitions.csv in the same folder as this sketch.
+//   Keep the files wireless_update.h, camera_module.h and partitions.csv in the same folder as this sketch.
 //   Tools > Erase All Flash  : Disabled   (not needed: every upload starts clean, see below)
 //   Connect IO0 to GND, press RESET, click Upload. Then remove the IO0 wire and press RESET.
 //
@@ -62,9 +63,10 @@ extern "C" {
 #include "nvs_flash.h"
 #include "rom/crc.h"
 #include "wireless_update.h"
+#include "camera_module.h"
 
 // ---------------- SETTINGS ----------------
-#define FW_VERSION        "motion-7"
+#define FW_VERSION        "motion-8"
 #define FW_BOARD          "esp32cam-aithinker"   // wireless updates are accepted only for the same board type
 #define AP_SSID           "ESP32CAM-Setup"
 
@@ -91,24 +93,7 @@ extern "C" {
 #define REBOOT_EVERY_MS   (24UL * 60UL * 60UL * 1000UL)
 // ------------------------------------------
 
-// AI-Thinker pin map
-#define PWDN_GPIO_NUM  32
-#define RESET_GPIO_NUM -1
-#define XCLK_GPIO_NUM   0
-#define SIOD_GPIO_NUM  26
-#define SIOC_GPIO_NUM  27
-#define Y9_GPIO_NUM    35
-#define Y8_GPIO_NUM    34
-#define Y7_GPIO_NUM    39
-#define Y6_GPIO_NUM    36
-#define Y5_GPIO_NUM    21
-#define Y4_GPIO_NUM    19
-#define Y3_GPIO_NUM    18
-#define Y2_GPIO_NUM     5
-#define VSYNC_GPIO_NUM 25
-#define HREF_GPIO_NUM  23
-#define PCLK_GPIO_NUM  22
-#define FLASH_LED_GPIO  4
+#define FLASH_LED_GPIO  4       // AI-Thinker
 
 #define SLOT_HEADROOM 128              // room in front of each picture for its HTTP part header
 
@@ -122,7 +107,7 @@ struct MBox  { int16_t x, y, w, h; int cells; };       // in grid cells
 struct Slot  { uint8_t* buf; size_t len; uint32_t seq; int refs; bool writing; };
 struct EncJob { const uint8_t* yuv; int w, h, row0, row1; uint8_t* out; size_t cap; size_t len; uint32_t us; };
 struct SizeName { const char* name; framesize_t fs; uint16_t w, h; };
-struct CamSettings { char size[8]; int quality, fps, brightness, contrast, sharpness, hmirror, vflip, packets, night; };
+struct CamSettings { char size[8]; int quality, fps, packets, night; CamLook look; };
 
 //==ENCODER-BEGIN==
 // ======================= JPEG encoder for YUYV frames =======================
@@ -468,11 +453,13 @@ static void load_settings() {
   strlcpy(g_set.size, p.getString("size", "").c_str(), sizeof(g_set.size));
   g_set.quality    = p.getInt("q", DEFAULT_QUALITY);
   g_set.fps        = p.getInt("fps", DEFAULT_FPS);
-  g_set.brightness = p.getInt("br", 0);
-  g_set.contrast   = p.getInt("ct", 0);
-  g_set.sharpness  = p.getInt("sh", 0);
-  g_set.hmirror    = p.getInt("hm", 0);
-  g_set.vflip      = p.getInt("vf", 0);
+  g_set.look.brightness = p.getInt("br", 0);
+  g_set.look.contrast = p.getInt("ct", 0);
+  g_set.look.sharpness = p.getInt("sh", 0);
+  g_set.look.hmirror = p.getInt("hm", 0);
+  g_set.look.vflip = p.getInt("vf", 0);
+  g_set.look.saturation = p.getInt("sa", 0);
+  g_set.look.denoise = p.getInt("dn", 0);
   g_set.packets    = constrain(p.getInt("pk", DEFAULT_SEND_PACKETS), 4, 14);
   g_set.night      = constrain(p.getInt("nt", 0), 0, 2);
   g_ai_on          = p.getBool("ai", true);
@@ -483,47 +470,28 @@ static void save_settings() {
   Preferences p; p.begin("camset", false);
   p.putString("size", g_set.size);
   p.putInt("q", g_set.quality);      p.putInt("fps", g_set.fps);
-  p.putInt("br", g_set.brightness);  p.putInt("ct", g_set.contrast);
-  p.putInt("sh", g_set.sharpness);   p.putInt("hm", g_set.hmirror);
-  p.putInt("vf", g_set.vflip);       p.putBool("ai", g_ai_on);
+  p.putInt("br", g_set.look.brightness);  p.putInt("ct", g_set.look.contrast);
+  p.putInt("sa", g_set.look.saturation);  p.putInt("sh", g_set.look.sharpness);
+  p.putInt("dn", g_set.look.denoise);     p.putBool("ai", g_ai_on);
+  p.putInt("hm", g_set.look.hmirror);     p.putInt("vf", g_set.look.vflip);
   p.putInt("pk", g_set.packets);     p.putInt("nt", g_set.night);
   p.end();
 }
 
 // ======================= camera =======================
 static SemaphoreHandle_t g_sensor_lock;       // one task at a time talks to the camera's registers
-static bool g_night = false;                  // night mode active now
+static CamNight g_night;                      // night mode active now, and the sensor gain (16 = 1x)
+static CamModule g_module;                    // what the detected camera can do
+static const CamBoard* g_board = NULL;        // the wiring that worked
 static int  g_day_ceiling = 0;                // the driver's own gain limit, restored in the morning
-static int  g_gain = 0, g_light = 0, g_colour = 0;   // sensor gain (16 = 1x), brightness, colourfulness of the picture
-
-static bool has_gain_reg(sensor_t* s) { return s->id.PID == OV3660_PID || s->id.PID == OV5640_PID; }
+static int  g_light = 0, g_colour = 0;        // brightness and colourfulness of the picture
 
 static void apply_sensor_settings() {
   sensor_t* s = esp_camera_sensor_get();
   if (!s) return;
   xSemaphoreTake(g_sensor_lock, portMAX_DELAY);
-  s->set_hmirror(s, g_set.hmirror);
-  s->set_vflip(s, g_set.vflip);
-  if (!g_raw) {                      // the modules without JPEG have no such controls in Espressif's driver
-    // Base values for the OV3660, as tuned on the S3 board with the same module.
-    const bool ov3660 = s->id.PID == OV3660_PID;
-    s->set_quality(s, g_set.quality);
-    s->set_brightness(s, g_set.brightness);
-    s->set_contrast(s, g_set.contrast + (ov3660 ? 1 : 0));
-    s->set_sharpness(s, g_set.sharpness);
-    if (ov3660) {
-      s->set_saturation(s, 2);
-      s->set_ae_level(s, g_night ? 0 : -2);
-    }
-    s->set_special_effect(s, g_night ? 2 : 0);       // 2 = black and white
-    s->set_aec2(s, g_night);                         // longer exposure in the dark
-    if (has_gain_reg(s)) {
-      if (!g_day_ceiling) g_day_ceiling = s->get_reg(s, 0x3A18, 0xFFFF) & 0x3FF;
-      const int c = g_night ? 0x3FF : g_day_ceiling;
-      s->set_reg(s, 0x3A18, 0xFF, c >> 8);
-      s->set_reg(s, 0x3A19, 0xFF, c & 0xFF);
-    }
-  }
+  if (!g_raw) s->set_quality(s, g_set.quality);
+  cam_apply(s, g_module, g_set.look, g_night.on, &g_day_ceiling);
   xSemaphoreGive(g_sensor_lock);
 }
 
@@ -585,7 +553,7 @@ static bool set_zoom(int zoom, int x_pct, int y_pct) {
   if (zoom == 100) e = s->set_framesize(s, s->status.framesize);
   else {
     // A mirrored picture starts at the other end of the sensor.
-    const ZoomWindow z = zoom_window(g_w, g_h, zoom, g_set.hmirror ? 100 - x_pct : x_pct, g_set.vflip ? 100 - y_pct : y_pct);
+    const ZoomWindow z = zoom_window(g_w, g_h, zoom, g_set.look.hmirror ? 100 - x_pct : x_pct, g_set.look.vflip ? 100 - y_pct : y_pct);
     e = s->set_res_raw(s, z.x0, z.y0, z.x1, z.y1, 16, 6, z.total_x, z.total_y, g_w, g_h, z.scale, false);
   }
   if (e == 0) { g_zoom = zoom; g_zoom_x = x_pct; g_zoom_y = y_pct; }
@@ -596,29 +564,21 @@ static bool set_zoom(int zoom, int x_pct, int y_pct) {
   return e == 0;
 }
 
-// Called a few times per second with the brightness of the picture. Automatic: dark = the camera is at its
-// gain limit and the picture is still dark; day = it needs little gain again.
+// Called a few times per second with the brightness of the picture. The rules are in camera_module.h.
 static void night_check(int light) {
-  static uint32_t since = 0, last = 0;
+  static uint32_t last = 0;
   sensor_t* s = esp_camera_sensor_get();
   if (!s || millis() - last < 1000) return;
   last = millis();
   g_light = light;
-  bool want = g_night;
-  if (has_gain_reg(s)) {
+  int gain = 0;
+  if (g_module.gain) {
     xSemaphoreTake(g_sensor_lock, portMAX_DELAY);
-    g_gain = s->get_reg(s, 0x350A, 0xFFFF) & 0x3FF;
+    gain = s->get_reg(s, 0x350A, 0xFFFF) & 0x3FF;
     xSemaphoreGive(g_sensor_lock);
-    if (!g_night && g_day_ceiling && g_gain >= g_day_ceiling * 9 / 10 && light < 40) want = true;
-    if (g_night && g_gain < g_day_ceiling / 4 && light > 60) want = false;
   }
-  if (g_set.night) want = g_set.night == 1;
-  if (want == g_night) { since = 0; return; }
-  if (!since) since = millis() | 1;
-  if (!g_set.night && millis() - since < 10000) return;    // must hold for 10 s
-  since = 0;
-  g_night = want;
-  Serial.printf("night mode %s\n", want ? "on" : "off");
+  if (!cam_night_step(&g_night, g_module, g_set.night, gain, g_day_ceiling, light, millis())) return;
+  Serial.printf("night mode %s\n", g_night.on ? "on" : "off");
   apply_sensor_settings();
   motion_reset();                    // the change of picture is not motion
 }
@@ -627,16 +587,7 @@ static esp_err_t camera_start(bool raw, uint32_t xclk_hz, const SizeName* size) 
   camera_config_t c = {};
   c.ledc_channel = LEDC_CHANNEL_0;
   c.ledc_timer   = LEDC_TIMER_0;
-  c.pin_d0 = Y2_GPIO_NUM; c.pin_d1 = Y3_GPIO_NUM; c.pin_d2 = Y4_GPIO_NUM; c.pin_d3 = Y5_GPIO_NUM;
-  c.pin_d4 = Y6_GPIO_NUM; c.pin_d5 = Y7_GPIO_NUM; c.pin_d6 = Y8_GPIO_NUM; c.pin_d7 = Y9_GPIO_NUM;
-  c.pin_xclk = XCLK_GPIO_NUM;
-  c.pin_pclk = PCLK_GPIO_NUM;
-  c.pin_vsync = VSYNC_GPIO_NUM;
-  c.pin_href = HREF_GPIO_NUM;
-  c.pin_sccb_sda = SIOD_GPIO_NUM;
-  c.pin_sccb_scl = SIOC_GPIO_NUM;
-  c.pin_pwdn = PWDN_GPIO_NUM;
-  c.pin_reset = RESET_GPIO_NUM;
+  cam_set_pins(&c, *g_board);
   c.xclk_freq_hz = xclk_hz;
   c.pixel_format = raw ? PIXFORMAT_YUV422 : PIXFORMAT_JPEG;
   c.frame_size   = size->fs;
@@ -656,6 +607,7 @@ static bool camera_try(bool raw, uint32_t xclk_hz, const SizeName* size, esp_err
   sensor_t* s = esp_camera_sensor_get();
   camera_sensor_info_t* info = s ? esp_camera_sensor_get_info(&s->id) : NULL;
   g_sensor = info ? info->name : "unknown";
+  if (s) g_module = cam_module(s->id.PID);
   Serial.printf("  camera module: %s (ID 0x%04X)\n", g_sensor, s ? s->id.PID : 0);
   for (int i = 0; i < 2; i++) {      // prove that it really delivers pictures
     camera_fb_t* fb = esp_camera_fb_get();
@@ -669,7 +621,7 @@ static bool camera_try(bool raw, uint32_t xclk_hz, const SizeName* size, esp_err
   return false;
 }
 
-static bool init_camera() {
+static bool init_camera_on_board() {
   const SizeName* want = find_size(g_set.size);      // NULL = automatic
   const SizeName* sz = want ? want : find_size(JPEG_CAM_SIZE);
   esp_err_t err = ESP_OK;
@@ -688,6 +640,31 @@ static bool init_camera() {
   if (camera_try(true, 10000000, sz, &err)) return true;
   if (camera_try(true, 20000000, find_size("QVGA"), &err)) return true;
   return camera_try(true, 10000000, find_size("QVGA"), &err);
+}
+
+// Tries the wiring of every known board. The one that worked last time comes first.
+static bool init_camera() {
+  int n;
+  const CamBoard* boards = cam_boards(&n);
+  Preferences p; p.begin("board", false);
+  const String saved = p.getString("name", "");
+  bool known = false;
+  for (int i = 0; i < n; i++) known |= saved == boards[i].name;
+  bool ok = false;
+  for (int pass = 0; pass < 2 && !ok; pass++)
+    for (int i = 0; i < n && !ok; i++) {
+      if ((saved == boards[i].name) != (pass == 0)) continue;
+      // A known board with a loose camera: don't drive the pins of other boards.
+      if (pass == 1 && known) break;
+      Serial.printf("board try: %s\n", boards[i].name);
+      g_board = &boards[i];
+      ok = init_camera_on_board();
+    }
+  if (ok && saved != g_board->name) p.putString("name", g_board->name);
+  p.end();
+  if (!ok) g_board = &boards[0];
+  if (g_board == &boards[0]) { pinMode(FLASH_LED_GPIO, OUTPUT); digitalWrite(FLASH_LED_GPIO, LOW); }   // another board's wiring uses this pin
+  return ok;
 }
 
 // ======================= frame buffers shared by stream, snapshot and motion =======================
@@ -1143,15 +1120,15 @@ static esp_err_t pair_handler(httpd_req_t* req) {
 // The Pi reads only the first 400 bytes of /info, so keep it short. Details are in /status.
 static esp_err_t info_handler(httpd_req_t* req) {
   return send_json(req, "{\"type\":\"esp32cam\",\"id\":\"" + g_host + "\",\"ip\":\"" + WiFi.localIP().toString() +
-                        "\",\"stream_port\":81,\"sensor\":\"" + g_sensor + "\",\"fw\":\"" FW_VERSION "\"}");
+                        "\",\"stream_port\":81,\"board\":\"" + g_board->name + "\",\"sensor\":\"" + g_sensor + "\",\"fw\":\"" FW_VERSION "\"}");
 }
 
 static String status_json() {
   String j; j.reserve(900);
-  j = "{\"id\":\"" + g_host + "\",\"fw\":\"" FW_VERSION "\",\"board\":\"" FW_BOARD "\",\"sensor\":\"" + g_sensor + "\",\"camera_makes_jpeg\":" + (g_raw ? "false" : "true") +
+  j = "{\"id\":\"" + g_host + "\",\"fw\":\"" FW_VERSION "\",\"board\":\"" + g_board->name + "\",\"chip\":\"" + ESP.getChipModel() + "\",\"sensor\":\"" + g_sensor + "\",\"camera_makes_jpeg\":" + (g_raw ? "false" : "true") +
       ",\"width\":" + g_w + ",\"height\":" + g_h + ",\"fps_camera\":" + String(g_fps_cam, 1) + ",\"fps_sent\":" + String(g_fps_sent, 1) +
       ",\"jpeg_kb\":" + String(g_last_len / 1024.0f, 1) + ",\"encode_ms\":" + String(g_encode_us / 1000.0f, 1) +
-      ",\"zoom\":" + g_zoom + ",\"send_packets\":" + g_packets + ",\"night\":" + (g_night ? "true" : "false") + ",\"gain\":" + g_gain + ",\"gain_limit\":" + g_day_ceiling +
+      ",\"zoom\":" + g_zoom + ",\"send_packets\":" + g_packets + ",\"night\":" + (g_night.on ? "true" : "false") + ",\"gain\":" + g_night.gain + ",\"gain_limit\":" + g_day_ceiling +
       ",\"light\":" + g_light + ",\"colour\":" + g_colour + ",\"dropped\":" + g_dropped + ",\"motion_enabled\":" + (g_ai_on ? "true" : "false") + ",\"motion\":" + (g_motion ? "true" : "false") +
       ",\"motion_events\":" + g_motion_events + ",\"motion_ms\":" + String(g_motion_us / 1000.0f, 1) +
       ",\"reports_ok\":" + g_posts_ok + ",\"reports_failed\":" + g_posts_bad +
@@ -1200,12 +1177,18 @@ static esp_err_t settings_handler(httpd_req_t* req) {
     changed |= query_int(q, "quality", 10, 63, &g_set.quality);
     changed |= query_int(q, "fps", 1, 30, &g_set.fps);
     changed |= query_int(q, "packets", 4, 14, &g_set.packets);
-    changed |= query_int(q, "night", 0, 2, &g_set.night);          // 0 automatic, 1 on, 2 off
-    changed |= query_int(q, "brightness", -2, 2, &g_set.brightness);
-    changed |= query_int(q, "contrast", -2, 2, &g_set.contrast);
-    changed |= query_int(q, "sharpness", -2, 2, &g_set.sharpness);
-    changed |= query_int(q, "hmirror", 0, 1, &g_set.hmirror);
-    changed |= query_int(q, "vflip", 0, 1, &g_set.vflip);
+    if (g_module.look) {
+      changed |= query_int(q, "night", 0, 2, &g_set.night);        // 0 automatic, 1 on, 2 off
+      changed |= query_int(q, "brightness", -2, 2, &g_set.look.brightness);
+      changed |= query_int(q, "contrast", -2, 2, &g_set.look.contrast);
+      changed |= query_int(q, "saturation", -2, 2, &g_set.look.saturation);
+    }
+    if (g_module.detail) {
+      changed |= query_int(q, "sharpness", -2, 2, &g_set.look.sharpness);
+      changed |= query_int(q, "denoise", 0, 2, &g_set.look.denoise);
+    }
+    changed |= query_int(q, "hmirror", 0, 1, &g_set.look.hmirror);
+    changed |= query_int(q, "vflip", 0, 1, &g_set.look.vflip);
     const bool flipped = changed && (httpd_query_key_value(q, "hmirror", v, sizeof(v)) == ESP_OK || httpd_query_key_value(q, "vflip", v, sizeof(v)) == ESP_OK);
     if (changed) { save_settings(); apply_sensor_settings(); }
     int zoom = g_zoom, zx = g_zoom_x, zy = g_zoom_y;               // not saved, see set_zoom()
@@ -1219,11 +1202,15 @@ static esp_err_t settings_handler(httpd_req_t* req) {
     // The picture buffers are sized at start-up, so a new resolution needs a restart (about 10 s).
     if (restart) g_restart_at = (millis() + 1000) | 1;
   }
-  String j = String("{\"ok\":true,\"sensor\":\"") + g_sensor + "\",\"framesize\":\"" + (restart ? g_set.size : g_size) +
-             "\",\"quality\":" + g_set.quality + ",\"fps\":" + g_set.fps + ",\"packets\":" + g_set.packets + ",\"night\":" + g_set.night + ",\"brightness\":" + g_set.brightness +
-             ",\"contrast\":" + g_set.contrast + ",\"sharpness\":" + g_set.sharpness + ",\"hmirror\":" + g_set.hmirror +
-             ",\"vflip\":" + g_set.vflip + ",\"zoom\":" + g_zoom + ",\"zoom_x\":" + g_zoom_x + ",\"zoom_y\":" + g_zoom_y +
-             ",\"zoom_max\":" + (zoom_supported() ? zoom_max(g_w, g_h) : 100) + ",\"restarting\":" + (restart ? "true" : "false") + "}";
+  String j = String("{\"ok\":true,\"board\":\"") + g_board->name + "\",\"sensor\":\"" + g_sensor + "\",\"framesize\":\"" + (restart ? g_set.size : g_size) +
+             "\",\"quality\":" + g_set.quality + ",\"fps\":" + g_set.fps + ",\"packets\":" + g_set.packets +
+             ",\"hmirror\":" + g_set.look.hmirror + ",\"vflip\":" + g_set.look.vflip;
+  // Only what this module can do: the Pi does the rest itself.
+  if (g_module.look) j += String(",\"night\":") + g_set.night + ",\"brightness\":" + g_set.look.brightness +
+                          ",\"contrast\":" + g_set.look.contrast + ",\"saturation\":" + g_set.look.saturation;
+  if (g_module.detail) j += String(",\"sharpness\":") + g_set.look.sharpness + ",\"denoise\":" + g_set.look.denoise;
+  j += String(",\"zoom\":") + g_zoom + ",\"zoom_x\":" + g_zoom_x + ",\"zoom_y\":" + g_zoom_y +
+       ",\"zoom_max\":" + (zoom_supported() ? zoom_max(g_w, g_h) : 100) + ",\"restarting\":" + (restart ? "true" : "false") + "}";
   return send_json(req, j);
 }
 
@@ -1269,12 +1256,12 @@ static void diag_camera() {
   Serial.println();
   Serial.println("=== CAMERA DIAGNOSTIC ===");
   esp_camera_deinit();
-  pinMode(PWDN_GPIO_NUM, OUTPUT);
-  digitalWrite(PWDN_GPIO_NUM, LOW);                        // power the camera up
-  ledcAttach(XCLK_GPIO_NUM, 20000000, 1);                  // 20 MHz clock on XCLK
-  ledcWrite(XCLK_GPIO_NUM, 1);
+  pinMode(g_board->pwdn, OUTPUT);
+  digitalWrite(g_board->pwdn, LOW);                        // power the camera up
+  ledcAttach(g_board->xclk, 20000000, 1);                  // 20 MHz clock on XCLK
+  ledcWrite(g_board->xclk, 1);
   delay(100);
-  Wire.begin(SIOD_GPIO_NUM, SIOC_GPIO_NUM, 100000);
+  Wire.begin(g_board->sda, g_board->scl, 100000);
   int found = 0;
   for (uint8_t a = 1; a < 127; a++) {
     Wire.beginTransmission(a);

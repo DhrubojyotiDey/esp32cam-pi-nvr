@@ -41,6 +41,9 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 
 - OV2640/OV3660/OV5640: camera JPEG, default XGA. Modules without JPEG (GC2145 and others): YUV capture, JPEG made on both cores, default VGA, at most SVGA.
 - Motion detection on a 40x30 grid, about 5 checks/s. Reports go to `POST /api/v1/detections` on the paired Pi (`engine: esp32`, `label: motion`).
+- `motion-8` (compiled, NOT yet on the board): finds the board wiring by itself (AI-Thinker first, then WROVER-KIT, M5Stack, ESP-EYE; the one that worked is remembered), adds
+  `saturation` and `denoise` to `/settings`, and leaves out settings the camera module can't do, so that the Pi does them. Fixes the automatic night switch, which could act at once instead of after 10 s.
+  Shared with the S3: [camera_module.h](../firmware/common/camera_module.h), test in `firmware/test_camera_module`.
 - `motion-7` (compiled; update code tested in the QEMU emulator, NOT yet on the board): updates over Wi-Fi from the Pi, see [wireless-updates.md](wireless-updates.md). Needs the "Minimal SPIFFS" partition scheme, so one more USB upload.
 - `motion-6c` (compiled, clean start checked in the QEMU emulator, setup page in a browser; zoom NOT yet tried on a camera):
   - Setup page: no tick. Nothing is selected at first; the touched row is highlighted and Continue becomes available.
@@ -52,3 +55,7 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 - Same `/info`, `/pair`, `/snap`, `:81/stream`, plus `/settings` and `/ai` (used by the hub) and `/status` (fps, encode time, memory, Wi-Fi level).
 - After pairing, only the Pi can change `/settings` and `/ai`. A new resolution restarts the board.
 - Serial: `i` status, `f` forget Wi-Fi and pairing, `d` default picture settings.
+
+## ESP32-S3 camera (`firmware/s3-ov3660-bench`)
+ESP-IDF v6.0. `s3-1.3` (compiled, NOT yet on the board) has the same `/settings`, `/info` and `/ai` as the ESP32-CAM, night mode, a frame rate limit (`fps`), wiring detection for two S3 boards,
+and works with modules without JPEG (YUV, compressed on the board, at most VGA). `/set` and `/status` still work; `sat`, `con` and `ae_level` there are the base picture, `/settings` works on top of it.
