@@ -46,7 +46,7 @@ struct WirelessUpdate {
   bool (*from_pi)(httpd_req_t*);        // is the caller the paired Pi?
   void (*stop_camera)(void);            // stop everything that uses the camera, the flash or much memory
   bool (*healthy)(void);                // true once the camera delivers pictures
-  bool any_board;                       // only for the starter: takes files for every board type with the same chip
+  bool any_board = false;                       // only for the starter: takes files for every board type with the same chip
 };
 
 static WirelessUpdate wu_cfg;
