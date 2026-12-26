@@ -32,7 +32,8 @@ The S3 camera firmware is too big for "Minimal SPIFFS". At its first start on an
 ## What protects the board
 - On the open setup network the board only takes the Wi-Fi details; it accepts no firmware and no pairing there.
 - The first Pi that installs something becomes the board's Pi. From then on only that Pi can change it.
-- Installing needs the firmware password. Firmware is offered only if chip, flash and PSRAM fit. A wiring is accepted only after it has delivered a picture.
+- Setting up a new board needs no password. Adding a firmware file and updating a camera that is already set up do.
+- Firmware is offered only if chip, flash and PSRAM fit. A wiring is accepted only after it has delivered a picture.
 - Before a Pi has paired, anybody in the home network could do so. Set new boards up right away.
 
 ## Page API (`pi/setup_camera.py`)
@@ -44,11 +45,11 @@ The S3 camera firmware is too big for "Minimal SPIFFS". At its first start on an
 | `POST /api/v1/setup/scan` | `{}` | looks for boards with the starter, also ones the Pi already knows. Same answer as GET |
 | `POST /api/v1/setup/{id}/test` | `{"wiring": n}` | takes a picture with this wiring, returns the board |
 | `GET /api/v1/setup/{id}/snap.jpg` | | a fresh picture |
-| `POST /api/v1/setup/{id}/install` | `{"wiring", "firmware", "name", "settings"}` | needs `X-Firmware-Password`, answers 202 |
+| `POST /api/v1/setup/{id}/install` | `{"wiring", "firmware", "name", "settings"}` | answers 202 |
 
 - board: `id, address, known, starter, facts [{label, value}], camera {ok, sensor, makes_jpeg, problem, picture}, wiring {value, choices [{value, label, tried}]}, firmware {value, choices}, ready, problem`
 - After a successful install, and only then, each function in `fw_update.ON_SETUP` is called with `(id, {"name", "settings"})`.
-- `.bin` files in `/opt/esp32cam-nvr/firmware/` are offered without uploading them first.
+- `.bin` files in `/opt/esp32cam-nvr/firmware/` are offered without uploading them first. The web app brings one for each supported board (`pi/firmware/`), so the wizard only has to pick the one that fits. When a camera firmware changes, put the new .bin there.
 
 ## Tests
 - `python3 pi/test_setup_camera.py`: the Pi side with pretend boards.

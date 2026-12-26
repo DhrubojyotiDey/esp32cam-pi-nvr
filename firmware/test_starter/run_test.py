@@ -11,10 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test_wireless_upda
 from emulator import *
 import setup_camera as setup
 
-def call(method, path, obj=None, password="secret1"):
+def call(method, path, obj=None):
     b = json.dumps(obj or {}).encode()
-    st, ctype, out = setup.handle(method, "/api/v1/setup" + path, {"Content-Type": "application/json", "Content-Length": str(len(b)),
-                                                                  "X-Firmware-Password": password}, io.BytesIO(b))
+    st, ctype, out = setup.handle(method, "/api/v1/setup" + path, {"Content-Type": "application/json", "Content-Length": str(len(b))}, io.BytesIO(b))
     return st, json.loads(out) if ctype == "application/json" else out
 
 def install(file, wiring=2, **more):
@@ -26,7 +25,7 @@ def install(file, wiring=2, **more):
 
 try:
     usb_upload("starter", erase=True); power(True); http("/info")
-    fw.start(); fw.set_password("secret1", "")
+    fw.start()
     r = call("POST", "/scan")[1]["boards"][0]
     check("the Pi finds the board", r["id"] == CID and not r["known"], r["facts"])
     check("it found the camera and its wiring by itself", r["camera"]["ok"] and r["wiring"]["value"] == 2 and r["camera"]["sensor"] == "OV3660", r["camera"])
@@ -41,7 +40,6 @@ try:
     r = call("POST", f"/{CID}/test", {"wiring": 3}); check("wrong wiring: no picture", not r[1]["ready"], r[1]["problem"])
     r = install("cam-good", wiring=3); check("install refuses a wiring without a picture", r[0] == 400, r[1])
     r = install("cam-s3"); check("install refuses firmware for another chip", r[0] == 400, r[1])
-    r = call("POST", f"/{CID}/install", {"wiring": 2, "firmware": files["cam-good"]}, password="wrong!"); check("install needs the password", r[0] == 403, r[1])
     check("nothing was installed", state()["version"] == "starter-2" and state()["last"] == "none")
 
     r = install("cam-dark"); s = state()

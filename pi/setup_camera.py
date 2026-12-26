@@ -5,6 +5,9 @@ change it, and installs the matching camera firmware.
 webapp.py passes every /api/v1/setup* request to handle(). The other half is firmware/camera_starter/starter.h. Installing,
 progress and the update key are those of fw_update.py; the progress is the "job" in the answers here.
 
+No password here: a new board takes its first firmware from anybody in the home network anyway, and the files on the Pi
+came with the web app or were added with the password.
+
 A wrong choice can't do harm: firmware is only offered when chip, flash and memory fit, a wiring is only accepted
 after the camera has delivered a picture with it, and if the firmware still gets no picture the starter comes back.
 """
@@ -208,7 +211,6 @@ def handle(method, path, headers, rfile):
         if len(parts) == 2 and parts[1] == "test":
             return _json(200, test_wiring(parts[0], obj.get("wiring")))
         if len(parts) == 2 and parts[1] == "install":
-            fw.check_password(headers.get("X-Firmware-Password") or "")
             install(parts[0], obj)
             return _json(202, overview())
         raise Problem("Not found", 404)

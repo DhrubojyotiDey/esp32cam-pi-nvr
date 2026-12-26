@@ -383,7 +383,6 @@ function drawSetup() {
     const of = (l, v) => l.find(o => String(o.value) === String(v))?.label || "–";
     box.innerHTML = `${head}<h3>Install the firmware</h3><dl class="kv">${[["Name", suPick.name.trim() || b.id], ["Board wiring", of(b.wiring.choices, suPick.wiring)], ["Camera module", b.camera.sensor || "Unknown"], ["Firmware", of(b.firmware.choices, suPick.firmware)],
         ["Position", [suPick.rotate ? suPick.rotate + "°" : "", suPick.mirror && "mirrored", suPick.flip && "flipped"].filter(Boolean).join(", ") || "As it is"], ["Night mode", suPick.night[0].toUpperCase() + suPick.night.slice(1)], ["Picture", `${suPick.framesize}, ${of(DETAIL, suPick.quality).split(",")[0].toLowerCase()} detail`]].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
-      ${fwPass ? "" : `<div class="field"><label class="lab" for="su-pw">${su.password_set ? "Firmware password" : "Choose a firmware password"}</label><input type="password" id="su-pw" autocomplete="${su.password_set ? "current" : "new"}-password"><p class="hint">${su.password_set ? "The one you chose for camera firmware." : "It protects your cameras from firmware changes by others on your network. Don't use your Wi-Fi password."}</p></div>`}
       <p class="hint">Keep the board powered. It takes about a minute and restarts by itself.</p>${note}${nav("Update firmware")}`;
   }
 }
@@ -401,12 +400,8 @@ async function watchSetup() {
 }
 async function suGo(n) {
   if (n < 4) { suStep = n; suError = ""; drawSetup(); $("#sheet").scrollTop = 0; return }
-  const pw = $("#su-pw")?.value.trim();
-  if (!fwPass && !pw) return $("#su-pw").focus();
-  if (pw && /[^ -~]/.test(pw)) { suError = "Use only plain letters, digits and symbols in the password"; return drawSetup() }
   let ok = false;
   await suRun("Starting…", async () => {
-    if (!fwPass) { if (!su.password_set) { await fwPost("/password", { password: pw }); su.password_set = true } fwPass = pw }
     const { wiring, firmware, name, ...settings } = suPick;
     await suPost(`/${suId}/install`, { wiring, firmware, name: name.trim(), settings }); ok = true;
   });

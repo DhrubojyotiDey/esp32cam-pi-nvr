@@ -50,10 +50,9 @@ class Setup(unittest.TestCase):
             b["camera"] = {**CAM, "layout": n} if n == b.get("real", 0) else {**CAM, "ok": False, "layout": n, "problem": "No camera answers"}
         return 200, json.loads(json.dumps(b))
 
-    def call(self, method, path="", obj=None, password=""):
+    def call(self, method, path="", obj=None):
         b = json.dumps(obj or {}).encode()
-        s, _, out = setup.handle(method, "/api/v1/setup" + path, {"Content-Type": "application/json", "Content-Length": str(len(b)),
-                                                                 "X-Firmware-Password": password}, io.BytesIO(b))
+        s, _, out = setup.handle(method, "/api/v1/setup" + path, {"Content-Type": "application/json", "Content-Length": str(len(b))}, io.BytesIO(b))
         return s, json.loads(out)
 
     def scan(self, **boards):
@@ -85,8 +84,7 @@ class Setup(unittest.TestCase):
             self.assertIn(words, b["problem"])
 
     def install(self, **more):
-        fw.set_password("secret1", "") if not fw.overview()["password_set"] else None
-        return self.call("POST", "/esp32cam-aaaaaa/install", {"wiring": 0, "firmware": "f1", **more}, "secret1")
+        return self.call("POST", "/esp32cam-aaaaaa/install", {"wiring": 0, "firmware": "f1", **more})
 
     def test_install(self):
         self.scan(a=hw("esp32cam-aaaaaa"))
@@ -103,11 +101,21 @@ class Setup(unittest.TestCase):
             self.assertEqual((s, self.started), (400, []), (bad, r))
         self.assertNotIn("/choose", str(self.asked))
 
-    def test_install_needs_the_password(self):
-        self.scan(a=hw("esp32cam-aaaaaa"))
-        self.install(firmware="nope")
-        self.assertEqual(self.call("POST", "/esp32cam-aaaaaa/install", {"wiring": 0, "firmware": "f1"}, "wrong1")[0], 403)
-        self.assertEqual(self.started, [])
+    def test_the_firmware_that_comes_with_the_web_app(self):
+        """The Pi brings a fitting file for each supported board: nothing to download, no password."""
+        fw.files, bundled = self.kept[1], fw.BUNDLED
+        fw.BUNDLED = Path(__file__).parent / "firmware"
+        try:
+            fw.import_bundled()
+        finally:
+            fw.BUNDLED = bundled
+        r = self.scan(a=hw("esp32cam-aaaaaa"), b=hw("esp32cam-bbbbbb", "ESP32-S3", 16, 8, 6553600))
+        for cid, board in (("esp32cam-aaaaaa", "esp32cam-aithinker"), ("esp32cam-bbbbbb", "esp32s3cam-n16r8")):
+            self.assertTrue(r[cid]["ready"], r[cid]["problem"])
+            self.assertIn(board, r[cid]["firmware"]["choices"][0]["label"])
+            s, _ = self.call("POST", f"/{cid}/install", {"wiring": 0, "firmware": r[cid]["firmware"]["value"]})
+            self.assertEqual((s, self.started[-1][1]), (202, cid))
+        self.assertFalse(fw.overview()["password_set"])
 
     def test_another_board_at_the_same_address(self):
         self.scan(a=hw("esp32cam-aaaaaa"))
