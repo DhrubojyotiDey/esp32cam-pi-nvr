@@ -247,6 +247,7 @@ def install(cid, obj):
     with _LOCK:
         _ask(b["host"], path=f"/pair?port={HUB_PORT}")
         _ask(b["host"], "POST", f"/choose?{query}")
+    fw.log(f"{cid}: setup with {'firmware made for it' if make else f['version']}, {query}, {hw['starter']}")
     fw._HOSTS[cid] = b["host"]
     fw.start_setup(f["id"], cid, {"name": name or cid, "push": False, "host": b["host"]}, {"name": name, "settings": settings})
 

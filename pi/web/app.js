@@ -364,6 +364,8 @@ function badPins(b) {
 }
 const testWiring = body => suRun("Taking a test picture with this wiring. This can take 20 seconds.", async () => {
   const r = await suPost(`/${suId}/test`, body), n = r.board || r; su.boards = su.boards.map(x => x.id === suId ? n : x); suTested = true;
+  // What fits can change with the test. Keep the person's own choice, else take what the Pi now recommends.
+  if (!suPick.chose || !n.firmware.choices.some(o => o.value === suPick.firmware)) suPick.firmware = n.firmware.value;
 });
 async function suRun(text, job) {
   suBusy = text; suError = ""; drawSetup();
@@ -430,7 +432,7 @@ async function suGo(n) {
   if (n < 4) { suStep = n; suError = ""; drawSetup(); $("#sheet").scrollTop = 0; return }
   let ok = false;
   await suRun("Starting…", async () => {
-    const { wiring, pins, firmware, name, ...settings } = suPick;
+    const { wiring, pins, firmware, name, chose, ...settings } = suPick;
     await suPost(`/${suId}/install`, { wiring, ...(wiring === "custom" ? { pins } : {}), firmware, name: name.trim(), settings }); ok = true;
   });
   if (ok) { suStep = 4; su.job = undefined; drawSetup(); watchSetup() }
@@ -456,7 +458,7 @@ $("#sheet").addEventListener("change", e => {
   const k = e.target.dataset.suSel; if (!k) return;
   const list = k === "wiring" || k === "firmware" ? suBoard()[k].choices : null, v = list ? list.find(o => String(o.value) === e.target.value).value : k === "quality" ? +e.target.value : e.target.value;
   suPick[k] = v;
-  if (k === "firmware") drawSetup();
+  if (k === "firmware") { suPick.chose = true; drawSetup() }
   if (k !== "wiring") return;
   if (v === "custom") { suTested = false; suError = ""; drawSetup() } else testWiring({ wiring: v });
 });
