@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install or update the camera web app on the Pi:  sudo ./install_webapp.sh
 # Undo:  sudo ./install_webapp.sh --undo <backup folder>
-# The hub (nvr_hub.py, port 8080) is not changed. Each recorder restarts once (a gap of some seconds).
+# The hub (nvr_hub.py, port 8080) is not changed. If the recorder changed, each recorder restarts once (a gap of some seconds).
 set -euo pipefail
 [ "$EUID" -eq 0 ] || { echo "run with sudo"; exit 1; }
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -37,19 +37,22 @@ cp -a "$OPT/cam_nvr.py" "$B/"; cp -a "$CONF"/*.env "$CONF"/cameras.json "$B/conf
 echo "backup: $B"
 was=(); for i in $(instances); do online "$i" && was+=("$i"); done
 echo "online before: ${was[*]:-none}"
+restart=0
+cmp -s "$HERE/cam_nvr.py" "$OPT/cam_nvr.py" && cmp -s "$HERE/view.py" "$OPT/view.py" || restart=1
 
 install -m 644 "$HERE/view.py" "$HERE/fw_update.py" "$HERE/webapp.py" "$HERE/cam_nvr.py" "$OPT/"
 install -d "$OPT/web"; install -m 644 "$HERE"/web/* "$OPT/web/"
-install -d -o pi -g pi "$STATE" "$STATE/view"
+install -d -o pi -g pi "$STATE" "$STATE/view" "$STATE/firmware"
 # The Pi's own object detector took about two of the four cores on the MaixDuino picture.
 if [ -f "$CONF/maixduino.env" ] && ! grep -q '^PI_DETECT_INTERVAL=' "$CONF/maixduino.env"; then
   printf '\n# seconds between checks by the Pi detector; 0 = as often as it can\nPI_DETECT_INTERVAL=1\n' >> "$CONF/maixduino.env"
+  restart=1
 fi
 # The router moved this camera; its name keeps working when the address changes again.
 sed -i 's|"control_url": *"http://192.168.0.129"|"control_url": "http://esp32cam-643200.local"|' "$CONF/cameras.json"
 python3 -m json.tool "$CONF/cameras.json" >/dev/null
 
-for i in $(instances); do systemctl restart "esp32cam-nvr@$i"; done
+if [ "$restart" = 1 ]; then for i in $(instances); do systemctl restart "esp32cam-nvr@$i"; done; else echo "recorder unchanged, not restarted"; fi
 install -m 644 "$HERE/esp32cam-web.service" /etc/systemd/system/
 systemctl daemon-reload; systemctl enable esp32cam-web.service; systemctl restart esp32cam-web.service
 
@@ -58,5 +61,6 @@ for i in "${was[@]}"; do
   if [ "$ok" = 0 ]; then echo "$i did not come back, undoing"; undo "$B"; exit 1; fi
   echo "$i is back"
 done
-curl -sf -m 5 http://127.0.0.1:8092/ >/dev/null || { echo "web app does not answer, undoing"; undo "$B"; exit 1; }
+ok=0; for _ in $(seq 10); do sleep 1; curl -sf -m 5 http://127.0.0.1:8092/ >/dev/null && { ok=1; break; }; done
+[ "$ok" = 1 ] || { echo "web app does not answer, undoing"; undo "$B"; exit 1; }
 echo "done: http://<pi-ip>:8092/   undo: sudo $0 --undo $B"
