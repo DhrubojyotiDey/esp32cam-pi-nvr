@@ -106,7 +106,7 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
 .sw::after{content:"";width:54px;height:30px;border-radius:15px;flex:none;box-shadow:var(--in);background:radial-gradient(circle at 15px 50%,var(--soft) 9px,transparent 10px)}
 .sw[aria-checked=true]::after{background:radial-gradient(circle at 39px 50%,#fff 9px,transparent 10px),var(--accent)}
 .btn{background:var(--face);box-shadow:var(--up-s);border-radius:16px;min-height:44px;padding:10px 18px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:8px;text-decoration:none;color:inherit}
-.btn:active{box-shadow:var(--in)}.btn.main{color:var(--accent)}
+.btn:active{box-shadow:var(--in)}.btn.main{color:var(--accent)}.btn.danger{color:var(--off)}
 .btns{display:flex;gap:12px;flex-wrap:wrap}
 select,input[type=text],input[type=password]{width:100%;min-height:44px;border:0;border-radius:14px;background:var(--bg);box-shadow:var(--in);padding:8px 14px}
 .presets{display:flex;gap:16px;overflow-x:auto;padding:6px 6px 10px;scrollbar-width:thin;flex:none}

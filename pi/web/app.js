@@ -15,7 +15,7 @@ const PRESETS = [["Normal", {}], ["Dark", { brightness: -50, contrast: 50 }], ["
   ["Cinematic", { contrast: 50, saturation: -50, warmth: 50 }], ["Mono", { saturation: -100 }]];
 const LOOK = ["brightness", "contrast", "saturation", "warmth", "tint"];
 
-let loaded = false, cams = [], sys = {}, open = null, tab = "picture", failed = 0, dev = store.get("dev", false);
+let loaded = false, removed = [], cams = [], sys = {}, open = null, tab = "picture", failed = 0, dev = store.get("dev", false);
 const pending = {};            // values just moved by the user, so a status poll can't pull a slider back
 
 async function api(url, body) {
@@ -148,7 +148,7 @@ function drawTab() {
       + (k.framesize ? `<div class="field"><label class="lab" for="f-size">Resolution</label><select id="f-size" data-sel="framesize">${k.framesize.options.map(o => `<option>${o}</option>`).join("")}</select><p class="hint">The camera restarts, which takes about 10 seconds.</p><p class="err" hidden></p></div>` : "")
       + (k.quality ? `<div class="field"><label class="lab" for="f-q">Picture detail</label><select id="f-q" data-sel="quality"><option value="10">Best</option><option value="15">High</option><option value="25">Medium</option><option value="40">Low, smoothest on weak Wi-Fi</option></select></div>` : "")
       + (k.fps ? `<div class="field"><label class="lab" for="s-fps">Frame rate limit<output></output></label><input type="range" id="s-fps" data-k="fps" min="1" max="${k.fps.max}" step="1"></div>` : "")
-      + `<div id="dev"></div><dl class="kv" id="kv"></dl>`;
+      + `<div id="dev"></div><dl class="kv" id="kv"></dl><div class="btns" style="margin-top:20px"><button class="btn danger" data-a="remove">Remove from page</button></div>`;
     if (dev) startDev(c.id);
   }
   syncViewer();
@@ -363,6 +363,7 @@ function drawSetup() {
     suStep = 0;
     box.innerHTML = `${note}${su?.boards.map(x => `<button class="fwcam su-board" data-board="${esc(x.id)}" ${wait}><div><strong>${esc(cam(x.id)?.name || x.id)}</strong><span class="soft">${esc([x.facts[0]?.value, x.camera.sensor, x.address].filter(Boolean).join(" · "))}</span></div><i>${icon("right")}</i></button>`).join("") || ""}
       ${su && !su.boards.length && !suBusy ? `<p>No new board found.</p>` : ""}
+      ${removed.length ? `<h3>Removed from this page</h3>${removed.map(x => `<div class="fwcam"><div><strong>${esc(x.name)}</strong><span class="soft">Still recording on the Pi</span></div><button class="btn" data-restore="${esc(x.id)}">Put back</button></div>`).join("")}` : ""}
       <h3>Your camera is not listed?</h3><ol class="su-list"><li>Put the starter firmware on it once by USB.</li><li>Join its Wi-Fi network <strong>ESP32CAM-Setup</strong> with your phone and choose your home Wi-Fi. It then shows you its own address.</li><li>Come back here and search again.</li></ol>
       <div class="btns"><button class="btn" data-su-scan ${wait}>Search again</button></div>`;
   } else if (suStep === 1) {
@@ -412,6 +413,10 @@ async function suGo(n) {
   if (ok) { suStep = 4; su.job = null; drawSetup(); watchSetup() }
 }
 $("#btn-add").onclick = setupSheet;
+$("#sheet").addEventListener("click", async e => {
+  const b = e.target.closest("[data-remove],[data-restore]"); if (!b) return; b.disabled = true;
+  try { await api(`/api/v2/cameras/${b.dataset.remove || b.dataset.restore}/removed`, { removed: !!b.dataset.remove }); $("#sheet").close(); if (b.dataset.remove) location.hash = ""; await poll() } catch (x) { toast("Not changed: " + x.message); b.disabled = false }
+});
 $("#sheet").addEventListener("click", e => {
   const b = e.target.closest("button"); if (!b || !$("#su")) return; const d = b.dataset;
   if (d.board) { pickBoard(d.board); drawSetup() }
@@ -465,6 +470,7 @@ v.addEventListener("click", async e => {
   else if (d.a === "prev") step(-1); else if (d.a === "next") step(1); else if (d.a === "full") fullscreen();
   else if (d.a === "night") toggleNight(c); else if (d.a === "mirror") set(c.id, { mirror: !val(c, "mirror") }); else if (d.a === "rotate") set(c.id, { rotate: (val(c, "rotate") + 90) % 360 });
   else if (d.a === "reset") set(c.id, Object.fromEntries(Object.keys(NAMES).filter(k => c.controls[k]).map(k => [k, 0])));
+  else if (d.a === "remove") sheet(`Remove ${esc(c.name)}?`, `<p>It disappears from this page. The Pi keeps recording it, and nothing is deleted. You can add it again with “Add camera assets”.</p><div class="btns su-nav"><button class="btn" data-close>Cancel</button><button class="btn danger" data-remove="${esc(c.id)}">Remove</button></div>`);
   else if (d.a === "rec") recordings(c);
   else if (d.a === "photo") { const a = document.createElement("a"); a.href = `/cam/${c.id}/snapshot.jpg`; a.download = `${c.id}-${new Date().toISOString().slice(0, 19).replace(/:/g, "-")}.jpg`; a.click() }
 });
@@ -480,7 +486,7 @@ addEventListener("hashchange", route);
 let polling = false;
 async function poll() {
   if (polling || document.hidden) return; polling = true;
-  try { const r = await api("/api/v2/cameras"), first = !cams.length; cams = r.cameras; sys = r.system; failed = 0; loaded = true; if (first) route() } catch { failed++ }
+  try { const r = await api("/api/v2/cameras"), first = !cams.length; cams = r.cameras; removed = r.removed || []; sys = r.system; failed = 0; loaded = true; if (first) route() } catch { failed++ }
   polling = false; drawGrid(); syncViewer();
 }
 document.addEventListener("visibilitychange", () => { drawGrid(); syncViewer(); poll() });

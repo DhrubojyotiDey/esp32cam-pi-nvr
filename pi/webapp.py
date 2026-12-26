@@ -309,7 +309,13 @@ def set_up(cid, wish):
         rec = STORE.cam(cid)
         rec["values"].update(values)
         rec["name"] = str(wish.get("name") or "").strip()[:40] or rec.get("name", "")
+        rec["removed"] = False
     STORE.save()
+
+
+def is_removed(cid):
+    """Taken off the page by the owner. Its recorder and recordings are not touched."""
+    return bool(STORE.cam(cid).get("removed"))
 
 
 def controls(rec):
@@ -409,6 +415,8 @@ def health_loop():
 def sync_loop():
     while True:
         for cid, w in workers().items():
+            if is_removed(cid):
+                continue
             try:
                 before = ERRORS.get(cid)
                 errors = sync(cid, w)
@@ -475,7 +483,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.firmware(fw_update if m[1] == "firmware" else setup_camera)
         if p == "/api/v2/cameras":
             LAST_ASKED[0] = time.time()
-            return self.reply(200, {"cameras": [camera_json(c, w) for c, w in workers().items()], "system": SYSTEM})
+            return self.reply(200, {"cameras": [camera_json(c, w) for c, w in workers().items() if not is_removed(c)],
+                                    "removed": [{"id": c, "name": STORE.cam(c).get("name") or w["name"]} for c, w in workers().items() if is_removed(c)],
+                                    "system": SYSTEM})
         m = CAM_GET.match(p)
         if m:
             w = workers().get(m[1])
@@ -494,7 +504,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.firmware(fw_update if m[1] == "firmware" else setup_camera)
         try:
             obj = self.body()
-            m = re.match(r"^/api/v2/cameras/([a-z0-9-]{3,40})/(settings|name)$", p)
+            m = re.match(r"^/api/v2/cameras/([a-z0-9-]{3,40})/(settings|name|removed)$", p)
             if m:
                 w = workers().get(m[1])
                 if not w:
@@ -504,6 +514,11 @@ class Handler(BaseHTTPRequestHandler):
                     with STORE.lock:
                         STORE.cam(m[1])["name"] = str(obj.get("name", "")).strip()[:40]
                     STORE.save()
+                elif m[2] == "removed":
+                    with STORE.lock:
+                        STORE.cam(m[1])["removed"] = obj.get("removed") is True
+                    STORE.save()
+                    log(m[1], "removed from the page" if is_removed(m[1]) else "back on the page")
                 else:
                     errors = change(m[1], w, obj)
                 return self.reply(200, {"ok": not errors, "errors": errors, "camera": camera_json(m[1], w)})
