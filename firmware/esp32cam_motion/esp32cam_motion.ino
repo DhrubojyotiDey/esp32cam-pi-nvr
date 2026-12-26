@@ -1448,6 +1448,7 @@ void setup() {
   }
   apply_sensor_settings();
   if (!try_saved_wifi(20000)) { start_portal(); return; }
+  WiFi.setAutoReconnect(false);           // the library would retry without any pause; loop() does it with WIFI_RETRY_WAITS_S
   load_pairing();
   if (!start_pipeline()) { Serial.println("start failed, restarting in 15 s"); delay(15000); ESP.restart(); }
   start_stream_server();
