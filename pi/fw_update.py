@@ -483,7 +483,7 @@ def overview():
         elif "nonce" not in st:
             c["note"] = "Needs one USB upload of firmware with wireless update support"
         elif st["board"] in STARTERS:
-            c["note"] = "New board. Use \"Setup new camera asset\""
+            c["note"] = "New board. Use \"Add camera assets\""
         elif not st["max_size"]:
             c["note"] = "Needs one USB upload to make room for wireless updates"
         elif st["has_key"] and cid not in _read("keys.json", {}):

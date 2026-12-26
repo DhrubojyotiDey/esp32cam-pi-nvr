@@ -296,7 +296,7 @@ void setup() {
   const bool online = STARTER_NETWORK();
   start_server();
   if (!online) return;
-  Serial.println("Ready at http://" + WiFi.localIP().toString() + ". Now open \"Setup new camera asset\" on the Pi page.");
+  Serial.println("Ready at http://" + WiFi.localIP().toString() + ". Now open \"Add camera assets\" on the Pi page.");
 }
 
 void loop() {
