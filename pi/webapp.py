@@ -370,6 +370,7 @@ def camera_json(cid, w):
             "online": is_online(h), "recording": bool(h.get("recording")) and is_online(h), "motion": bool(h.get("motion")),
             "fps": h.get("capture_fps", 0), "viewers": h.get("viewers"), "frame_age_s": h.get("last_frame_age_s"),
             "width": h.get("width"), "height": h.get("height"),
+            "night_now": board.get("night_on"),        # real state when automatic; None: the firmware does not tell (before motion-10, s3-1.6)
             "engines": h.get("engines", {}), "pi_inference_ms": h.get("pi_inference_ms"), "view_ms": h.get("view_ms"),
             "values": {k: v for k, v in values.items() if k in ctl}, "controls": ctl, "errors": ERRORS.get(cid, {})}
 

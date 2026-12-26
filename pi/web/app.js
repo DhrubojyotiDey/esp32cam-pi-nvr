@@ -50,7 +50,7 @@ function toggleNight(c) {
   else if (store.get("auto." + c.id, false)) toast("Night mode is off. You can choose Auto again in the picture settings.");
   return set(c.id, { night: was === "on" ? "off" : "on" });
 }
-const nightText = c => val(c, "night") === "auto" ? "Night auto" : "Night";
+const nightText = c => val(c, "night") !== "auto" ? "Night" : c.night_now ? "Night auto, on" : "Night auto";
 
 function drawGrid() {
   const g = $("#grid");
