@@ -41,7 +41,10 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 
 - OV2640/OV3660/OV5640: camera JPEG, default XGA. Modules without JPEG (GC2145 and others): YUV capture, JPEG made on both cores, default VGA, at most SVGA.
 - Motion detection on a 40x30 grid, about 5 checks/s. Reports go to `POST /api/v1/detections` on the paired Pi (`engine: esp32`, `label: motion`).
-- `motion-4` (compiled, not yet run on a board): when Wi-Fi drops, waits 3, 5, 8, 13, then 20 s between retries, but gives a joined network 10 s to hand out an address. The restart after 60 s offline is unchanged.
+- `motion-5` (compiled; the clean start was checked in the QEMU emulator, the setup page in a browser; not yet run on a board):
+  - The first start after every upload erases the saved Wi-Fi, pairing and settings. The sketch leaves a note at the end of the `otadata` flash area, which each upload overwrites; restarts and power cuts keep everything.
+  - New setup page (dark card, network list, password screen). Joining runs in the background: `POST /save` starts it, `/state` reports `trying`, `ok` with the address, or `failed` with the reason. Nothing is saved unless the join works.
+- Since `motion-4`: when Wi-Fi drops, waits 3, 5, 8, 13, then 20 s between retries, but gives a joined network 10 s to hand out an address. The restart after 60 s offline is unchanged.
 - Same `/info`, `/pair`, `/snap`, `:81/stream`, plus `/settings` and `/ai` (used by the hub) and `/status` (fps, encode time, memory, Wi-Fi level).
 - After pairing, only the Pi can change `/settings` and `/ai`. A new resolution restarts the board.
 - Serial: `i` status, `f` forget Wi-Fi and pairing, `d` default picture settings.

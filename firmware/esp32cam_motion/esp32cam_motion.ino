@@ -16,8 +16,11 @@
 // HOW TO FLASH (Arduino IDE, "esp32 by Espressif Systems" 3.3.x)
 //   Tools > Board            : AI Thinker ESP32-CAM
 //   Tools > Partition Scheme : Huge APP (3MB No OTA/1MB SPIFFS)
-//   Tools > Erase All Flash  : Disabled   (keeps the saved Wi-Fi)
+//   Tools > Erase All Flash  : Disabled   (not needed: every upload starts clean, see below)
 //   Connect IO0 to GND, press RESET, click Upload. Then remove the IO0 wire and press RESET.
+//
+// EVERY UPLOAD STARTS CLEAN: on the first start after an upload the board erases its saved Wi-Fi, the pairing
+//   with the Pi and all changed settings. Normal restarts and power cuts keep them.
 //
 // WI-FI: there is no password in this file. If the board has no saved Wi-Fi it opens the network
 //   "ESP32CAM-Setup". Join it with a phone, the setup page opens (or go to http://192.168.4.1).
@@ -45,9 +48,12 @@ extern "C" {
 #include "esp_http_server.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
+#include "esp_app_desc.h"
+#include "esp_partition.h"
+#include "nvs_flash.h"
 
 // ---------------- SETTINGS ----------------
-#define FW_VERSION        "motion-4"
+#define FW_VERSION        "motion-5"
 #define AP_SSID           "ESP32CAM-Setup"
 
 // Defaults. The Pi page (Camera settings) can change them later; the board remembers those changes.
@@ -1168,34 +1174,105 @@ static bool     g_portal = false;
 static bool     g_has_creds = false;
 static uint32_t g_portal_start = 0;
 
-static const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!doctype html>
-<meta name=viewport content="width=device-width,initial-scale=1"><title>ESP32-CAM Wi-Fi</title>
-<style>body{font:16px sans-serif;max-width:420px;margin:1em auto;padding:0 1em}
-li{padding:10px;border:1px solid #bbb;margin:4px 0;border-radius:6px;cursor:pointer;list-style:none}
-ul{padding:0}input,button{width:100%;padding:10px;margin:6px 0;box-sizing:border-box;font-size:16px}</style>
-<h2>ESP32-CAM Wi-Fi setup</h2>
-<p id=st>Scanning...</p><ul id=l></ul>
-<button type=button onclick=rs()>Rescan</button>
-<form method=post action=/save>
-<input name=ssid id=s placeholder="Network name (SSID)" maxlength=32 required>
-<input name=pass id=p type=password placeholder="Password (leave blank if open)" maxlength=63>
-<button>Save &amp; connect</button></form>
-<p style="color:#666;font-size:13px">Only 2.4 GHz networks can be used by this camera.</p>
+static const char PORTAL_HTML[] PROGMEM = R"rawliteral(<!doctype html><html lang=en><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name=color-scheme content=dark><title>Camera Wi-Fi</title><link rel=icon href="data:,">
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}[hidden]{display:none!important}
+body{margin:0;min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:12px;
+ color:#f6f6f8;font:500 17px/1.3 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+ background:radial-gradient(circle at 50% 50%,#5f6668 30%,#7b7e85 75%) fixed}
+main{width:634px;max-width:100%;min-height:738px;background:#1c1c1e;border-radius:38px;padding:35px 90px 39px;
+ display:flex;flex-direction:column;box-shadow:0 0 90px #0005}
+main>svg{display:block;margin:0 auto;flex:none}
+h1{font-size:22px;font-weight:700;margin:52px 0 0;line-height:32px;overflow-wrap:anywhere}
+section{display:flex;flex-direction:column;flex:1}
+.g{background:#2c2c2e;border-radius:27px;margin-top:36px;overflow:hidden}
+#l{max-height:315px;overflow-y:auto}
+.r{display:flex;align-items:center;width:100%;height:63px;padding:0 29px 0 0;background:none;border:0;color:inherit;
+ font:inherit;text-align:left;cursor:pointer;position:relative}
+.r:after{content:"";position:absolute;left:40px;right:0;bottom:0;height:1px;background:#3c3c3e}
+.r>i{width:52px;padding-left:25px;flex:none;visibility:hidden;line-height:0}.r[aria-checked=true]>i{visibility:visible}
+.r>span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.r>svg{flex:none;margin-left:13px}
+.k{color:#408ff8;background:none;border:0;font:inherit;cursor:pointer;padding:0 40px;height:68px;text-align:left;width:100%}
+.b{width:365px;max-width:100%;height:52px;border-radius:26px;border:1px solid #6db2e9;background:#408ff8;color:#acffff;
+ font:inherit;font-weight:600;margin:auto auto 0;flex:none;cursor:pointer}
+.b:disabled{opacity:.4}
+.t{text-align:center;height:auto;padding:14px 0 0}
+.n{color:#98989f;font-size:14px;font-weight:400;margin:12px 0 20px}
+.p{color:#c7c7cc;font-weight:400;margin:14px 0 0;overflow-wrap:anywhere}.p b{color:#f6f6f8}
+.e{color:#ff6961;font-size:15px;margin:14px 0}
+.f{display:flex;align-items:center;height:63px;padding:0 24px;position:relative}
+.f+.f:before{content:"";position:absolute;left:24px;right:0;top:0;height:1px;background:#3c3c3e}
+.f input{flex:1;min-width:0;height:100%;background:none;border:0;outline:0;color:inherit;font:inherit}
+.f input::placeholder{color:#98989f}.f button{color:#408ff8;background:none;border:0;font:inherit;padding:12px 0 12px 12px;cursor:pointer}
+.g:focus-within,button:focus-visible{outline:2px solid #408ff8;outline-offset:2px}#s1 .g:focus-within{outline:0}
+.r:focus-visible,.k:focus-visible{outline-offset:-3px;border-radius:20px}
+.w{width:44px;height:44px;margin:70px auto 0;border-radius:50%;border:4px solid #3c3c3e;border-top-color:#408ff8;animation:a 1s linear infinite}
+@keyframes a{to{transform:rotate(1turn)}}
+@media(max-width:600px){main{padding:30px 20px 24px;min-height:min(738px,calc(100dvh - 24px))}h1{margin-top:28px}.g{margin-top:22px}
+ .r{padding-right:18px}.r>i{width:44px;padding-left:18px}.r:after{left:32px}.r>svg{margin-left:9px}.k{padding:0 0 0 32px;white-space:nowrap}.k.t{padding:14px 0 0}}
+@media(max-width:380px){body{font-size:16px}}
+@media(max-height:760px){main{min-height:0}h1{margin-top:24px}.g{margin-top:20px}#l{max-height:max(126px,calc(100vh - 420px))}}
+</style>
+<main>
+<svg width=62 height=45 viewBox="0 0 62 45" fill=none stroke=#3776f9 stroke-width=8.6 aria-hidden=true><path d="M3.4 16.4a39 39 0 0 1 55.2 0"/><path d="M13.3 26.3a25 25 0 0 1 35.4 0"/><path d="M31 44l-9.2-9.2a13 13 0 0 1 18.4 0z" fill=#3776f9 stroke=none /></svg>
+<section id=s1><h1>Wi-Fi Network</h1>
+<div class=g><div id=l role=radiogroup aria-label="Wi-Fi networks"></div><button class=k id=o>Choose Another Network</button></div>
+<p class=n id=m role=status>Looking for networks…</p><button class=b id=c disabled>Continue</button></section>
+<form id=s2 hidden autocomplete=off><section><h1 id=h></h1>
+<div class=g><label class=f id=q><input id=s aria-label="Network name" placeholder="Network name" maxlength=32 autocomplete=off autocapitalize=none autocorrect=off spellcheck=false></label>
+<div class=f id=z><input id=p type=password aria-label=Password placeholder=Password maxlength=63 autocomplete=new-password autocapitalize=none autocorrect=off spellcheck=false><button type=button id=v>Show</button></div></div>
+<p class=e id=e role=alert></p><button class=b id=j>Join</button><button type=button class="k t" id=x>Back</button></section></form>
+<section id=s3 hidden role=status><h1 id=d></h1><p class=p id=u></p><div class=w id=w></div></section>
+</main>
 <script>
-let t;
-async function ld(){
- let j=await (await fetch('/scan')).json();
- if(j.scanning){document.getElementById('st').textContent='Scanning...';t=setTimeout(ld,1500);return}
- document.getElementById('st').textContent=j.n.length?'Tap your network:':'No networks found - tap Rescan';
- let l=document.getElementById('l');l.innerHTML='';
- j.n.forEach(n=>{let li=document.createElement('li');
-  li.textContent=n.s+'  ('+n.r+' dBm'+(n.o?'':', open')+')';
-  li.onclick=()=>{document.getElementById('s').value=n.s;document.getElementById('p').focus()};
-  l.appendChild(li)})
-}
-async function rs(){await fetch('/rescan');clearTimeout(t);ld()}
-ld()
-</script>)rawliteral";
+const $=i=>document.getElementById(i);let nets=[],sel=null,other=false,open=false,timer;
+const wifi=n=>'<svg width=16 height=12 viewBox="0 0 62 45" fill=none stroke=#fff stroke-width=8.6><path d="M3.4 16.4a39 39 0 0 1 55.2 0"'+(n<3?' opacity=".3"':'')+'/><path d="M13.3 26.3a25 25 0 0 1 35.4 0"'+(n<2?' opacity=".3"':'')+'/><path d="M31 44l-9.2-9.2a13 13 0 0 1 18.4 0z" fill=#fff stroke=none /></svg>';
+const lock='<svg width=11 height=15 viewBox="0 0 11 15"><path d="M2.6 7V4.2a2.9 2.9 0 0 1 5.8 0V7" fill=none stroke=#fff stroke-width=1.6 /><rect y=6.2 width=11 height=8.6 rx=1.8 fill=#fff /></svg>';
+const tick='<svg width=16 height=17 viewBox="0 0 16 17" fill=none stroke=#408ff8 stroke-width=2.2 stroke-linecap=round stroke-linejoin=round><path d="M1.5 9.5l4.3 5.5L14.5 2"/></svg>';
+function show(n){for(const i of[1,2,3])$('s'+i).hidden=i!=n}
+function draw(){
+ const l=$('l');l.innerHTML='';
+ if(!nets.some(n=>n.s==sel))sel=nets.length?nets[0].s:null;
+ for(const n of nets){const b=document.createElement('button');b.className='r';b.setAttribute('role','radio');
+  b.setAttribute('aria-checked',n.s==sel);
+  b.innerHTML='<i>'+tick+'</i><span></span>'+(n.o?lock:'')+wifi(n.r>-62?3:n.r>-74?2:1);
+  b.children[1].textContent=n.s;
+  b.onclick=()=>{sel=n.s;for(const x of l.children)x.setAttribute('aria-checked',x==b)};l.append(b)}
+ $('c').disabled=!sel;
+ $('m').textContent=nets.length?'This camera can only use 2.4 GHz networks.':'No networks found. Looking again…'}
+async function load(){clearTimeout(timer);
+ try{const j=await(await fetch('/scan')).json();
+  if(j.n){nets=j.n;draw();if(nets.length)return;await fetch('/rescan')}}catch(e){}
+ timer=setTimeout(load,1500)}
+function ask(o,msg){other=o;const n=nets.find(n=>n.s==sel);open=!o&&n&&!n.o;
+ $('h').textContent=o?'Other Network':'Enter the password for “'+sel+'”';
+ $('q').hidden=!o;$('z').hidden=open;$('e').textContent=msg||'';show(2);(o&&!$('s').value?$('s'):$('p')).focus()}
+$('o').onclick=()=>{$('s').value=$('p').value='';ask(true)};
+$('c').onclick=()=>{const n=nets.find(n=>n.s==sel);$('p').value='';other=false;if(n&&!n.o)join(sel,'');else ask(false)};
+$('v').onclick=()=>{const h=$('p').type=='password';$('p').type=h?'text':'password';$('v').textContent=h?'Hide':'Show'};
+$('x').onclick=()=>{show(1);load()};
+$('s2').onsubmit=e=>{e.preventDefault();const s=other?$('s').value:sel;
+ if(!s){$('e').textContent='Type the network name.';return}
+ if(!other&&!open&&!$('p').value){$('e').textContent='Type the password.';return}
+ join(s,$('p').value)};
+function say(t,x,busy){$('d').textContent=t;$('u').innerHTML='';$('u').append(...x);$('w').hidden=!busy;show(3)}
+const bold=t=>{const b=document.createElement('b');b.textContent=t;return b};
+async function join(s,p){
+ document.activeElement&&document.activeElement.blur();
+ say('Joining “'+s+'”',['This can take up to 20 seconds.'],true);
+ let ok=false,seen=Date.now();
+ try{ok=(await fetch('/save',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'ssid='+encodeURIComponent(s)+'&pass='+encodeURIComponent(p)})).ok}catch(e){}
+ if(!ok)return ask(other,'The camera did not accept that. Check the name and password.');
+ for(;;){await new Promise(r=>setTimeout(r,1000));let j=null;
+  try{const a=new AbortController();setTimeout(()=>a.abort(),4000);j=await(await fetch('/state',{signal:a.signal})).json();seen=Date.now()}catch(e){}
+  if(j&&j.state=='ok')return say('Connected',['The camera has joined ',bold(s),' and restarts now. Its address is ',bold(j.ip),'. The Pi finds it by itself in a few minutes. You can go back to your normal Wi-Fi.']);
+  if(j&&j.state=='failed'){if(open)$('s').value=s;return ask(other||open,j.why=='password'?'Wrong password, or the signal is too weak. Nothing was saved.':j.why=='missing'?'“'+s+'” was not found. It may be out of range or 5 GHz only. Nothing was saved.':'Could not join “'+s+'”. Nothing was saved.')}
+  if(Date.now()-seen>30000)return say('Lost contact with the camera',['It has probably joined ',bold(s),' and restarted. If the network ',bold('ESP32CAM-Setup'),' comes back, join it and try again.'])}}
+load()
+</script></html>)rawliteral";
 
 static String jsonEscape(const String& s) {
   String o; o.reserve(s.length() + 8);
@@ -1203,17 +1280,6 @@ static String jsonEscape(const String& s) {
     char c = s[i];
     if (c == '"' || c == '\\') { o += '\\'; o += c; }
     else if ((uint8_t)c < 0x20) { o += ' '; }
-    else o += c;
-  }
-  return o;
-}
-
-static String htmlEscape(const String& s) {
-  String o; o.reserve(s.length() + 8);
-  for (size_t i = 0; i < s.length(); i++) {
-    char c = s[i];
-    if (c == '<') o += "&lt;"; else if (c == '>') o += "&gt;";
-    else if (c == '&') o += "&amp;"; else if (c == '"') o += "&quot;";
     else o += c;
   }
   return o;
@@ -1253,6 +1319,7 @@ static esp_err_t portal_root(httpd_req_t* req) {
 
 static esp_err_t portal_scan(httpd_req_t* req) {
   httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   int n = WiFi.scanComplete();
   if (n == WIFI_SCAN_FAILED) { WiFi.scanNetworks(true); n = WIFI_SCAN_RUNNING; }
   if (n == WIFI_SCAN_RUNNING) return httpd_resp_send(req, "{\"scanning\":true}", HTTPD_RESP_USE_STRLEN);
@@ -1280,10 +1347,32 @@ static esp_err_t portal_rescan(httpd_req_t* req) {
   return httpd_resp_send(req, "ok", HTTPD_RESP_USE_STRLEN);
 }
 
+// Joining runs in the background so the page can keep asking /state: when the camera joins a router on another
+// channel its own network moves there too, and the phone can lose it for a moment.
+enum { JOIN_IDLE, JOIN_TRYING, JOIN_OK, JOIN_FAILED };
+static volatile int      g_join = JOIN_IDLE;
+static volatile int      g_join_auth_fails = 0;
+static volatile uint8_t  g_join_reason = 0;
+static volatile bool     g_join_seen = false;     // the page has shown the result
+static uint32_t          g_join_start = 0;
+static String            g_join_ssid, g_join_pass, g_join_ip;
+
+static bool is_password_reason(uint8_t r) {
+  return r == WIFI_REASON_AUTH_FAIL || r == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
+         r == WIFI_REASON_HANDSHAKE_TIMEOUT || r == WIFI_REASON_MIC_FAILURE;
+}
+
+static void portal_wifi_event(arduino_event_id_t, arduino_event_info_t info) {
+  uint8_t r = info.wifi_sta_disconnected.reason;
+  if (g_join != JOIN_TRYING || r == WIFI_REASON_ASSOC_LEAVE) return;
+  g_join_reason = r;
+  if (is_password_reason(r)) g_join_auth_fails = g_join_auth_fails + 1;
+}
+
 static esp_err_t portal_save(httpd_req_t* req) {
-  char buf[256];
+  char buf[400];     // name and password can triple in length when encoded
   int len = req->content_len;
-  if (len <= 0 || len >= (int)sizeof(buf)) {
+  if (len <= 0 || len >= (int)sizeof(buf) || g_join == JOIN_TRYING || g_join == JOIN_OK) {
     httpd_resp_set_status(req, "400 Bad Request");
     return httpd_resp_send(req, "bad request", HTTPD_RESP_USE_STRLEN);
   }
@@ -1297,39 +1386,56 @@ static esp_err_t portal_save(httpd_req_t* req) {
   String body(buf);
   String ssid = formField(body, "ssid");
   String pass = formField(body, "pass");
-  httpd_resp_set_type(req, "text/html");
-
   if (ssid.length() == 0 || ssid.length() > 32 || pass.length() > 63) {
-    return httpd_resp_send(req, "<meta name=viewport content='width=device-width,initial-scale=1'>"
-                                "<h3>Invalid network name or password.</h3><a href=/>Back</a>", HTTPD_RESP_USE_STRLEN);
+    httpd_resp_set_status(req, "400 Bad Request");
+    return httpd_resp_send(req, "bad name or password", HTTPD_RESP_USE_STRLEN);
   }
-
-  // Test the credentials first (AP stays up so this page stays reachable).
+  g_join_ssid = ssid;
+  g_join_pass = pass;
+  g_join_auth_fails = 0;
+  g_join_reason = 0;
+  g_join_start = g_portal_start = millis();
+  g_join = JOIN_TRYING;
+  esp_err_t e = httpd_resp_send(req, "ok", HTTPD_RESP_USE_STRLEN);   // answer first: joining can move the channel
+  delay(200);
   WiFi.begin(ssid.c_str(), pass.c_str());
-  uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) delay(250);
+  return e;
+}
 
-  String page = "<meta name=viewport content='width=device-width,initial-scale=1'>"
-                "<body style='font:16px sans-serif;max-width:420px;margin:1em auto;padding:0 1em'>";
+static esp_err_t portal_state(httpd_req_t* req) {
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  String j;
+  if (g_join == JOIN_OK) {
+    j = "{\"state\":\"ok\",\"ip\":\"" + g_join_ip + "\"}";
+    if (!g_join_seen) { g_join_seen = true; g_restart_at = (millis() + 6000) | 1; }
+  } else if (g_join == JOIN_FAILED) {
+    const char* why = is_password_reason(g_join_reason) ? "password" :
+                      g_join_reason == WIFI_REASON_NO_AP_FOUND ? "missing" : "other";
+    j = String("{\"state\":\"failed\",\"why\":\"") + why + "\"}";
+  } else j = g_join == JOIN_TRYING ? "{\"state\":\"trying\"}" : "{\"state\":\"idle\"}";
+  return httpd_resp_send(req, j.c_str(), HTTPD_RESP_USE_STRLEN);
+}
+
+// Called from loop(). Saves the network only after the camera has really joined it.
+static void portal_poll() {
+  if (g_join != JOIN_TRYING) return;
   if (WiFi.status() == WL_CONNECTED) {
     Preferences p;
     p.begin("wifi", false);
-    p.putString("ssid", ssid);
-    p.putString("pass", pass);
+    p.putString("ssid", g_join_ssid);
+    p.putString("pass", g_join_pass);
     p.end();
-    String ip = WiFi.localIP().toString();
-    page += "<h3>Connected to " + htmlEscape(ssid) + "</h3><p>Camera IP address: <b>" + ip + "</b></p>"
-            "<p>Stream: <b>http://" + ip + ":81/stream</b><br>Also: http://" + g_host + ".local:81/stream</p>"
-            "<p>Write the IP down (and ideally reserve it in your router). The camera restarts in a few seconds; "
-            "then switch your phone back to your normal Wi-Fi.</p>";
-    Serial.println("Saved Wi-Fi '" + ssid + "', IP " + ip);
-    g_restart_at = millis() + 6000;
-  } else {
+    g_join_ip = WiFi.localIP().toString();
+    Serial.println("Saved Wi-Fi '" + g_join_ssid + "', IP " + g_join_ip);
+    g_restart_at = (millis() + 30000) | 1;      // sooner once the page has shown the address
+    g_join = JOIN_OK;
+  } else if (g_join_auth_fails >= 2 || millis() - g_join_start > 20000) {
     WiFi.disconnect(false);
-    page += "<h3>Could not connect to " + htmlEscape(ssid) + "</h3>"
-            "<p>Wrong password, or the network is out of range / 5 GHz only. Nothing was saved.</p><a href=/>Try again</a>";
+    Serial.printf("Could not join '%s' (reason %u), nothing saved\n", g_join_ssid.c_str(), g_join_reason);
+    g_join_pass = "";
+    g_join = JOIN_FAILED;
   }
-  return httpd_resp_send(req, page.c_str(), HTTPD_RESP_USE_STRLEN);
 }
 
 // Anything else (phone/PC captive-portal probes, random URLs) -> setup page
@@ -1344,6 +1450,7 @@ static void start_portal() {
   g_portal_start = millis();
   WiFi.disconnect(true);
   WiFi.mode(WIFI_AP_STA);
+  WiFi.onEvent(portal_wifi_event, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.softAP(AP_SSID);   // open network: no password
   delay(300);
   g_dns.start(53, "*", WiFi.softAPIP());
@@ -1363,11 +1470,13 @@ static void start_portal() {
   httpd_uri_t scan    = {"/scan",   HTTP_GET,  portal_scan,     NULL};
   httpd_uri_t rescan  = {"/rescan", HTTP_GET,  portal_rescan,   NULL};
   httpd_uri_t save    = {"/save",   HTTP_POST, portal_save,     NULL};
+  httpd_uri_t state   = {"/state",  HTTP_GET,  portal_state,    NULL};
   httpd_uri_t catchall= {"/*",      HTTP_GET,  portal_redirect, NULL};
   httpd_register_uri_handler(h, &root);
   httpd_register_uri_handler(h, &scan);
   httpd_register_uri_handler(h, &rescan);
   httpd_register_uri_handler(h, &save);
+  httpd_register_uri_handler(h, &state);
   httpd_register_uri_handler(h, &catchall);   // must be last
 
   Serial.println();
@@ -1427,12 +1536,51 @@ static void print_status() {
                 (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap());
 }
 
+//==CLEAN-BEGIN==
+// Erases everything the board remembers (Wi-Fi, pairing, settings) once after each upload.
+// How it notices an upload: uploading always rewrites the small "otadata" area of the flash, which nothing else here
+// uses. A note left at its end survives restarts and power cuts but not an upload. The note also names the
+// firmware, for tools that write only the program itself.
+struct UploadNote { uint32_t magic; uint8_t app[24]; uint32_t cleaned; };
+
+static void clean_after_upload() {
+  const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, NULL);
+  if (!part) { Serial.println("no otadata area: old settings are kept after an upload"); return; }
+  const size_t sector = part->size - 4096, at = part->size - 256, first = offsetof(UploadNote, cleaned);
+  UploadNote want, have;
+  want.magic = 0x544F4E55;
+  memcpy(want.app, esp_app_get_description()->app_elf_sha256, sizeof(want.app));
+  want.cleaned = 0x4E41454C;
+  if (esp_partition_read(part, at, &have, sizeof(have)) != ESP_OK) return;
+  if (!memcmp(&have, &want, sizeof(want))) return;           // normal restart
+
+  // Leave the note first and check it: if it could not be kept, the board would forget its Wi-Fi at every start.
+  if (memcmp(&have, &want, first) || have.cleaned != 0xFFFFFFFF) {
+    bool blank = true;
+    for (size_t i = 0; i < sizeof(have); i++) if (((uint8_t*)&have)[i] != 0xFF) blank = false;
+    if (!blank) esp_partition_erase_range(part, sector, 4096);
+    esp_partition_write(part, at, &want, first);
+    if (esp_partition_read(part, at, &have, sizeof(have)) != ESP_OK || memcmp(&have, &want, first)) {
+      Serial.println("could not leave the upload note: old settings are kept");
+      return;
+    }
+  }
+  nvs_flash_deinit();
+  esp_err_t e = nvs_flash_erase();
+  if (e == ESP_OK) e = nvs_flash_init();
+  if (e == ESP_OK) e = esp_partition_write(part, at + first, &want.cleaned, sizeof(want.cleaned));
+  if (e == ESP_OK) Serial.println("New upload: saved Wi-Fi, pairing and settings erased");
+  else Serial.printf("Clean start failed (%s), trying again at the next start\n", esp_err_to_name(e));
+}
+//==CLEAN-END==
+
 void setup() {
   pinMode(FLASH_LED_GPIO, OUTPUT);
   digitalWrite(FLASH_LED_GPIO, LOW);      // bright white LED off
   Serial.begin(115200);
   make_host();
   Serial.printf("\nESP32-CAM firmware %s, camera id: %s\n", FW_VERSION, g_host.c_str());
+  clean_after_upload();
   if (!psramFound()) {
     Serial.println("NO PSRAM found. This sketch needs it: choose the board \"AI Thinker ESP32-CAM\" in Tools > Board.");
     delay(15000);
@@ -1479,8 +1627,9 @@ void loop() {
 
   if (g_portal) {
     g_dns.processNextRequest();
+    portal_poll();
     // saved network exists but was unreachable: retry every 5 min (router may have been down)
-    if (g_has_creds && millis() - g_portal_start > 300000UL) ESP.restart();
+    if (g_has_creds && g_join != JOIN_TRYING && millis() - g_portal_start > 300000UL) ESP.restart();
     delay(5);
     return;
   }
