@@ -7,6 +7,7 @@
 // - :80/status  JSON counters.  :80/set?k=v...  change settings (see set_handler).  :80/capture  JPEG.
 // - Optional detection on core 1: Espressif esp-dl human_face_detect (MSR+MNP) or pedestrian_detect
 //   (pico) on a scaled-down decode of every Nth frame. Results appear in /status, boxes in frame pixels.
+// - :80/update  new firmware over Wi-Fi from the Pi, see wireless_update.h. Wi-Fi and settings are kept.
 // - Wi-Fi: the SSID/password the NVR firmware saved in NVS ("wifi" namespace). Never printed.
 #include <string.h>
 #include <stdio.h>
@@ -27,8 +28,14 @@
 #include "esp_camera.h"
 #include "esp_jpeg_dec.h"
 #include "esp_http_client.h"
+#include "lwip/sockets.h"
 #include "human_face_detect.hpp"
 #include "pedestrian_detect.hpp"
+#include "esp_mac.h"
+#include "wireless_update.h"
+
+#define FW_BOARD   "esp32s3cam-n16r8"   // wireless updates are accepted only for the same board type
+#define FW_VERSION "s3-1.2"
 
 static const char *TAG = "bench";
 
@@ -116,6 +123,35 @@ static float last_det_ms = 0, last_decode_ms = 0;
 static char g_det_json[512] = "[]";
 static int g_clients = 0;
 
+// ---- wireless update: the camera and detection stop for good, the board restarts afterwards ----
+static volatile bool g_updating = false, g_cap_parked = false, g_det_parked = false;
+static void park_for_update(volatile bool *flag)
+{
+    if (!g_updating) return;
+    *flag = true;
+    vTaskSuspend(nullptr);
+}
+static void stop_for_update(void)
+{
+    g_updating = true;
+    for (int i = 0; i < 800 && !(g_cap_parked && g_det_parked && !g_clients); i++) vTaskDelay(pdMS_TO_TICKS(10));
+    if (g_cap_parked && g_cam_ok) esp_camera_deinit();
+}
+static bool camera_works(void) { return c_cap >= 20; }
+// The Pi's address was saved by the first firmware's pairing. Without one, everybody counts as the Pi until the
+// first update key has been handed over.
+static bool from_pi(httpd_req_t *req)
+{
+    if (!g_hub_ip[0]) return true;
+    struct sockaddr_in6 a; socklen_t n = sizeof a;
+    if (getpeername(httpd_req_to_sockfd(req), (struct sockaddr *)&a, &n)) return false;
+    char ip[16];
+    const uint8_t *b = a.sin6_family == AF_INET6 ? (const uint8_t *)&a.sin6_addr + 12
+                                                 : (const uint8_t *)&((struct sockaddr_in *)&a)->sin_addr;
+    snprintf(ip, sizeof ip, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+    return !strcmp(ip, g_hub_ip);
+}
+
 static const char *fs_name(framesize_t f)
 {
     switch (f) {
@@ -163,6 +199,7 @@ static bool cam_start(void)
 static void cap_task(void *)
 {
     while (1) {
+        park_for_update(&g_cap_parked);
         if (g_reinit || !g_cam_ok) {
             if (g_cam_ok) { esp_camera_deinit(); g_cam_ok = false; }
             g_cam_ok = cam_start();
@@ -242,6 +279,7 @@ static void det_task(void *)
     uint8_t *jb = nullptr, *rgb = nullptr; size_t jcap = 0, rgb_cap = 0;
     uint32_t seq = 0, seen = 0;
     while (1) {
+        park_for_update(&g_det_parked);
         int det = g_det;
         if (!det) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
         uint16_t w = 0, h = 0;
@@ -334,7 +372,7 @@ static esp_err_t stream_handler(httpd_req_t *req)
     char hdr[128];
     esp_err_t e = ESP_OK;
     g_clients++;
-    while (e == ESP_OK) {
+    while (e == ESP_OK && !g_updating) {
         size_t n = take_frame(&seq, &buf, &cap, nullptr, nullptr);
         if (!n) { vTaskDelay(pdMS_TO_TICKS(2)); continue; }
         int hl = snprintf(hdr, sizeof hdr, "\r\n--" BOUNDARY "\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",
@@ -465,6 +503,7 @@ static void http_start(void)
         httpd_uri_t u2 = {}; u2.uri = "/set"; u2.method = HTTP_GET; u2.handler = set_handler;
         httpd_uri_t u3 = {}; u3.uri = "/capture"; u3.method = HTTP_GET; u3.handler = capture_handler;
         httpd_register_uri_handler(h, &u1); httpd_register_uri_handler(h, &u2); httpd_register_uri_handler(h, &u3);
+        wu_register(h);
     }
     httpd_config_t c2 = HTTPD_DEFAULT_CONFIG();
     c2.server_port = 81; c2.ctrl_port = 32769; c2.core_id = 0; c2.stack_size = 8192; c2.max_open_sockets = 3;
@@ -519,7 +558,12 @@ extern "C" void app_main(void)
 {
     if (nvs_flash_init() != ESP_OK) printf("NVS init failed (left as is)\n");
     g_mux = xSemaphoreCreateMutex();
-    printf("S3BENCH 1.1\n");
+    puts(WU_FILE_TAG(FW_BOARD, FW_VERSION));     // the Pi looks for this text in the .bin file
+    static char id[24]; uint8_t mac[6];
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    snprintf(id, sizeof id, "esp32cam-%02x%02x%02x", mac[3], mac[4], mac[5]);
+    static const WirelessUpdate update = {FW_BOARD, FW_VERSION, id, from_pi, stop_for_update, camera_works};
+    wu_begin(update);
     settings_load();
     wifi_start();
     xTaskCreatePinnedToCore(cap_task, "cap", 6144, nullptr, 6, nullptr, 0);
@@ -530,6 +574,8 @@ extern "C" void app_main(void)
     uint32_t lc = 0, ls = 0;
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(5000));
+        if (g_updating) continue;
+        wu_poll();
         printf("STAT cap %.1f sent %.1f fps | %s q%d %lu B | det %d runs %lu hits %lu %.0f+%.0f ms | heap %u psram %u\n",
                (c_cap - lc) / 5.0, (c_sent - ls) / 5.0, fs_name(g_fs), g_q, (unsigned long)c_last_bytes, g_det,
                (unsigned long)c_det_runs, (unsigned long)c_det_hits, last_decode_ms, last_det_ms,

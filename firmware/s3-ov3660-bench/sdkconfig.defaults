@@ -27,3 +27,6 @@ CONFIG_LWIP_TCP_SND_BUF_DEFAULT=65534
 CONFIG_LWIP_TCP_WND_DEFAULT=65534
 CONFIG_LWIP_TCP_MSS=1460
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
+# Wireless updates: go back to the old version when a new one does not work.
+# A sdkconfig made before this line was added must be deleted once, or it wins.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
