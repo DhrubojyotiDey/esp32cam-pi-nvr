@@ -104,6 +104,7 @@ class Shared:
         self.last_frame_time = time.time()
         self.frame_times = deque()
         self.cond = threading.Condition()
+        self.fresh = threading.Event()   # a new picture for the recorder
         self.jpeg = None
         self.jpeg_id = 0
         self.viewers = 0
@@ -571,6 +572,7 @@ def capture_loop():
                 S.raw, S.raw_ts, S.boxes, S.source = frame, now, boxes, source
                 S.frame_ai_boxes = None
                 S.mark_frame(now)
+            S.fresh.set()
             PI_AI.offer(frame)
             if S.viewers > 0 and now - last_pub >= 1.0 / STREAM_FPS:
                 last_pub = now
@@ -663,29 +665,33 @@ REC = Recorder()
 
 
 def writer_loop():
-    period = 1.0 / RECORD_FPS
-    nxt = time.monotonic()
+    """Records each new picture as it arrives, at most RECORD_FPS per second on average."""
     warned = False
     last_ts, last_write = None, 0.0
+    credit, counted = 1.0, time.monotonic()      # pictures that may be written now; up to 2, as they arrive unevenly
     while not STOP.is_set():
-        nxt += period
-        d = nxt - time.monotonic()
-        if d > 0:
-            time.sleep(d)
-        elif d < -2:
-            nxt = time.monotonic()
+        S.fresh.wait(1.0)                        # a still picture is kept going at 1 fps
+        S.fresh.clear()
+        now = time.monotonic()
+        credit, counted = min(2.0, credit + (now - counted) * RECORD_FPS), now
+        if credit < 1:
+            STOP.wait((1 - credit) / RECORD_FPS)
+            credit, counted = 1.0, time.monotonic()
         if REQUIRE_MOUNT and not os.path.ismount(REQUIRE_MOUNT):
             if not warned:
                 log(f"{REQUIRE_MOUNT} is not mounted, NOT recording (protects the SD card)")
                 warned = True
             REC.pause()
             S.recording = False
+            STOP.wait(1)
             continue
         warned = False
         with S.lock:
             frame, ts, boxes, ai_snapshot = S.raw, S.raw_ts, list(S.boxes), S.frame_ai_boxes
         if frame is None or (ts == last_ts and time.monotonic() - last_write < 1.0):
-            continue                 # nothing new; a still picture is kept going at 1 fps
+            STOP.wait(0.05)
+            continue
+        credit -= 1
         last_ts, last_write = ts, time.monotonic()
         f = annotate(frame, boxes, add_stamp=False, ai_snapshot=ai_snapshot)
         stale = time.time() - ts > 3
@@ -869,6 +875,7 @@ class Handler(BaseHTTPRequestHandler):
             S.frame_ai_boxes=ai_snapshot
             S.mark_frame(now)
             frames=S.frames
+        S.fresh.set()
         PI_AI.offer(frame)   # push mode: Pi NanoDet runs when its engine is on (ticked, or fallback with K210 off);
                              # 2026-12-26: also alongside K210, whose VOC model misses or mislabels some objects
         if MOTION_ENABLED: PUSH_EVENTS.update(frame,boxes,now)

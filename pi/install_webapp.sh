@@ -9,7 +9,7 @@ OPT=/opt/esp32cam-nvr; CONF=/etc/esp32cam-nvr.d; STATE=/var/lib/esp32cam-nvr
 KNOWN=0c235a4eb8b3b30506977d5202c4db7be8322ac837b15aa27ec1e801661a8afa   # the recorder this version was built on
 
 instances() { for f in "$CONF"/*.env; do grep -q '^STREAM_PORT=' "$f" && basename "$f" .env; done; }
-port() { grep '^STREAM_PORT=' "$CONF/$1.env" | cut -d= -f2; }
+port() { grep '^STREAM_PORT=' "$CONF/$1.env" | cut -d= -f2 | tr -d '\r'; }
 online() { curl -s -m 10 "http://127.0.0.1:$(port "$1")/health" | python3 -c 'import json,sys
 a=json.load(sys.stdin).get("last_frame_age_s"); sys.exit(not (a is not None and a<10))' 2>/dev/null; }
 
