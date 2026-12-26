@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Cameras</title>
+<meta name="theme-color" content="#e9ecf2">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Cameras">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<script>
+(() => { let t; try { t = localStorage.theme } catch {}
+  document.documentElement.dataset.theme = t || (matchMedia("(prefers-color-scheme:dark)").matches ? "dark" : "light") })();
+</script>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs id="filters"></defs></svg>
+
+<header class="top">
+  <div class="brand"><h1>Cameras</h1><p id="summary">Connecting…</p></div>
+  <div class="top-actions">
+    <button class="round" id="btn-alerts" aria-label="Alerts"><i data-i="bell"></i><b id="alert-count" hidden></b></button>
+    <button class="round" id="btn-theme" aria-label="Switch between light and dark"><i data-i="moon"></i></button>
+    <button class="round" id="btn-settings" aria-label="Page settings"><i data-i="gear"></i></button>
+  </div>
+</header>
+
+<main>
+  <div id="notice" role="status" hidden></div>
+  <section id="grid" class="grid" aria-label="Camera feeds"></section>
+</main>
+
+<section id="viewer" class="viewer" hidden aria-label="Camera"></section>
+<dialog id="sheet"></dialog>
+<div id="toasts" aria-live="polite"></div>
+<script src="app.js"></script>
+</body>
+</html>
