@@ -597,8 +597,10 @@ class Recorder:
         seg = STORAGE / "segments"
         seg.mkdir(parents=True, exist_ok=True)
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning",
+               # Frames are timed as they arrive, so only new pictures are encoded, not repeats.
+               "-use_wallclock_as_timestamps", "1",
                "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}",
-               "-framerate", str(RECORD_FPS), "-i", "-", "-an"]
+               "-framerate", str(RECORD_FPS), "-i", "-", "-an", "-fps_mode", "vfr"]
         if ENCODER == "libx264":
             cmd += ["-c:v", "libx264", "-preset", PRESET, "-crf", str(CRF)]
         else:
@@ -664,6 +666,7 @@ def writer_loop():
     period = 1.0 / RECORD_FPS
     nxt = time.monotonic()
     warned = False
+    last_ts, last_write = None, 0.0
     while not STOP.is_set():
         nxt += period
         d = nxt - time.monotonic()
@@ -681,8 +684,9 @@ def writer_loop():
         warned = False
         with S.lock:
             frame, ts, boxes, ai_snapshot = S.raw, S.raw_ts, list(S.boxes), S.frame_ai_boxes
-        if frame is None:
-            continue
+        if frame is None or (ts == last_ts and time.monotonic() - last_write < 1.0):
+            continue                 # nothing new; a still picture is kept going at 1 fps
+        last_ts, last_write = ts, time.monotonic()
         f = annotate(frame, boxes, add_stamp=False, ai_snapshot=ai_snapshot)
         stale = time.time() - ts > 3
         if stale:
