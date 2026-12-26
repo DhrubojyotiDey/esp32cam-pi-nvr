@@ -148,7 +148,7 @@ class Setup(unittest.TestCase):
         self.assertNotIn("/choose", str(self.asked))
 
     def test_the_firmware_that_comes_with_the_web_app(self):
-        """The Pi brings a fitting file for each supported board: nothing to download, no password."""
+        """The Pi brings a fitting file for each supported board: nothing to download."""
         fw.files, bundled = self.kept[1], fw.BUNDLED
         fw.BUNDLED = Path(__file__).parent / "firmware"
         try:
@@ -161,7 +161,6 @@ class Setup(unittest.TestCase):
             self.assertIn(board, r[cid]["firmware"]["choices"][0]["label"])
             s, _ = self.call("POST", f"/{cid}/install", {"wiring": 0, "firmware": r[cid]["firmware"]["value"]})
             self.assertEqual((s, self.started[-1][1]), (202, cid))
-        self.assertFalse(fw.overview()["password_set"])
 
     def test_another_board_at_the_same_address(self):
         self.scan(a=hw("esp32cam-aaaaaa"))

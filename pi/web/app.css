@@ -97,6 +97,7 @@ input[type=range]::-webkit-slider-runnable-track{height:8px;border-radius:4px;bo
 input[type=range]::-moz-range-track{height:8px;border-radius:4px;box-shadow:var(--in);background:var(--bg)}
 input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:26px;height:26px;margin-top:-9px;border-radius:50%;background:var(--accent);border:6px solid var(--frame);box-shadow:var(--up-s)}
 input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;background:var(--accent);border:6px solid var(--frame);box-shadow:var(--up-s)}
+.turns{display:flex;gap:12px}.turns .btn{flex:1;display:grid;place-items:center;min-height:48px}.turns svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .seg{display:flex;gap:4px;padding:5px;border-radius:16px;box-shadow:var(--in)}
 .seg button{flex:1;min-height:40px;border-radius:12px;font-weight:600;color:var(--soft)}
 .seg button[aria-pressed=true]{background:var(--face);box-shadow:var(--up-s);color:var(--accent)}

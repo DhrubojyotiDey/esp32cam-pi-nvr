@@ -19,8 +19,8 @@ Cameras are updated one after the other. The first failure stops the rest. The c
 ## What protects the cameras
 - The new version goes into the unused half of the flash and starts on trial. It is kept once the camera delivers pictures and the Pi has reached it again. After a crash, a power cut or 5 minutes without that, the old version returns.
 - The Pi gives each camera a random key at first contact. The camera installs only files signed with it (HMAC-SHA256 with a one-time number, board type, size and checksum).
-- Uploading and starting updates needs the firmware password chosen on the page. Forgotten: delete `/var/lib/esp32cam-nvr/firmware/password.json` on the Pi.
-- Limits: the key and the password travel unencrypted inside the home network. Whoever reaches an unpaired camera first after a USB upload could set its key; the page then says the camera accepts updates from another Pi.
+- There is no password (owner's decision, 2026-12-26). Whoever is in the home network can add, delete and install firmware on the page. Pages of other web sites can't.
+- Limits: the key travels unencrypted inside the home network. Whoever reaches an unpaired camera first after a USB upload could set its key; the page then says the camera accepts updates from another Pi.
 - The keys are in `/var/lib/esp32cam-nvr/firmware/keys.json`. If the Pi's card is lost, a USB upload resets the key on the ESP32-CAM. The S3 keeps its key through a USB upload, so back this file up.
 
 ## Page API (`pi/fw_update.py`)
@@ -28,12 +28,11 @@ Cameras are updated one after the other. The first failure stops the rest. The c
 
 | Request | Body | Notes |
 |---|---|---|
-| `GET /api/v1/firmware` | | `password_set`, `cameras`, `files` (newest first), `job` |
-| `POST .../password` | `{"password", "old"}` | `old` only when changing it |
+| `GET /api/v1/firmware` | | `cameras`, `files` (newest first), `job` |
 | `POST .../check` | `{}` | asks all cameras now, returns the same as GET |
-| `POST .../files` | the .bin, raw | needs `X-Firmware-Password` |
-| `POST .../files/delete` | `{"file": id}` | needs `X-Firmware-Password` |
-| `POST .../update` | `{"file": id, "cameras": ["id"] or "all"}` | needs `X-Firmware-Password`, answers 202 |
+| `POST .../files` | the .bin, raw | `Content-Type: application/octet-stream` |
+| `POST .../files/delete` | `{"file": id}` | |
+| `POST .../update` | `{"file": id, "cameras": ["id"] or "all"}` | answers 202 |
 
 - camera: `id, name, online, version, board, build, last, can_update, note, update` (`update` = `{file, version}` or null)
 - file: `id, board, version, build, size, chip, sha256, added, made_for` (`made_for` = the hardware, empty for ready-made files). Files stay until somebody deletes them.

@@ -73,10 +73,10 @@ import socket
 with socket.socket() as s:
     s.bind(("127.0.0.1", 0)); PORT = fw.BOARD_PORT = s.getsockname()[1]
 fw._scan = lambda cid: None
-PW = {"X-Firmware-Password": "secret1", "Content-Type": "application/json"}
 
 
-def call(method, path, obj=None, raw=None, headers=PW):
+def call(method, path, obj=None, raw=None, headers=None):
+    headers = headers if headers is not None else {"Content-Type": "application/json" if raw is None else "application/octet-stream"}
     b = raw if raw is not None else json.dumps(obj or {}).encode()
     st, _, out = fw.handle(method, "/api/v1/firmware" + path, {**headers, "Content-Length": str(len(b))}, io.BytesIO(b))
     return st, json.loads(out)
@@ -85,8 +85,7 @@ def call(method, path, obj=None, raw=None, headers=PW):
 class Test(unittest.TestCase):
     def setUp(self):
         for f in (W / "fw").glob("*"): f.unlink()
-        fw._JOB.clear(); fw._STATE.clear(); fw._HOSTS.clear(); fw._WRONG.clear(); self.cams = []
-        self.assertEqual(call("POST", "/password", {"password": "secret1"})[0], 200)
+        fw._JOB.clear(); fw._STATE.clear(); fw._HOSTS.clear(); self.cams = []
 
     def tearDown(self):
         for c in self.cams: c.close()
@@ -146,16 +145,16 @@ class Test(unittest.TestCase):
     def test_bad_files(self):
         for d, word in ((b"\xff" * 5000, "not a firmware"), (image()[:-40] + b"\0" * 40, "damaged"), (image(tag=False), "no wireless")):
             st, o = call("POST", "/files", raw=d); self.assertEqual(st, 400); self.assertIn(word, o["error"])
-        self.assertEqual(call("POST", "/files", raw=b"", headers=PW)[0], 413)
+        self.assertEqual(call("POST", "/files", raw=b"")[0], 413)
         self.assertEqual(call("GET", "")[1]["files"], [])
 
-    def test_password(self):
-        self.assertEqual(call("POST", "/files", raw=image(), headers={})[0], 403)
-        self.assertEqual(call("POST", "/password", {"password": "other12"})[0], 403)
-        self.assertEqual(call("POST", "/password", {"password": "other12", "old": "secret1"})[0], 200)
-        for _ in range(5): last = call("POST", "/update", {}, headers=PW)[0]
-        self.assertEqual(last, 429)                                    # and the right one has to wait too
-        self.assertEqual((W / "fw" / "password.json").stat().st_mode & 0o777, 0o600)
+    def test_other_web_sites_are_refused(self):
+        """A form or script of another site can only send these types without asking the Pi first."""
+        for t in ("text/plain", "multipart/form-data; boundary=x", "application/x-www-form-urlencoded", ""):
+            self.assertEqual(call("POST", "/files", raw=image(), headers={"Content-Type": t})[0], 415, t)
+            for path in ("/files/delete", "/update"):
+                self.assertGreaterEqual(call("POST", path, {}, headers={"Content-Type": t})[0], 400, t)
+        self.assertEqual(call("GET", "")[1]["files"], [])
 
     def test_file_list(self):
         ids = [call("POST", "/files", raw=image(version=f"v{i}"))[1]["file"]["id"] for i in range(7)]

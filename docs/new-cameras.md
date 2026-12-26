@@ -35,7 +35,6 @@ The S3 camera firmware is too big for "Minimal SPIFFS". At its first start on an
 ## What protects the board
 - On the open setup network the board only takes the Wi-Fi details; it accepts no firmware and no pairing there.
 - The first Pi that installs something becomes the board's Pi. From then on only that Pi can change it.
-- Setting up a new board needs no password. Adding a firmware file and updating a camera that is already set up do.
 - Firmware is offered only if chip, flash and PSRAM fit. A wiring is accepted only after it has delivered a picture.
 - Before a Pi has paired, anybody in the home network could do so. Set new boards up right away.
 
@@ -44,7 +43,7 @@ The S3 camera firmware is too big for "Minimal SPIFFS". At its first start on an
 
 | Request | Body | Notes |
 |---|---|---|
-| `GET /api/v1/setup` | | `password_set`, `job` (as in wireless-updates.md), `boards` |
+| `GET /api/v1/setup` | | `job` (as in wireless-updates.md), `boards` |
 | `POST /api/v1/setup/scan` | `{}` | looks for boards with the starter, also ones the Pi already knows. Same answer as GET |
 | `POST /api/v1/setup/{id}/test` | `{"wiring": n}` or `{"wiring": "custom", "pins": {...}}` | takes a picture with this wiring, returns the board |
 | `GET /api/v1/setup/{id}/snap.jpg` | | a fresh picture |

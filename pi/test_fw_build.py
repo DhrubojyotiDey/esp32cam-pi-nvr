@@ -185,7 +185,6 @@ class Getting(unittest.TestCase):
         up = fw.overview()["cameras"][0]["update"]
         self.assertEqual(up, {"file": "build:esp32-cam-6ecca0", "version": "motion-77"})
         self.builder(lambda key: self.bin("motion-77"))
-        self.assertEqual(call("POST", "/password", {"password": "secret1"})[0], 200)
         self.assertEqual(call("POST", "/update", {"file": up["file"], "cameras": ["cam-n"]})[0], 202)
         while fw.running(): time.sleep(.02)
         self.assertEqual((fw._JOB["state"], self.cam.version, self.built), ("done", "motion-77", ["esp32-cam-6ecca0_motion-77"]))

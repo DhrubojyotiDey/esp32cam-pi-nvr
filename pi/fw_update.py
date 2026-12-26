@@ -8,8 +8,8 @@ Firmware files come from the Arduino IDE (Sketch > Export Compiled Binary) or ES
 on the page. "Update" sends one to one camera or to all cameras of that type, one after the other, and
 stops at the first failure, so a bad version can never reach every camera.
 
-Uploading and updating need the firmware password, which is chosen on the page the first time.
-Forgotten? Delete password.json in FIRMWARE_DIR on the Pi.
+There is no password (the owner's decision, 2026-12-26): whoever is in the home network can add, delete and install firmware.
+Other web sites can't, because their pages may not send these content types to the Pi.
 """
 import hashlib
 import hmac
@@ -45,7 +45,7 @@ STARTERS = {"starter-esp32": "ESP32", "starter-esp32s3": "ESP32-S3"}   # new boa
 
 _LOCK = threading.RLock()                                             # files on disk and the values below
 _BOARD_LOCK = threading.Lock()                                        # one conversation with the cameras at a time
-_STATE, _HOSTS, _WRONG = {}, {}, []
+_STATE, _HOSTS = {}, {}
 _JOB = {}
 _LAST_SCAN = {}
 ON_SETUP = []                                                         # called with (camera id, choices) after a new board was set up
@@ -79,35 +79,6 @@ def _write(name, obj):
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, DIR / name)
-
-
-# ------------------------------------------------------------------ password
-def _hash(password, salt):
-    return hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1).hex()
-
-
-def set_password(new, old):
-    with _LOCK:
-        if _read("password.json", None):
-            check_password(old)
-        if len(new or "") < 6:
-            raise Problem("The password needs at least 6 characters")
-        salt = secrets.token_hex(16)
-        _write("password.json", {"salt": salt, "hash": _hash(new, salt)})
-
-
-def check_password(password):
-    with _LOCK:
-        rec = _read("password.json", None)
-        if not rec:
-            raise Problem("Choose a firmware password first", 403)
-        now = time.time()
-        _WRONG[:] = [t for t in _WRONG if now - t < 60]
-        if len(_WRONG) >= 5:
-            raise Problem("Too many wrong passwords. Wait a minute", 429)
-        if not hmac.compare_digest(_hash(password or "", rec["salt"]), rec["hash"]):
-            _WRONG.append(now)
-            raise Problem("Wrong firmware password", 403)
 
 
 # ------------------------------------------------------------------ firmware files
@@ -561,7 +532,7 @@ def overview():
         job = json.loads(json.dumps(_JOB)) or None
     for f in have:
         f["made_for"] = plans.get(f["board"], {}).get("text", "")
-    return {"password_set": (DIR / "password.json").is_file(), "cameras": out, "files": have, "job": job}
+    return {"cameras": out, "files": have, "job": job}
 
 
 def _get(headers, name):
@@ -602,20 +573,17 @@ def _route(method, path, headers, rfile):
     sub = path[len("/api/v1/firmware"):]
     if method == "GET" and sub == "":
         return 200, overview()
-    if method != "POST" or sub not in ("/password", "/files", "/files/delete", "/update", "/check"):
+    if method != "POST" or sub not in ("/files", "/files/delete", "/update", "/check"):
         raise Problem("Not found", 404)
-    if sub == "/password":
-        obj = _json(headers, rfile)
-        set_password(str(obj.get("password") or ""), str(obj.get("old") or ""))
-        return 200, {"ok": True}
     if sub == "/check":
         _json(headers, rfile)
         if not running():
             refresh()
         return 200, overview()
-    # A page of another web site cannot send this header, so it is also the protection for the upload.
-    check_password(_get(headers, "X-Firmware-Password"))
     if sub == "/files":
+        # A browser asks the Pi before a page of another web site may send this type, and the Pi doesn't allow it.
+        if _get(headers, "Content-Type").split(";")[0].strip() != "application/octet-stream":
+            raise Problem("Send the file as application/octet-stream", 415)
         n = _length(headers, MAX_FILE)
         data = rfile.read(n)
         if len(data) != n:

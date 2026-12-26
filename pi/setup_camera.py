@@ -8,9 +8,6 @@ progress and the update key are those of fw_update.py; the progress is the "job"
 The firmware is normally one made for exactly this board: found on the Pi or in the GitHub repository, or built by the
 Pi, see fw_build.py. The ready-made files that fit can be chosen too.
 
-No password here: a new board takes its first firmware from anybody in the home network anyway, and the files on the Pi
-came with the web app or were added with the password.
-
 A wrong choice can't do harm: firmware is only offered when chip, flash and memory fit, a wiring is only accepted
 after the camera has delivered a picture with it, and if the firmware still gets no picture the starter comes back.
 """
@@ -171,7 +168,7 @@ def describe(cid, b):
 
 def overview():
     o = fw.overview()
-    return {"password_set": o["password_set"], "job": o["job"], "boards": [describe(c, b) for c, b in sorted(_FOUND.items())]}
+    return {"job": o["job"], "boards": [describe(c, b) for c, b in sorted(_FOUND.items())]}
 
 
 def _refuse_while_busy():
