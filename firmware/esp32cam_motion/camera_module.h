@@ -112,19 +112,26 @@ inline void cam_apply(sensor_t* s, const CamModule& m, const CamLook& l, bool ni
 
 // ---------------- night mode ----------------
 // Call about once a second with the average brightness of the picture (0-255). mode: 0 automatic, 1 on, 2 off.
-// Automatic: dark = the sensor is at its gain limit and the picture is still dark; day = it needs little gain again.
-struct CamNight { bool on; int gain; uint32_t since; };
+// Automatic: dark = the sensor is at its gain limit and the picture is still dark; day = a good picture with no more gain
+// than the day allows. Night exposes longer: in the same light it needs about half the gain of the day (643200 on
+// 2026-12-26: 34 and 62, day limit 248). So a room at the exit is at most twice too dark for the day settings, and far
+// from dark enough to go back to night.
+// Changing from "on" to automatic starts with colour, whatever the light is.
+struct CamNight { bool on; int gain; uint32_t since; int mode; };
 
 inline bool cam_night_step(CamNight* n, const CamModule& m, int mode, int gain, int day_ceiling, int light, uint32_t now_ms) {
   bool want = n->on;
   n->gain = gain;
+  const bool to_auto = !mode && n->mode;
+  n->mode = mode;
   if (mode) want = mode == 1;
+  else if (to_auto) want = false;
   else if (!m.gain) want = false;
   else if (!n->on && day_ceiling && gain >= day_ceiling * 9 / 10 && light < 40) want = true;
-  else if (n->on && gain < day_ceiling / 4 && light > 60) want = false;
+  else if (n->on && gain < day_ceiling && light > 60) want = false;
   if (want == n->on) { n->since = 0; return false; }
   if (!n->since) n->since = now_ms | 1;
-  if (!mode && (int32_t)(now_ms - n->since) < 10000) return false;             // must hold for 10 s; signed, "since" can be 1 ms ahead
+  if (!mode && !to_auto && (int32_t)(now_ms - n->since) < 10000) return false;             // must hold for 10 s; signed, "since" can be 1 ms ahead
   n->since = 0;
   n->on = want;
   return true;                                                                 // apply the settings again

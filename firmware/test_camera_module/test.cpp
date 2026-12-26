@@ -2,6 +2,7 @@
 //   g++ -std=c++17 -Wall -I firmware/test_camera_module -I firmware/common firmware/test_camera_module/test.cpp -o /tmp/t && /tmp/t
 #include "camera_module.h"
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <map>
 #include <set>
@@ -57,6 +58,33 @@ int main() {
   assert(cam_night_step(&n, m, 0, 0x30, 0xF8, 90, t += 10001) && !n.on);
   assert(cam_night_step(&n, m, 1, 0x10, 0xF8, 200, t += 1000) && n.on);
   assert(cam_night_step(&n, m, 2, 0x10, 0xF8, 0, t += 1000) && !n.on);
+
+  // From "on" to automatic brings the colour back at once, also when the gain would not. 157 and 145 were read on 643200
+  // on 2026-12-26 while its picture stayed black and white.
+  n = {};
+  assert(cam_night_step(&n, m, 1, 62, 0xF8, 113, t += 1000) && n.on);
+  assert(cam_night_step(&n, m, 0, 157, 0xF8, 145, t += 1000) && !n.on);
+  for (int i = 0; i < 60; i++) assert(!cam_night_step(&n, m, 0, 62, 0xF8, 113, t += 1000));
+  // Automatic night leaves by itself in the same room, after 10 s.
+  n = {}; n.on = true;
+  assert(!cam_night_step(&n, m, 0, 157, 0xF8, 145, t += 1000));
+  assert(cam_night_step(&n, m, 0, 157, 0xF8, 145, t += 10001) && !n.on);
+
+  // Every light level, starting by day and by night, with a sensor that follows the light: automatic mode settles,
+  // never goes back and forth, and a scene that the day settings expose well ends in colour. ratio: night gain to day
+  // gain in the same light, measured 34/62. The picture is between linear and gamma 2.2; not known exactly.
+  for (double ratio : {0.4, 34 / 62.0, 0.8, 1.2}) for (double gamma : {1.0, 1.6, 2.2}) for (double need = 4; need < 1e5; need *= 1.1) for (bool start : {false, true}) {
+    n = {}; n.on = start;
+    int changes = 0;
+    for (int i = 0; i < 300; i++) {                                              // need: the gain for a good day picture
+      const double want = n.on ? need * ratio : need, limit = n.on ? 1023 : 248;
+      const double lit = want > limit ? pow(limit / want, 1 / gamma) : 1;
+      changes += cam_night_step(&n, m, 0, (int)fmin(want, limit), 0xF8, (int)((n.on ? 132 : 113) * lit), t += 1000);
+    }
+    assert(changes <= 1);
+    if (need < 200) assert(!n.on);
+    if (need > 248 * 12) assert(n.on);
+  }
 
   // No board uses one pin twice, and none uses the ESP32 pins that the extra memory needs.
   int count;
