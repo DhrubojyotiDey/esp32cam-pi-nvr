@@ -10,18 +10,24 @@ One small **starter** goes onto a new board once by USB. Everything after that h
 
 If the camera firmware gets no picture or can't reach the Pi, the starter comes back by itself and you can choose again.
 
-## Which boards
-| Chip | Starter | Camera firmware needs |
-|---|---|---|
-| ESP32 | `firmware/starter_esp32` | 4 MB flash, PSRAM |
-| ESP32-S3 | `firmware/starter_esp32s3` | 16 MB flash, 8 MB octal PSRAM (N16R8) |
-
-A board can report its chip, flash, PSRAM and camera module, but not how the camera is wired. The starter tries the wirings in `camera_module.h` until one delivers a picture. Only two have run on a real board: "AI-Thinker ESP32-CAM" and "ESP32-S3 camera board". Smaller S3 boards are recognised, but there is no camera firmware for them yet; the page says why.
-
 ## Upload from the Arduino IDE
-Keep all files of the starter folder together.
-- **ESP32:** board "AI Thinker ESP32-CAM" or "ESP32 Wrover Module", partition scheme "Minimal SPIFFS (1.9MB APP with OTA/128KB SPIFFS)".
-- **ESP32-S3:** board "ESP32S3 Dev Module", flash size 16MB, PSRAM "OPI PSRAM", partition scheme "16M Flash (3MB APP/9.9MB FATFS)".
+The same folder, `firmware/camera_starter`, is for every board. Keep all its files together. Set these under Tools and leave the rest as it is:
+
+| Your board | Board | Partition Scheme | Flash Size | PSRAM |
+|---|---|---|---|---|
+| ESP32-CAM and other ESP32 cameras | ESP32 Wrover Module | Minimal SPIFFS (1.9MB APP with OTA/128KB SPIFFS) | not shown | not shown |
+| ESP32-S3 cameras (N16R8) | ESP32S3 Dev Module | Minimal SPIFFS (1.9MB APP with OTA/128KB SPIFFS) | 16MB (128Mb) | OPI PSRAM |
+
+With a wrong setting the upload stops, and a red line says what to choose. How to connect each board is at the top of `camera_starter.ino`.
+
+If the Wi-Fi `ESP32CAM-Setup` does not appear within a minute after the upload: press RESET. On an S3 with less than 16 MB flash the starter does not start with these settings.
+
+## Which boards
+The camera firmware needs an ESP32 with 4 MB flash and PSRAM, or an ESP32-S3 with 16 MB flash and 8 MB octal PSRAM (N16R8). There is none for smaller S3 boards yet.
+
+A board can report its chip, flash, PSRAM and camera module, but not how the camera is wired. The starter tries the wirings in `camera_module.h` until one delivers a picture. Only two have run on a real board: "AI-Thinker ESP32-CAM" and "ESP32-S3 camera board".
+
+The S3 camera firmware is too big for "Minimal SPIFFS". At its first start on an S3 the starter therefore enlarges the two firmware areas to 6.25 MB each and restarts. If the power fails in that instant, upload it again.
 
 ## What protects the board
 - On the open setup network the board only takes the Wi-Fi details; it accepts no firmware and no pairing there.
@@ -47,4 +53,4 @@ Keep all files of the starter folder together.
 ## Tests
 - `python3 pi/test_setup_camera.py`: the Pi side with pretend boards.
 - `firmware/test_starter/run_test.py`: the real starter and the real Pi modules on an emulated ESP32, from the first scan to the installed camera firmware. The emulator has no Wi-Fi and no camera, so those need a real board.
-- The starter's setup page is `firmware/common/setup_page.h`. After changing anything in `firmware/common`: `tools/sync_wireless_update.sh`.
+- After changing anything in `firmware/common` or the Wi-Fi code of the ESP32-CAM sketch: `tools/sync_wireless_update.sh`.

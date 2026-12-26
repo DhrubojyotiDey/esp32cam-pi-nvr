@@ -4,7 +4,6 @@
 //   * After joining the router there is no restart. The setup network stays on for a while next to the router, so a
 //     phone that lost it for a moment (it moves to the router's channel) comes back and still sees the address.
 //   * The page shows the board's address on the router as a link. The camera's live picture is already there.
-// Edit firmware/common/setup_page.h and run tools/sync_wireless_update.sh.
 #pragma once
 #define SETUP_KEEP_MS   300000UL     // the setup network closes this long after joining,
 #define SETUP_SEEN_MS   120000UL     // or this long after the page has shown the address

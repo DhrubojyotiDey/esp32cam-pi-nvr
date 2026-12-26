@@ -17,9 +17,9 @@
 //   GET  /pair?port=N        the caller becomes the paired Pi
 //   /update                  see wireless_update.h
 //
-// The Wi-Fi retry and the clean start come from the ESP32-CAM sketch: tools/sync_wireless_update.sh copies them
-// into sketch_parts.h.
+// sketch_parts.h, wireless_update.h and camera_module.h are copies: tools/sync_wireless_update.sh.
 #pragma once
+#include "arduino_settings.h"
 #include <WiFi.h>
 #include <DNSServer.h>
 #include <Preferences.h>
@@ -29,6 +29,9 @@
 #include "esp_http_server.h"
 #include "esp_partition.h"
 #include "nvs_flash.h"
+#include "esp_flash_partitions.h"
+#include "esp_flash_internal.h"
+#include "esp_rom_md5.h"
 #include "wireless_update.h"
 #include "camera_module.h"
 
@@ -268,6 +271,57 @@ static void start_server() {
   portal_register(h);
 }
 
+// ======================= room for the S3 firmware =======================
+// "Minimal SPIFFS" is the one partition scheme that every board offers, but its two areas of 1.9 MB are too small for
+// the S3 camera firmware. So on an S3 with 16 MB flash the starter gives both areas 6.25 MB, once after the upload.
+// The layout is the S3 camera's own (Espressif's default_16MB); the areas in use now stay where they are.
+#if CONFIG_IDF_TARGET_ESP32S3
+static void use_all_flash() {
+  static const struct { const char* name; uint8_t type, sub; uint32_t at, size; } want[] = {
+    {"nvs",      PART_TYPE_DATA, PART_SUBTYPE_DATA_WIFI,  0x9000,   0x5000},
+    {"otadata",  PART_TYPE_DATA, PART_SUBTYPE_DATA_OTA,   0xe000,   0x2000},
+    {"app0",     PART_TYPE_APP,  PART_SUBTYPE_OTA_FLAG,   0x10000,  0x640000},
+    {"app1",     PART_TYPE_APP,  PART_SUBTYPE_OTA_FLAG + 1, 0x650000, 0x640000},
+    {"spiffs",   PART_TYPE_DATA, 0x82,                    0xc90000, 0x360000},
+    {"coredump", PART_TYPE_DATA, 0x03,                    0xff0000, 0x10000}};
+  const int n = sizeof(want) / sizeof(want[0]);
+  const uint32_t table_at = 0x8000;
+  static uint8_t table[4096], check[4096];
+  uint32_t real = 0, known = 0;
+  esp_flash_get_physical_size(NULL, &real);
+  esp_flash_get_size(NULL, &known);                      // the "Flash Size" of the upload; the bootloader goes by it
+  const esp_partition_t* run = esp_ota_get_running_partition();
+  if (real < 0x1000000 || known < 0x1000000 || !run || run->address != 0x10000) return;
+
+  memset(table, 0xFF, sizeof(table));
+  esp_partition_info_t* e = (esp_partition_info_t*)table;
+  for (int i = 0; i < n; i++) {
+    memset(&e[i], 0, sizeof(e[i]));
+    e[i].magic = ESP_PARTITION_MAGIC;
+    e[i].type = want[i].type; e[i].subtype = want[i].sub;
+    e[i].pos.offset = want[i].at; e[i].pos.size = want[i].size;
+    strlcpy((char*)e[i].label, want[i].name, sizeof(e[i].label));
+  }
+  uint8_t* sum = (uint8_t*)&e[n];                        // last line: a checksum
+  sum[0] = ESP_PARTITION_MAGIC_MD5 & 0xFF; sum[1] = ESP_PARTITION_MAGIC_MD5 >> 8;
+  md5_context_t md; esp_rom_md5_init(&md); esp_rom_md5_update(&md, table, n * sizeof(e[0])); esp_rom_md5_final(sum + 16, &md);
+
+  if (esp_flash_read(NULL, check, table_at, sizeof(check)) != ESP_OK || !memcmp(check, table, sizeof(table))) return;
+  Serial.println("Making room for the camera firmware. Don't unplug the board...");
+  bool ok = false;
+  esp_flash_set_dangerous_write_protection(esp_flash_default_chip, false);
+  for (int i = 0; i < 5 && !ok; i++)
+    ok = esp_flash_erase_region(NULL, table_at, sizeof(table)) == ESP_OK && esp_flash_write(NULL, table, table_at, sizeof(table)) == ESP_OK &&
+         esp_flash_read(NULL, check, table_at, sizeof(check)) == ESP_OK && !memcmp(check, table, sizeof(table));
+  esp_flash_set_dangerous_write_protection(esp_flash_default_chip, true);
+  Serial.println(ok ? "Done, restarting" : "That did not work. Please upload the starter again");
+  Serial.flush();
+  if (ok) ESP.restart();
+}
+#else
+static void use_all_flash() {}
+#endif
+
 // ======================= start and loop =======================
 extern "C" bool verifyRollbackLater() { return true; }
 static const char FW_FILE_TAG[] = WU_FILE_TAG(FW_BOARD, FW_VERSION);
@@ -289,6 +343,7 @@ void setup() {
   g_host = b;                           // the same name the camera firmware will use
   Serial.printf("\n%s\nStarter for new cameras, board id %s\n", FW_FILE_TAG, b);
   clean_after_upload();
+  use_all_flash();
   static const WirelessUpdate update = {FW_BOARD, FW_VERSION, g_host.c_str(), from_pi, cam_close, always_healthy, true};
   wu_begin(update);
   cam_find();

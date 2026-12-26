@@ -2,7 +2,7 @@
 """The "Setup new camera asset" wizard: finds boards that run the starter, shows what they detected, lets the person
 change it, and installs the matching camera firmware.
 
-webapp.py passes every /api/v1/setup* request to handle(). The other half is firmware/common/starter.h. Installing,
+webapp.py passes every /api/v1/setup* request to handle(). The other half is firmware/camera_starter/starter.h. Installing,
 progress and the update key are those of fw_update.py; the progress is the "job" in the answers here.
 
 A wrong choice can't do harm: firmware is only offered when chip, flash and memory fit, a wiring is only accepted
@@ -87,8 +87,10 @@ def _misfit(hw, f):
     need = NEEDS.get(f["board"])
     if not need or need["family"] != hw["family"] or f["chip"] != hw["family"]:
         return "is for another chip"
-    if hw["flash"] < need["flash"] or f["size"] > hw["max_size"]:
+    if hw["flash"] < need["flash"]:
         return f"needs {need['flash'] // MB} MB flash, this board has {hw['flash'] // MB} MB"
+    if f["size"] > hw["max_size"]:
+        return "does not fit, because the starter was uploaded with other settings. Upload it again with the settings from its guide"
     if hw["psram"] < need["psram"] * 0.9:                         # the chip reports a little less than the full size
         return f"needs {need['psram'] // MB} MB extra memory (PSRAM), this board has {round(hw['psram'] / MB)} MB"
     return None
