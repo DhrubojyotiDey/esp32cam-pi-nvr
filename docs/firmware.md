@@ -41,6 +41,7 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 
 - OV2640/OV3660/OV5640: camera JPEG, default XGA. Modules without JPEG (GC2145 and others): YUV capture, JPEG made on both cores, default VGA, at most SVGA.
 - Motion detection on a 40x30 grid, about 5 checks/s. Reports go to `POST /api/v1/detections` on the paired Pi (`engine: esp32`, `label: motion`).
+- `motion-7` (compiled; update code tested in the QEMU emulator, NOT yet on the board): updates over Wi-Fi from the Pi, see [wireless-updates.md](wireless-updates.md). Needs the "Minimal SPIFFS" partition scheme, so one more USB upload.
 - `motion-6c` (compiled, clean start checked in the QEMU emulator, setup page in a browser; zoom NOT yet tried on a camera):
   - Setup page: no tick. Nothing is selected at first; the touched row is highlighted and Continue becomes available.
   - Experimental zoom, OV3660 only: `/settings?zoom=200&zoom_x=50&zoom_y=50` (percent) or `z` in the Serial Monitor. It reads a smaller part of the 2048x1536 sensor, so it adds real detail. Limit: 2x at XGA, 3.2x at VGA, because the sensor only scales down. Calculated sensor limit at XGA: 17 fps at 1.25x, 20 at 1.5x, 27 at 2x. Not saved, and two missed pictures return it to the full view.

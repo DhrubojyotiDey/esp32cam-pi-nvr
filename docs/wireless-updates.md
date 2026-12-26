@@ -1,0 +1,44 @@
+# Firmware updates over Wi-Fi
+
+Covers the ESP32-CAM (`firmware/esp32cam_motion`, from `motion-7`) and the ESP32-S3 camera (`firmware/s3-ov3660-bench`, from `s3-1.2`).
+The MaixDuino is not covered: its K210 chip can only be written over USB.
+
+## Once per camera, by USB
+The first version with update support has to go in by USB, because it also changes the flash layout or the bootloader.
+- **ESP32-CAM:** upload the sketch from the Arduino IDE with `wireless_update.h` and `partitions.csv` in the same folder. Partition scheme "Minimal SPIFFS (1.9MB APP with OTA)". Afterwards set up Wi-Fi again, as after every USB upload.
+- **ESP32-S3:** delete `sdkconfig`, then `idf.py build flash` (this writes the bootloader too). Wi-Fi and settings are kept.
+
+## Every time after that
+1. Raise `FW_VERSION` in the source.
+2. Arduino IDE: Sketch > Export Compiled Binary, take `esp32cam_motion.ino.bin` (not `merged`, `bootloader` or `partitions`). ESP-IDF: `build/s3_ov3660_bench.bin`.
+3. Upload it on the Pi's Firmware page and choose one camera, or all cameras of that type.
+
+Cameras are updated one after the other. The first failure stops the rest. The camera is offline for roughly a minute and keeps its Wi-Fi, pairing and settings.
+
+## What protects the cameras
+- The new version goes into the unused half of the flash and starts on trial. It is kept once the camera delivers pictures and the Pi has reached it again. After a crash, a power cut or 5 minutes without that, the old version returns.
+- The Pi gives each camera a random key at first contact. The camera installs only files signed with it (HMAC-SHA256 with a one-time number, board type, size and checksum).
+- Uploading and starting updates needs the firmware password chosen on the page. Forgotten: delete `/var/lib/esp32cam-nvr/firmware/password.json` on the Pi.
+- Limits: the key and the password travel unencrypted inside the home network. Whoever reaches an unpaired camera first after a USB upload could set its key; the page then says the camera accepts updates from another Pi.
+- The keys are in `/var/lib/esp32cam-nvr/firmware/keys.json`. If the Pi's card is lost, a USB upload resets the key on the ESP32-CAM. The S3 keeps its key through a USB upload, so back this file up.
+
+## Page API (`pi/fw_update.py`)
+`start()` once, then `handle(method, path, headers, rfile) -> (status, content type, body)`. Errors are `{"ok": false, "error": "text to show"}`.
+
+| Request | Body | Notes |
+|---|---|---|
+| `GET /api/v1/firmware` | | `password_set`, `cameras`, `files` (newest first), `job` |
+| `POST .../password` | `{"password", "old"}` | `old` only when changing it |
+| `POST .../check` | `{}` | asks all cameras now, returns the same as GET |
+| `POST .../files` | the .bin, raw | needs `X-Firmware-Password` |
+| `POST .../files/delete` | `{"file": id}` | needs `X-Firmware-Password` |
+| `POST .../update` | `{"file": id, "cameras": ["id"] or "all"}` | needs `X-Firmware-Password`, answers 202 |
+
+- camera: `id, name, online, version, board, build, last, can_update, note, update` (`update` = `{file, version}` or null)
+- file: `id, board, version, build, size, chip, sha256, added`
+- job: `state` running/done/failed, `file`, `started`, `finished`, `cameras: {id: {state, text, percent}}` with state waiting/sending/restarting/checking/done/failed/skipped
+
+## Tests
+- `python3 pi/test_fw_update.py`: the Pi side against simulated cameras.
+- `firmware/test_wireless_update/run_test.py`: the real camera code and the real Pi module on an emulated ESP32.
+- After changing `firmware/common/wireless_update.h`: `tools/sync_wireless_update.sh`.

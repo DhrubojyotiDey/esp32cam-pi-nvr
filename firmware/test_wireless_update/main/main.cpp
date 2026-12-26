@@ -1,0 +1,57 @@
+// Runs the real update code and the sketch's real clean-start code in the QEMU emulator, with a wired network in
+// place of Wi-Fi. T_MODE: 0 = works, 1 = crashes after 3 s, 2 = never gets a picture. See run_test.py.
+#include "esp_app_desc.h"
+#include "esp_eth.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "esp_partition.h"
+#include "nvs_flash.h"
+#include "rom/crc.h"
+#define WU_TRIAL_MS 15000
+#include "wireless_update.h"
+
+static struct { template <class... A> void printf(const char* f, A... a) { ::printf(f, a...); } void println(const char* s) { puts(s); } } Serial;
+#include "clean.inc"
+
+static bool from_pi(httpd_req_t*) { return true; }
+static void stop_camera() { puts("camera stopped"); }
+static bool healthy() { return T_MODE != 2 && esp_timer_get_time() > 2000000; }
+
+// "wifi" stands for the saved Wi-Fi: set once by the test, must survive updates and vanish after a USB upload.
+static esp_err_t saved(httpd_req_t* req) {
+  nvs_handle_t h; char v[16] = ""; size_t n = sizeof(v);
+  if (nvs_open("wifi", NVS_READWRITE, &h) == ESP_OK) {
+    if (req->method == HTTP_POST) { nvs_set_str(h, "ssid", "home"); nvs_commit(h); }
+    nvs_get_str(h, "ssid", v, &n); nvs_close(h);
+  }
+  return httpd_resp_sendstr(req, v);
+}
+static esp_err_t reboot(httpd_req_t* req) { httpd_resp_sendstr(req, "ok"); wu_restart_soon(); return ESP_OK; }
+
+extern "C" void app_main() {
+  puts(WU_FILE_TAG(T_BOARD, T_VERSION));
+  nvs_flash_init();
+  clean_after_upload();
+  static const WirelessUpdate update = {T_BOARD, T_VERSION, "esp32cam-test01", from_pi, stop_camera, healthy};
+  wu_begin(update);
+  esp_netif_init(); esp_event_loop_create_default();
+  esp_netif_config_t nc = ESP_NETIF_DEFAULT_ETH();
+  esp_netif_t* nif = esp_netif_new(&nc);
+  eth_mac_config_t mc = ETH_MAC_DEFAULT_CONFIG(); eth_phy_config_t pc = ETH_PHY_DEFAULT_CONFIG();
+  pc.autonego_timeout_ms = 100; pc.phy_addr = 1; pc.reset_gpio_num = -1;
+  esp_eth_config_t ec = ETH_DEFAULT_CONFIG(esp_eth_mac_new_openeth(&mc), esp_eth_phy_new_generic(&pc));
+  esp_eth_handle_t eth = NULL;
+  ESP_ERROR_CHECK(esp_eth_driver_install(&ec, &eth));
+  ESP_ERROR_CHECK(esp_netif_attach(nif, esp_eth_new_netif_glue(eth)));
+  ESP_ERROR_CHECK(esp_eth_start(eth));
+  httpd_config_t c = HTTPD_DEFAULT_CONFIG(); c.stack_size = 6144; c.max_uri_handlers = 12; c.max_open_sockets = 3; c.lru_purge_enable = true;
+  httpd_handle_t s = NULL; ESP_ERROR_CHECK(httpd_start(&s, &c));
+  wu_register(s);
+  httpd_uri_t a = {"/saved", HTTP_GET, saved, NULL}, b = {"/saved", HTTP_POST, saved, NULL}, r = {"/reboot", HTTP_POST, reboot, NULL};
+  httpd_register_uri_handler(s, &a); httpd_register_uri_handler(s, &b); httpd_register_uri_handler(s, &r);
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(500));
+    if (T_MODE == 1 && esp_timer_get_time() > 3000000) abort();
+    wu_poll();
+  }
+}

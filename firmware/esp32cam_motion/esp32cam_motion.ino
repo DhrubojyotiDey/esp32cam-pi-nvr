@@ -15,12 +15,18 @@
 //
 // HOW TO FLASH (Arduino IDE, "esp32 by Espressif Systems" 3.3.x)
 //   Tools > Board            : AI Thinker ESP32-CAM
-//   Tools > Partition Scheme : Huge APP (3MB No OTA/1MB SPIFFS)
+//   Tools > Partition Scheme : Minimal SPIFFS (1.9MB APP with OTA/128KB SPIFFS)
+//   Keep the files wireless_update.h and partitions.csv in the same folder as this sketch.
 //   Tools > Erase All Flash  : Disabled   (not needed: every upload starts clean, see below)
 //   Connect IO0 to GND, press RESET, click Upload. Then remove the IO0 wire and press RESET.
 //
-// EVERY UPLOAD STARTS CLEAN: on the first start after an upload the board erases its saved Wi-Fi, the pairing
-//   with the Pi and all changed settings. Normal restarts and power cuts keep them.
+// UPDATES OVER WI-FI: once this version has been uploaded by USB, the Pi can install later versions over Wi-Fi.
+//   In the Arduino IDE choose Sketch > Export Compiled Binary and give esp32cam_motion.ino.bin to the Pi's Firmware page.
+//   A wireless update keeps the Wi-Fi, the pairing and the settings. If the new version does not work, the old one
+//   comes back by itself. How it is protected: see wireless_update.h.
+//
+// EVERY USB UPLOAD STARTS CLEAN: on the first start after an upload by USB the board erases its saved Wi-Fi, the pairing
+//   with the Pi and all changed settings. Normal restarts, power cuts and wireless updates keep them.
 //
 // WI-FI: there is no password in this file. If the board has no saved Wi-Fi it opens the network
 //   "ESP32CAM-Setup". Join it with a phone, the setup page opens (or go to http://192.168.4.1).
@@ -54,9 +60,12 @@ extern "C" {
 #include "esp_app_desc.h"
 #include "esp_partition.h"
 #include "nvs_flash.h"
+#include "rom/crc.h"
+#include "wireless_update.h"
 
 // ---------------- SETTINGS ----------------
-#define FW_VERSION        "motion-6c"
+#define FW_VERSION        "motion-7"
+#define FW_BOARD          "esp32cam-aithinker"   // wireless updates are accepted only for the same board type
 #define AP_SSID           "ESP32CAM-Setup"
 
 // Defaults. The Pi page (Camera settings) can change them later; the board remembers those changes.
@@ -417,6 +426,7 @@ static portMUX_TYPE      g_mux = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t g_new_frame;         // wakes the stream when a frame is ready
 static volatile uint32_t g_demand_ms = 0;     // last time somebody wanted frames
 static volatile bool     g_streaming = false;
+static volatile bool     g_updating = false;      // a wireless update is being received: camera and stream are off
 static volatile uint32_t g_restart_at = 0;    // millis() deadline, 0 = none
 
 static uint8_t*          g_part = NULL;       // lower part of the picture, encoded on core 0
@@ -759,6 +769,27 @@ static size_t encode_frame(const uint8_t* yuv, uint8_t* out, size_t cap) {
   return total;
 }
 
+// ======================= pause for a wireless update =======================
+static volatile int g_parked = 0;                    // tasks that have stopped
+static portMUX_TYPE g_park_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void park_for_update() {                      // the tasks call this between two pictures
+  if (!g_updating) return;
+  portENTER_CRITICAL(&g_park_mux); g_parked = g_parked + 1; portEXIT_CRITICAL(&g_park_mux);
+  vTaskSuspend(NULL);                                // for good: the board restarts after an update
+}
+
+// Writing the flash stops both cores for moments, so the camera must be off by then.
+static void stop_for_update() {
+  const int tasks = g_raw ? 2 : 3;                   // camera and report, plus motion with JPEG cameras
+  g_updating = true;
+  for (int i = 0; i < 800 && (g_streaming || g_parked < tasks); i++) vTaskDelay(pdMS_TO_TICKS(10));
+  if (g_parked >= tasks) esp_camera_deinit();
+  Serial.printf("camera stopped for the update, free memory %u\n", (unsigned)ESP.getFreeHeap());
+}
+
+static bool camera_works() { return g_capture_n >= 20; }
+
 // ======================= motion result + report to the Pi =======================
 static void motion_feed(const uint8_t* grid) {
   static int streak = 0; static uint32_t last_ms = 0;
@@ -811,6 +842,7 @@ static bool post_motion(bool moving) {
 static void report_task(void*) {                     // tells the Pi: once a second while moving, once at the end
   bool told = false; uint32_t next = 0;
   for (;;) {
+    park_for_update();
     vTaskDelay(pdMS_TO_TICKS(100));
     bool m = g_motion && g_ai_on;
     if ((!m && !told) || (int32_t)(millis() - next) < 0) continue;
@@ -827,6 +859,7 @@ static void motion_jpeg_task(void*) {
   static uint8_t grid[GN];
   uint32_t seq = 0;
   for (;;) {
+    park_for_update();
     vTaskDelay(pdMS_TO_TICKS(1000 / MOTION_CHECKS_PER_S));
     if (!rgb) continue;
     if (!g_ai_on) vTaskDelay(pdMS_TO_TICKS(1000));   // still watch the light for night mode
@@ -859,6 +892,7 @@ static void camera_task(void*) {
   static uint8_t grid[GN];
   int fails = 0; uint32_t last = millis(), next_motion = 0;
   for (;;) {
+    park_for_update();
     // Nobody watching: 2 pictures a second are enough for motion and snapshots, and the board stays cool.
     const bool busy = g_streaming || millis() - g_demand_ms < 3000;
     const uint32_t every = busy ? 1000 / g_set.fps : 500, since = millis() - last;
@@ -987,7 +1021,7 @@ static bool send_all(int fd, const uint8_t* p, size_t n) {
 
 static esp_err_t stream_handler(httpd_req_t* req) {
   if (!from_pi(req)) return send_to_pi_page(req);
-  if (g_streaming) {  // only one consumer allowed
+  if (g_streaming || g_updating) {  // only one consumer allowed
     httpd_resp_set_status(req, "503 Service Unavailable");
     return httpd_resp_send(req, "busy: one client only", HTTPD_RESP_USE_STRLEN);
   }
@@ -1001,7 +1035,7 @@ static esp_err_t stream_handler(httpd_req_t* req) {
   Serial.println("stream: client connected");
 
   uint32_t seq = 0; int empty = 0;
-  while (ok) {
+  while (ok && !g_updating) {
     if (packets != g_set.packets) packets = set_send_packets(fd, packets, g_set.packets);
     g_packets = packets;
     int k = slot_take(seq);
@@ -1114,7 +1148,7 @@ static esp_err_t info_handler(httpd_req_t* req) {
 
 static String status_json() {
   String j; j.reserve(900);
-  j = "{\"id\":\"" + g_host + "\",\"fw\":\"" FW_VERSION "\",\"sensor\":\"" + g_sensor + "\",\"camera_makes_jpeg\":" + (g_raw ? "false" : "true") +
+  j = "{\"id\":\"" + g_host + "\",\"fw\":\"" FW_VERSION "\",\"board\":\"" FW_BOARD "\",\"sensor\":\"" + g_sensor + "\",\"camera_makes_jpeg\":" + (g_raw ? "false" : "true") +
       ",\"width\":" + g_w + ",\"height\":" + g_h + ",\"fps_camera\":" + String(g_fps_cam, 1) + ",\"fps_sent\":" + String(g_fps_sent, 1) +
       ",\"jpeg_kb\":" + String(g_last_len / 1024.0f, 1) + ",\"encode_ms\":" + String(g_encode_us / 1000.0f, 1) +
       ",\"zoom\":" + g_zoom + ",\"send_packets\":" + g_packets + ",\"night\":" + (g_night ? "true" : "false") + ",\"gain\":" + g_gain + ",\"gain_limit\":" + g_day_ceiling +
@@ -1199,6 +1233,7 @@ static void start_control_server() {
   cfg.ctrl_port = 32770;
   cfg.stack_size = 6144;
   cfg.max_open_sockets = 3;
+  cfg.max_uri_handlers = 12;
   cfg.lru_purge_enable = true;
   cfg.uri_match_fn = httpd_uri_match_wildcard;
   static const httpd_uri_t uris[] = {
@@ -1211,6 +1246,7 @@ static void start_control_server() {
     {"/*",        HTTP_GET, landing_handler,  NULL}};     // must be last
   httpd_handle_t h = NULL;
   if (httpd_start(&h, &cfg) != ESP_OK) { Serial.println("httpd_start (control) failed"); ESP.restart(); }
+  wu_register(h);                                       // before the "/*" entry
   for (const httpd_uri_t& u : uris) httpd_register_uri_handler(h, &u);
 }
 
@@ -1624,15 +1660,27 @@ static void print_status() {
 }
 
 //==CLEAN-BEGIN==
-// Erases everything the board remembers (Wi-Fi, pairing, settings) once after each upload.
-// How it notices an upload: uploading always rewrites the small "otadata" area of the flash, which nothing else here
-// uses. A note left at its end survives restarts and power cuts but not an upload. The note also names the
+// True when the running system came over Wi-Fi. Each wireless update raises a counter in "otadata"; an upload by USB
+// always sets it back to 1. It stays raised when the board went back to the old version.
+static bool updated_by_wifi(const esp_partition_t* part) {
+  for (int i = 0; i < 2; i++) {
+    esp_ota_select_entry_t e;
+    if (esp_partition_read(part, i * 4096, &e, sizeof(e)) != ESP_OK || e.ota_seq == 0xFFFFFFFF) continue;
+    if (e.ota_seq > 1 && e.crc == crc32_le(0xFFFFFFFF, (const uint8_t*)&e.ota_seq, 4)) return true;
+  }
+  return false;
+}
+
+// Erases everything the board remembers (Wi-Fi, pairing, settings) once after each upload by USB.
+// How it notices an upload: uploading always rewrites the small "otadata" area of the flash, which only wireless
+// updates use besides. A note left at its end survives restarts and power cuts but not an upload. The note also names the
 // firmware, for tools that write only the program itself.
 struct UploadNote { uint32_t magic; uint8_t app[24]; uint32_t cleaned; };
 
 static void clean_after_upload() {
   const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, NULL);
   if (!part) { Serial.println("no otadata area: old settings are kept after an upload"); return; }
+  if (updated_by_wifi(part)) return;
   const size_t sector = part->size - 4096, at = part->size - 256, first = offsetof(UploadNote, cleaned);
   UploadNote want, have;
   want.magic = 0x544F4E55;
@@ -1661,13 +1709,20 @@ static void clean_after_upload() {
 }
 //==CLEAN-END==
 
+// Keeps the Arduino core from accepting a new version at once: wu_poll() decides after it has proved itself.
+extern "C" bool verifyRollbackLater() { return true; }
+static const char FW_FILE_TAG[] = WU_FILE_TAG(FW_BOARD, FW_VERSION);     // the Pi looks for this text in the .bin file
+
 void setup() {
   pinMode(FLASH_LED_GPIO, OUTPUT);
   digitalWrite(FLASH_LED_GPIO, LOW);      // bright white LED off
   Serial.begin(115200);
   make_host();
   Serial.printf("\nESP32-CAM firmware %s, camera id: %s\n", FW_VERSION, g_host.c_str());
+  Serial.println(FW_FILE_TAG);
   clean_after_upload();
+  static const WirelessUpdate update = {FW_BOARD, FW_VERSION, g_host.c_str(), from_pi, stop_for_update, camera_works};
+  wu_begin(update);
   if (!psramFound()) {
     Serial.println("NO PSRAM found. This sketch needs it: choose the board \"AI Thinker ESP32-CAM\" in Tools > Board.");
     delay(15000);
@@ -1714,7 +1769,7 @@ void loop() {
     const int next = g_zoom < 150 ? 150 : g_zoom < 200 ? 200 : 100;
     if (!set_zoom(next > zoom_max(g_w, g_h) ? 100 : next, 50, 50)) Serial.println("zoom needs an OV3660 camera");
   }
-  if (g_restart_at && (int32_t)(millis() - g_restart_at) > 0) ESP.restart();
+  if (!g_updating && g_restart_at && (int32_t)(millis() - g_restart_at) > 0) ESP.restart();
 
   if (g_portal) {
     g_dns.processNextRequest();
@@ -1724,6 +1779,8 @@ void loop() {
     delay(5);
     return;
   }
+  if (g_updating) { delay(50); return; }       // the update itself restarts the board
+  wu_poll();
 
   static uint32_t down_since = 0, last = 0, cam0 = 0, sent0 = 0;
   uint32_t now = millis();
@@ -1742,6 +1799,6 @@ void loop() {
     cam0 = cam; sent0 = sent; last = now;
     print_status();
   } else if (c == 'i') print_status();
-  if (now > REBOOT_EVERY_MS) ESP.restart();
+  if (now > REBOOT_EVERY_MS && !g_updating) ESP.restart();
   delay(50);
 }
