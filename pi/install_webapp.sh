@@ -13,11 +13,25 @@ port() { grep '^STREAM_PORT=' "$CONF/$1.env" | cut -d= -f2 | tr -d '\r'; }
 online() { curl -s -m 10 "http://127.0.0.1:$(port "$1")/health" | python3 -c 'import json,sys
 a=json.load(sys.stdin).get("last_frame_age_s"); sys.exit(not (a is not None and a<10))' 2>/dev/null; }
 
+PAGE="webapp.py fw_update.py setup_camera.py web firmware"      # what the page needs besides the recorder's files
+
+# Puts the recorder, the settings files and the page back. A backup from before the first install has no page: then the page is switched off.
 undo() {
+  local f changed=0
+  [ -f "$1/cam_nvr.py" ] && [ -d "$1/conf" ] || { echo "$1 is not a backup"; return 1; }
   echo "restoring $1"
-  cp -a "$1/cam_nvr.py" "$OPT/"; cp -a "$1"/conf/* "$CONF/"
-  for i in $(instances); do systemctl restart "esp32cam-nvr@$i"; done
-  systemctl disable --now esp32cam-web.service 2>/dev/null || true
+  for f in cam_nvr.py view.py; do [ ! -f "$1/$f" ] || cmp -s "$1/$f" "$OPT/$f" || changed=1; done
+  for f in "$1"/conf/*.env; do cmp -s "$f" "$CONF/$(basename "$f")" || changed=1; done
+  cp -a "$1/cam_nvr.py" "$OPT/"; cp -a "$1"/conf/* "$CONF/"; [ ! -f "$1/view.py" ] || cp -a "$1/view.py" "$OPT/"
+  if [ "$changed" = 1 ]; then for i in $(instances); do systemctl restart "esp32cam-nvr@$i"; done; else echo "recorder unchanged, not restarted"; fi
+  if [ -f "$1/webapp.py" ]; then
+    for f in $PAGE; do [ ! -e "$1/$f" ] || cp -a "$1/$f" "$OPT/"; done
+    systemctl enable esp32cam-web.service; systemctl restart esp32cam-web.service
+    echo "the page is back to the version in the backup"
+  else
+    systemctl disable --now esp32cam-web.service 2>/dev/null || true
+    echo "this backup has no page, so the page is switched off"
+  fi
 }
 if [ "${1:-}" = "--undo" ]; then undo "${2:?backup folder}"; exit; fi
 
@@ -34,6 +48,7 @@ PY
 
 B="$OPT/backup-web-$(date +%Y%m%d-%H%M%S)"; mkdir -p "$B/conf"
 cp -a "$OPT/cam_nvr.py" "$B/"; cp -a "$CONF"/*.env "$CONF"/cameras.json "$B/conf/"
+for f in view.py $PAGE; do [ ! -e "$OPT/$f" ] || cp -a "$OPT/$f" "$B/"; done
 echo "backup: $B"
 was=(); for i in $(instances); do online "$i" && was+=("$i"); done
 echo "online before: ${was[*]:-none}"
