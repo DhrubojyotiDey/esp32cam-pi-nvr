@@ -6,7 +6,7 @@ const ICONS = {
   bell: "M6 9a6 6 0 0 1 12 0c0 6 2 7 2 8H4c0-1 2-2 2-8M10 20a2 2 0 0 0 4 0", moon: "M20 14A8 8 0 1 1 10 4a6.5 6.5 0 0 0 10 10z",
   sun: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19",
   gear: "M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4", back: "M19 12H5M11 6l-6 6 6 6", expand: "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5",
-  close: "M6 6l12 12M18 6L6 18", photo: "M4 8h3l2-3h6l2 3h3v11H4zM12 10a3 3 0 1 0 0 6 3 3 0 0 0 0-6", mirror: "M12 3v18M9 7L3 17h6zM15 7l6 10h-6z",
+  plus: "M12 5v14M5 12h14", close: "M6 6l12 12M18 6L6 18", photo: "M4 8h3l2-3h6l2 3h3v11H4zM12 10a3 3 0 1 0 0 6 3 3 0 0 0 0-6", mirror: "M12 3v18M9 7L3 17h6zM15 7l6 10h-6z",
   rotate: "M20 12a8 8 0 1 1-3-6.2M20 3v4h-4", film: "M4 5h16v14H4zM8 5v14M16 5v14M4 12h16", left: "M15 5l-7 7 7 7", right: "M9 5l7 7-7 7", box: "M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4M9 9h6v6H9z" };
 const icon = n => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[n]}"/></svg>`;
 const drawIcons = r => $$("i[data-i]", r).forEach(e => e.innerHTML = icon(e.dataset.i));
@@ -305,8 +305,8 @@ function drawFirmware() {
     + (fwPass ? `<div class="btns" style="margin-top:14px"><label class="btn main">${esc(fwBusy || "Add a .bin file")}<input type="file" id="fw-file" accept=".bin" class="hidden-file" ${lock}></label></div>` : "")
     + `<p class="hint">Cameras update one at a time and are offline for about a minute. If a new version doesn't work, the camera goes back to its old one.</p>`;
 }
-async function fwPost(path, body, raw) {
-  const r = await fetch("/api/v1/firmware" + path, { method: "POST", headers: { "Content-Type": raw ? "application/octet-stream" : "application/json", "X-Firmware-Password": fwPass }, body: raw ? body : JSON.stringify(body) });
+async function fwPost(path, body, raw, base = "/api/v1/firmware") {
+  const r = await fetch(base + path, { method: "POST", headers: { "Content-Type": raw ? "application/octet-stream" : "application/json", "X-Firmware-Password": fwPass }, body: raw ? body : JSON.stringify(body) });
   const x = await r.json().catch(() => ({}));
   if (r.status === 401 || r.status === 403) fwPass = "";
   if (!r.ok) throw Error(x.error || `the Pi answered ${r.status}`);
@@ -331,6 +331,100 @@ $("#sheet").addEventListener("click", async e => {
   b.disabled = true;
   try { await (b.dataset.del ? fwPost("/files/delete", { file: b.dataset.del }) : fwPost("/update", { file: b.dataset.file, cameras: b.dataset.up === "all" ? "all" : [b.dataset.up] })) } catch (x) { toast(x.message) }
   loadFirmware();
+});
+
+// ---------- set up a new camera (setup_camera.py on the Pi) ----------
+// The board runs a small starter firmware and tells what hardware it has. Steps: 0 find, 1 hardware, 2 name and picture, 3 check and install.
+let su = null, suStep = 0, suId = "", suPick = {}, suBusy = "", suError = "", suTimer;
+const suOpen = () => $("#sheet").open && $("#su"), suBoard = () => su?.boards.find(b => b.id === suId);
+const suPost = (path, body) => fwPost(path, body, false, "/api/v1/setup");
+const options = (list, value) => list.map(o => `<option value="${esc(o.value)}" ${String(o.value) === String(value) ? "selected" : ""}>${esc(o.label)}${o.tried === false ? " (not tested yet)" : ""}</option>`).join("");
+const seg = (k, list) => `<div class="seg">${list.map(([v, t]) => `<button data-su="${k}" data-v="${v}" aria-pressed="${String(suPick[k]) === String(v)}">${t}</button>`).join("")}</div>`;
+const DETAIL = [{ value: 10, label: "Best" }, { value: 15, label: "High" }, { value: 25, label: "Medium" }, { value: 40, label: "Low, smoothest on weak Wi-Fi" }];
+function setupSheet() { suStep = 0; suId = suError = ""; sheet("Set up new camera", `<div id="su"></div>`); drawSetup(); findBoards() }
+async function suRun(text, job) {
+  suBusy = text; suError = ""; drawSetup();
+  try { await job() } catch (e) { suError = e.message }
+  suBusy = ""; if (suOpen()) drawSetup();
+}
+const findBoards = () => suRun("Looking for new boards. This takes about 10 seconds.", async () => { su = await suPost("/scan", {}) });
+function pickBoard(id) {
+  suId = id; const b = suBoard(); suStep = 1; suError = "";
+  suPick = { wiring: b.wiring.value, firmware: b.firmware.value, name: cam(id)?.name || "", rotate: 0, mirror: false, flip: false, night: "auto", framesize: "XGA", quality: 10 };
+}
+const suImage = b => /^(\/|data:image\/)/.test(b.camera.picture || "") ? `<div class="su-pic"><img alt="Test picture from the new camera" src="${esc(b.camera.picture)}" style="transform:${suStep > 1 ? `scale(${suPick.mirror ? -1 : 1},${suPick.flip ? -1 : 1}) rotate(${suPick.rotate}deg)${suPick.rotate % 180 ? " scale(.75)" : ""}` : "none"}"></div>` : "";
+function drawSetup() {
+  const box = $("#su"); if (!box) return; const b = suBoard(), wait = suBusy ? "disabled" : "";
+  const note = (suBusy ? `<p class="soft" role="status">${esc(suBusy)}</p>` : "") + (suError ? `<p class="err" role="alert">${esc(suError)}</p>` : "");
+  const nav = (next, ok = true) => `<div class="btns su-nav"><button class="btn" data-su-go="${suStep - 1}" ${wait}>Back</button><button class="btn main" data-su-go="${suStep + 1}" ${wait || (ok ? "" : "disabled")}>${next}</button></div>`;
+  const head = suStep ? `<p class="su-step">Step ${suStep} of 3</p>` : "";
+  if (suStep === 4) return drawSetupJob(box);
+  if (!suStep || !b) {
+    suStep = 0;
+    box.innerHTML = `${note}${su?.boards.map(x => `<button class="fwcam su-board" data-board="${esc(x.id)}" ${wait}><div><strong>${esc(cam(x.id)?.name || x.id)}</strong><span class="soft">${esc([x.facts[0]?.value, x.camera.sensor, x.address].filter(Boolean).join(" · "))}</span></div><i>${icon("right")}</i></button>`).join("") || ""}
+      ${su && !su.boards.length && !suBusy ? `<p>No new board found.</p>` : ""}
+      <h3>How to connect a new board</h3><ol class="su-list"><li>Put the starter firmware on it once by USB.</li><li>Join its Wi-Fi network <strong>ESP32CAM-Setup</strong> with your phone and choose your home Wi-Fi.</li><li>Come back here and search again.</li></ol>
+      <div class="btns"><button class="btn" data-su-scan ${wait}>Search again</button></div>`;
+  } else if (suStep === 1) {
+    box.innerHTML = `${head}<h3>Check the hardware</h3>${suImage(b)}${b.camera.problem ? `<p class="err">${esc(b.camera.problem)}</p>` : ""}${b.problem ? `<p class="err">${esc(b.problem)}</p>` : ""}
+      <dl class="kv">${b.facts.map(f => `<dt>${esc(f.label)}</dt><dd>${esc(f.value)}</dd>`).join("")}</dl>
+      <div class="field"><label class="lab" for="su-w">Board wiring</label><select id="su-w" data-su-sel="wiring" ${wait}>${options(b.wiring.choices, suPick.wiring)}</select><p class="hint">Choosing another one takes a new test picture.</p></div>
+      <div class="field"><label class="lab" for="su-f">Firmware</label><select id="su-f" data-su-sel="firmware" ${wait}>${options(b.firmware.choices, suPick.firmware)}</select></div>${note}${nav("Next", b.ready)}`;
+  } else if (suStep === 2) {
+    box.innerHTML = `${head}<h3>Name and picture</h3>${suImage(b)}
+      <div class="field"><label class="lab" for="su-n">Camera name</label><input type="text" id="su-n" maxlength="40" value="${esc(suPick.name)}" placeholder="For example Front door"></div>
+      <div class="field"><div class="lab">Rotate</div>${seg("rotate", [0, 90, 180, 270].map(d => [d, d + "°"]))}</div>
+      <button class="sw" role="switch" data-su="mirror" aria-checked="${suPick.mirror}"><span>Mirror<small>Swap left and right</small></span></button><button class="sw" role="switch" data-su="flip" aria-checked="${suPick.flip}"><span>Flip<small>Swap top and bottom</small></span></button>
+      <div class="field"><div class="lab">Night mode</div>${seg("night", [["off", "Off"], ["auto", "Auto"], ["on", "On"]])}</div>
+      <div class="field"><label class="lab" for="su-r">Resolution</label><select id="su-r" data-su-sel="framesize">${options([["VGA", "640 × 480"], ["SVGA", "800 × 600"], ["XGA", "1024 × 768 (recommended)"], ["HD", "1280 × 720"], ["SXGA", "1280 × 1024"], ["UXGA", "1600 × 1200"]].map(([value, label]) => ({ value, label })), suPick.framesize)}</select></div>
+      <div class="field"><label class="lab" for="su-q">Picture detail</label><select id="su-q" data-su-sel="quality">${options(DETAIL, suPick.quality)}</select><p class="hint">You can change all of this later.</p></div>${note}${nav("Next")}`;
+  } else {
+    const of = (l, v) => l.find(o => String(o.value) === String(v))?.label || "–";
+    box.innerHTML = `${head}<h3>Install the firmware</h3><dl class="kv">${[["Name", suPick.name.trim() || b.id], ["Board wiring", of(b.wiring.choices, suPick.wiring)], ["Camera module", b.camera.sensor || "Unknown"], ["Firmware", of(b.firmware.choices, suPick.firmware)],
+        ["Position", [suPick.rotate ? suPick.rotate + "°" : "", suPick.mirror && "mirrored", suPick.flip && "flipped"].filter(Boolean).join(", ") || "As it is"], ["Night mode", suPick.night[0].toUpperCase() + suPick.night.slice(1)], ["Picture", `${suPick.framesize}, ${of(DETAIL, suPick.quality).split(",")[0].toLowerCase()} detail`]].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
+      ${fwPass ? "" : `<div class="field"><label class="lab" for="su-pw">${su.password_set ? "Firmware password" : "Choose a firmware password"}</label><input type="password" id="su-pw" autocomplete="${su.password_set ? "current" : "new"}-password"><p class="hint">${su.password_set ? "The one you chose for camera firmware." : "It protects your cameras from firmware changes by others on your network. Don't use your Wi-Fi password."}</p></div>`}
+      <p class="hint">Keep the board powered. It takes about a minute and restarts by itself.</p>${note}${nav("Update firmware")}`;
+  }
+}
+function drawSetupJob(box) {
+  const j = su?.job?.cameras[suId], run = su?.job?.state === "running";
+  const text = j ? [STATES[j.state] + (j.percent != null && j.state === "sending" ? ` ${j.percent} %` : ""), j.text].filter(Boolean).join(". ") : "Starting";
+  box.innerHTML = `<h3>${esc(suPick.name.trim() || suId)}</h3><p role="status" class="${j?.state === "failed" ? "err" : ""}">${esc(text)}</p><progress max="100" ${!j || j.state === "restarting" || j.state === "checking" ? "" : `value="${j.state === "done" ? 100 : j.percent || 0}"`} ${j?.state === "failed" ? "hidden" : ""}></progress>
+    ${j?.state === "done" ? `<p>The camera is ready. It appears on the home page within about 3 minutes.</p>` : ""}${suError ? `<p class="err">${esc(suError)}</p>` : ""}
+    ${!run && j ? `<div class="btns su-nav">${j.state === "done" ? `<button class="btn main" data-close>Done</button>` : `<button class="btn" data-su-scan>Search again</button>`}</div>` : ""}`;
+}
+async function watchSetup() {
+  clearTimeout(suTimer); if (!suOpen() || suStep !== 4) return;
+  try { su = await api("/api/v1/setup"); suError = "" } catch (e) { suError = e.message }
+  drawSetup(); if (su?.job?.state === "running" || suError) suTimer = setTimeout(watchSetup, 1000);
+}
+async function suGo(n) {
+  if (n < 4) { suStep = n; suError = ""; drawSetup(); $("#sheet").scrollTop = 0; return }
+  const pw = $("#su-pw")?.value.trim();
+  if (!fwPass && !pw) return $("#su-pw").focus();
+  if (pw && /[^ -~]/.test(pw)) { suError = "Use only plain letters, digits and symbols in the password"; return drawSetup() }
+  let ok = false;
+  await suRun("Starting…", async () => {
+    if (!fwPass) { if (!su.password_set) { await fwPost("/password", { password: pw }); su.password_set = true } fwPass = pw }
+    const { wiring, firmware, name, ...settings } = suPick;
+    await suPost(`/${suId}/install`, { wiring, firmware, name: name.trim(), settings }); ok = true;
+  });
+  if (ok) { suStep = 4; su.job = null; drawSetup(); watchSetup() }
+}
+$("#btn-add").onclick = setupSheet;
+$("#sheet").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b || !$("#su")) return; const d = b.dataset;
+  if (d.board) { pickBoard(d.board); drawSetup() }
+  else if (d.suScan !== undefined) { suStep = 0; findBoards() }
+  else if (d.suGo) suGo(+d.suGo);
+  else if (d.su) { suPick[d.su] = d.v === undefined ? !suPick[d.su] : d.su === "rotate" ? +d.v : d.v; const top = $("#sheet").scrollTop; drawSetup(); $("#sheet").scrollTop = top; $(`[data-su="${d.su}"]${d.v === undefined ? "" : `[data-v="${d.v}"]`}`).focus({ preventScroll: true }) }
+});
+$("#sheet").addEventListener("input", e => { if (e.target.id === "su-n") suPick.name = e.target.value });
+$("#sheet").addEventListener("change", e => {
+  const k = e.target.dataset.suSel; if (!k) return;
+  const list = k === "wiring" || k === "firmware" ? suBoard()[k].choices : null, v = list ? list.find(o => String(o.value) === e.target.value).value : k === "quality" ? +e.target.value : e.target.value;
+  suPick[k] = v;
+  if (k === "wiring") suRun("Taking a test picture with this wiring. This can take 20 seconds.", async () => { const r = await suPost(`/${suId}/test`, { wiring: v }), n = r.board || r; su.boards = su.boards.map(x => x.id === suId ? n : x) });
 });
 
 // ---------- alerts and new cameras (from the hub) ----------

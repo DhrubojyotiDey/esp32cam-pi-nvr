@@ -41,6 +41,8 @@ restart=0
 cmp -s "$HERE/cam_nvr.py" "$OPT/cam_nvr.py" && cmp -s "$HERE/view.py" "$OPT/view.py" || restart=1
 
 install -m 644 "$HERE/view.py" "$HERE/fw_update.py" "$HERE/webapp.py" "$HERE/cam_nvr.py" "$OPT/"
+[ ! -f "$HERE/setup_camera.py" ] || install -m 644 "$HERE/setup_camera.py" "$OPT/"
+if ls "$HERE"/firmware/*.bin >/dev/null 2>&1; then install -d "$OPT/firmware"; install -m 644 "$HERE"/firmware/*.bin "$OPT/firmware/"; fi
 install -d "$OPT/web"; install -m 644 "$HERE"/web/* "$OPT/web/"
 install -d -o pi -g pi "$STATE" "$STATE/view" "$STATE/firmware"
 # The Pi's own object detector took about two of the four cores on the MaixDuino picture.

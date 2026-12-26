@@ -123,6 +123,10 @@ dialog h2{font-size:20px}
 .fwcam{display:flex;justify-content:space-between;align-items:center;gap:14px;padding:12px 0;border-bottom:1px solid var(--line)}
 .fwcam>div{min-width:0;flex:1}.fwcam span{display:block;font-size:13px}.fwcam .btn{flex:none}
 .fwcam progress{width:100%;height:8px;margin-top:6px;accent-color:var(--accent)}
+.su-board{width:100%;text-align:left}.su-board i{color:var(--soft)}.su-list{margin:8px 0 16px;padding-left:22px}.su-list li{margin-bottom:6px}
+#su h3{font-size:16px;margin:16px 0 10px}#su .kv{margin-bottom:18px}#su progress{width:100%;height:8px;margin:14px 0;accent-color:var(--accent)}
+.su-step{color:var(--soft);font-size:13px}.su-nav{justify-content:space-between;margin-top:18px}
+.su-pic{aspect-ratio:4/3;border-radius:18px;overflow:hidden;background:#0b0d12;margin-bottom:16px}.su-pic img{width:100%;height:100%;object-fit:contain;display:block}
 .btn:disabled{opacity:.5;cursor:default}
 .hidden-file{position:absolute;width:1px;height:1px;opacity:0}.btn:focus-within{outline:3px solid var(--accent);outline-offset:3px}
 #fw h3{font-size:16px;margin:20px 0 4px}

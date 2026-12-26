@@ -41,7 +41,7 @@
 #include "camera_module.h"
 
 #define FW_BOARD   "esp32s3cam-n16r8"   // wireless updates are accepted only for the same board type
-#define FW_VERSION "s3-1.3"
+#define FW_VERSION "s3-1.4"
 
 static const char *TAG = "bench";
 
@@ -236,10 +236,26 @@ static bool cam_start(void)
         const bool raw = t ? !g_raw : g_raw;
         if ((ok = cam_try(*g_board, raw))) g_raw = raw;
     }
+    // The wiring that worked last time, or the one chosen while setting up the camera, comes first.
+    char known[40] = "";
+    nvs_handle_t nh;
+    if (!g_board && nvs_open("board", NVS_READONLY, &nh) == ESP_OK) {
+        size_t l = sizeof known;
+        if (nvs_get_str(nh, "name", known, &l) != ESP_OK) known[0] = 0;
+        nvs_close(nh);
+    }
+    const bool searched = !g_board;
+    for (int i = 0; i < n && !g_board; i++)
+        for (int raw = 0; raw < 2 && !g_board && !strcmp(known, boards[i].name); raw++)
+            if (cam_try(boards[i], raw)) { g_board = &boards[i]; g_raw = raw; ok = true; }
     for (int i = 0; i < n && !g_board; i++)
         for (int raw = 0; raw < 2 && !g_board; raw++)
             if (cam_try(boards[i], raw)) { g_board = &boards[i]; g_raw = raw; ok = true; }
     if (!ok) { ESP_LOGE(TAG, "no camera found"); return false; }
+    if (searched && strcmp(known, g_board->name) && nvs_open("board", NVS_READWRITE, &nh) == ESP_OK) {
+        nvs_set_str(nh, "name", g_board->name);
+        nvs_commit(nh); nvs_close(nh);
+    }
     sensor_t *s = esp_camera_sensor_get();
     camera_sensor_info_t *info = esp_camera_sensor_get_info(&s->id);
     g_sensor = info ? info->name : "unknown";
