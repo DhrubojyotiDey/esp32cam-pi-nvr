@@ -48,6 +48,19 @@ class T(unittest.TestCase):
             self.assertTrue(wait_for(lambda: os.path.exists(os.path.join(tmp, "cam1", "events.jsonl"))))
             self.assertTrue(os.listdir(os.path.join(tmp, "cam1", "doorbell")))
 
+    def test_alerts_survive_a_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, _ = make(tmp, "CONFIRM_FRAMES=1\n")
+            d.observe("cam1", P(0.9), b"\xff\xd8x")
+            log = os.path.join(tmp, "cam1", "events.jsonl")
+            self.assertTrue(wait_for(lambda: os.path.exists(log) and os.path.getsize(log)))
+            with open(log, "a") as f: f.write('{"t": "2026-12-27T10:00:00", "event": "motion_start"}\n{"event": "doorbell_alert", "t"\n')
+            again, _ = make(tmp, "CONFIRM_FRAMES=1\n")
+            self.assertEqual(again.recent(), d.recent())
+            self.assertIsNotNone(again.photo_path("cam1", again.recent()[0]["photo"]))
+            again.observe("cam1", P(0.8), b"\xff\xd8x")
+            self.assertTrue(wait_for(lambda: [a["id"] for a in again.recent()] == [1, 2]))
+
     def test_attach_photo_opt_in(self):
         with tempfile.TemporaryDirectory() as tmp:
             d, sent = make(tmp, "CONFIRM_FRAMES=1\nNTFY_URL=http://x/t\nATTACH_PHOTO=1\nLIVE_URL=http://pi.lan:8091/\n")
