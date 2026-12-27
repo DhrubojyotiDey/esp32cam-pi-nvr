@@ -368,6 +368,9 @@ def camera_json(cid, w):
     board = BOARD.get(cid, {})
     values = {**DEFAULT_VALUES, **{k: board[k] for k in ("framesize", "quality", "fps") if k in board}, **rec["values"]}
     ctl = controls(rec)
+    if board.get("sensor") == "OV2640":            # the firmware can't tell from this module how dark it is, so automatic night never starts
+        ctl["night"]["auto"] = False
+        values["night"] = "off" if values.get("night") == "auto" else values.get("night")
     return {"id": cid, "name": rec.get("name") or w["name"], "board": board.get("board") or w["board"], "push": w["push"],
             "sensor": board.get("sensor") or ("GC0328" if w["push"] else ""),
             "updating": fw_update.updating(cid), "online": is_online(h), "recording": bool(h.get("recording")) and is_online(h), "motion": bool(h.get("motion")),
