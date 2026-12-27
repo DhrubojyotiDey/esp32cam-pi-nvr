@@ -29,9 +29,20 @@ Options: `X264_PRESET=ultrafast`, `ENCODER=h264_v4l2m2m` (hardware encoder, bitr
 | `PERSON_CONF` | 0.45 | How sure the Pi's detector must be for that |
 | `DETECT_WIDTH`, `MOTION_SENS`, `MOTION_MIN_AREA_PCT`, `MOTION_HOLD`, `SNAPSHOT_EVERY` | 320, 32, 0.15, 3, 30 | Motion detection |
 | `WATCHDOG_SECONDS` | 90 | Restart a stalled stream |
-| `RETENTION_DAYS`, `SNAPSHOT_RETENTION_DAYS`, `MIN_FREE_GB` | 60, 30, 50 | Cleanup |
+| `RETENTION_DAYS`, `SNAPSHOT_RETENTION_DAYS`, `MIN_FREE_GB` | 60, 30, 50 | Clean-up, see below |
 
 Discovery (`cam_discover.py`) variables: `STORAGE_ROOT`, `RUN_USER`, `FIRST_PORT` (8082), `INFO_PORT` (80), `DRY_RUN=1` to print without writing.
+
+## Nightly clean-up
+`esp32cam-merge.timer` runs `merge_all.sh` at 00:30. For each camera it joins yesterday's segments into `daily/<day>.mkv` and
+**deletes those segments**, then deletes daily files, unmerged segments and `segments/bad` older than `RETENTION_DAYS`,
+snapshots older than `SNAPSHOT_RETENTION_DAYS`, and the oldest daily files while less than `MIN_FREE_GB` is free.
+A day with more than one picture size (the camera was turned) stays in segments.
+
+- What it would do, changing nothing: `/opt/esp32cam-nvr/merge_all.sh --list`.
+- It fails with `status=217/USER` when the unit was copied by hand and still contains `__USER__`. `sudo pi/install_cleanup.sh`
+  repairs it so that it only lists; `sudo pi/install_cleanup.sh --delete` lets it delete.
+- On the owner's Pi it has never run (it fails that way) and is left like that: the owner decides on deletion (2026-12-27).
 
 ## Live-view endpoints
 `/` page, `/stream` annotated MJPEG, `/snapshot.jpg`, `/health` JSON, `/small.jpg?w=320&h=240&q=60` clean resized frame.
@@ -49,6 +60,7 @@ Discovery (`cam_discover.py`) variables: `STORAGE_ROOT`, `RUN_USER`, `FIRST_PORT
 
 - `pi/webapp.py` serves `pi/web/` and keeps one set of wanted settings per camera in `/var/lib/esp32cam-nvr/webapp.json`. A setting goes to the board when the board's `GET /settings` lists it, and to the recorder's `POST /view` otherwise. It is sent again when a camera returns after a restart or upload.
 - `pi/wifi_networks.py` reads the signal strength and changes the Wi-Fi of a camera, see [wifi-networks.md](wifi-networks.md). `pi/camera_address.py` remembers where each camera was found; the recorders use it too, so a camera with a new address keeps recording.
+- `pi/outages.py` tells in the notifications (the bell) when a camera has sent no pictures for 2 minutes, and when it is back: one entry per outage, none while its firmware is updated. The entries are in `outages.json` beside `webapp.json`.
 - `pi/view.py` does the Pi's share: mirror, rotate, colour, sharpness and night. Recordings, motion and detection boxes all use the changed picture.
 - Install or update: `sudo ./install_webapp.sh`. It makes a backup, checks that the cameras come back and undoes itself if they don't.
 - A day with more than one picture size (a camera was turned) is not merged into one daily file.
