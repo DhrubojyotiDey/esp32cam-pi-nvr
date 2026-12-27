@@ -386,9 +386,10 @@ function drawSetup() {
     const last = su?.job?.state !== "running" && Date.now() / 1000 - su?.job?.finished < 3600 ? Object.entries(su.job.cameras).filter(([, j]) => j.state === "failed") : [];
     box.innerHTML = `${note}${last.map(([id, j]) => `<p class="err">${esc(cam(id)?.name || j.name || id)}: ${esc(stateText(j))}</p>`).join("")}${su?.boards.map(x => `<button class="fwcam su-board" data-board="${esc(x.id)}" ${wait}><div><strong>${esc(cam(x.id)?.name || x.id)}</strong><span class="soft">${esc([x.facts[0]?.value, x.camera.sensor, x.address].filter(Boolean).join(" · "))}</span></div><i>${icon("right")}</i></button>`).join("") || ""}
       ${su && !su.boards.length && !suBusy ? `<p>No new board found.</p>` : ""}
-      ${removed.length ? `<h3>Removed from this page</h3>${removed.map(x => `<div class="fwcam"><div><strong>${esc(x.name)}</strong><span class="soft">${!x.online ? "Offline, no picture" : x.recording ? "Still recording on the Pi" : "Not recording"}</span></div><button class="btn" data-restore="${esc(x.id)}">Put back</button></div>`).join("")}` : ""}
+      ${removed.length ? `<h3>Removed from this page</h3>${removed.map(x => `<div class="fwcam"><div><strong>${esc(x.name)}</strong><span class="soft">Still recording on the Pi</span></div><button class="btn" data-restore="${esc(x.id)}">Put back</button></div>`).join("")}` : ""}
       <h3>Your camera is not listed?</h3><ol class="su-list"><li>Put the starter firmware on it once by USB.</li><li>Join its Wi-Fi network <strong>ESP32CAM-Setup</strong> with your phone and choose your home Wi-Fi. It then shows you its own address.</li><li>Come back here and search again.</li></ol>
       <div class="btns"><button class="btn" data-su-scan ${wait}>Search again</button></div>`;
+    for (const x of removed) if (!x.online || !x.recording) $(`[data-restore="${x.id}"]`, box).closest(".fwcam").querySelector(".soft").textContent = x.online ? "Not recording" : "Offline, no picture";
   } else if (suStep === 1) {
     const own = suPick.wiring === "custom", f = b.firmware.choices.find(o => o.value === suPick.firmware);
     box.innerHTML = `${head}<h3>Check the hardware</h3>${suImage(b)}${b.camera.problem ? `<p class="err">${esc(b.camera.problem)}</p>` : ""}${b.problem ? `<p class="err">${esc(b.problem)}</p>` : ""}
