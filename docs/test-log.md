@@ -742,6 +742,20 @@ Installed at 20:00:50 IST, 76 s from start to done. 57 KB padded to 200 KB sent 
 
 A first run of the same test on the camera's own counters was useless: 12 damaged pictures in a row had switched the check off, and it stayed off. 8 of 182 damaged pictures were less than 1/8 larger than usual, which the camera's check lets through.
 
-**Silence.** At 20:46:45 IST, as the clock was switched to 40 MHz for the sixth time, the S3 vanished: no picture, no ping, no ARP answer, also not after 10 minutes, though the watchdog should have reset it after 150 s. Both cameras had been slow for a moment at 20:45:00.
+**Silence.** At 20:46:45 IST, as the clock was switched to 40 MHz for the sixth time, the S3 vanished: no picture, no ping, no ARP answer, also not after 10 minutes, though the watchdog should have reset it after 150 s. Both cameras had been slow for a moment at 20:45:00. After it was plugged in again at 21:01 it counted one start more, not several. It had been running from a power bank that may switch itself off, which most likely explains it.
 
 **`s3-2.3`** compiles for both boards, `fw_update.inspect()` reads board, version and chip, and the tests of the check for damaged pictures pass. Its question to the web server was tried in the emulator: 500 of 500 answered within 20 ms, and with a request that hangs for 40 s it reported 35 s without an answer and 0 again afterwards. Not run on a camera yet.
+
+### 2026-12-27 night: clock and line of the OV3660, with `s3-2.3`
+On the S3 since 22:10:10 IST with 40 MHz and 1840 steps per line: 13.6 to 13.9 pictures per second instead of about 24, 1 of 1,088 damaged. The chip reported 1,094 picture starts, so it skipped every second picture itself. Then with `/set?save=0&clock=..&line=..`, in the dark, the camera chip started again each time:
+
+| Clock, line | Pictures per second | Recorder | Damaged by the camera's check | Counted on the Pi |
+|---|---|---|---|---|
+| 40, 2300 | 20.7 (19.8 to 21.4) | 20.0 | 0 of 2521 | - |
+| 40, 2150 | 21.1 (19.6 to 22.6) | 19.6 | 0 of 1935 | - |
+| 45, 2150 | 22.7 (20.7 to 24.4) | 21.1 | 2 of 2776 | 0 of 383 |
+| 42, 2150 | not usable, night mode was switched on in between | | 2 | 0 of 341 |
+
+`min_heap` 31855, `gave_up` 0 throughout. `last_starts` proved itself: when the owner unplugged the board at 23:00 it read ">2730s" afterwards.
+
+`s3-2.4` starts with 45 and 2150. It compiles for both boards, `fw_update.inspect()` reads board, version and chip, and the tests pass. Not run on a camera yet.
