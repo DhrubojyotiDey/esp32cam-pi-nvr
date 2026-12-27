@@ -364,7 +364,7 @@ function drawFwBox(error) {
     + (mine ? `<div class="join"><strong>Updating to ${esc(fw.job.file.version)}</strong><span class="soft">${["searching", "building", "waiting"].includes(j.state) ? esc(stateText(j)) : "Keep the camera powered. You can close this page."}</span>${fwSteps(j)}${j.state === "sending" ? `<progress max="100" value="${j.percent || 0}" aria-label="Sent"></progress>` : ""}</div>`
       : j ? `<p class="${j.state === "failed" ? "err" : "soft"}">${j.state === "done" ? `Updated to ${esc(fw.job.file.version)}. ${j.text ? esc(j.text) + "." : ""}` : `Not updated to ${esc(fw.job.file.version)}: ${esc(j.text)}`}</p>` : "")
     + (c.can_update ? `<div class="btns"><button class="btn" data-check="${esc(c.id)}" ${lock}>${k?.busy ? `<span class="spin"></span>Checking…` : "Check for updates"}</button></div>` : "")
-    + (k?.err ? `<p class="err">${esc(k.err)}</p>` : u || mine || !c.can_update || !(k?.text || c.checked) ? "" : `<p class="hint">${esc(k?.text || "No newer version found.")} ${c.checked ? `Last looked on GitHub ${fwDay(c.checked)}.` : ""}</p>`)
+    + (k?.err ? `<p class="err">${esc(k.err)}</p>` : mine || !c.can_update || !(k?.text || c.checked) ? "" : `<p class="hint">${u ? "" : esc(k?.text || "No newer version found.")} ${c.checked ? `Last looked on GitHub ${fwDay(c.checked)}.` : ""}</p>`)
     + (u ? `<div class="join"><strong>Version ${esc(u.version)} is available</strong><span class="soft">${u.file.startsWith("build:") ? "The Pi may have to build it first, which can take 20 minutes. " : ""}Recording pauses while it installs, about a minute or two. If the new version doesn't work, the camera goes back to ${esc(c.version)}.</span><div class="btns"><button class="btn main" data-up="${esc(c.id)}" data-file="${esc(u.file)}" ${lock}>Update firmware</button></div></div>` : ""));
   const other = c.stored.filter(f => !f.running && f.file !== c.update?.file);
   $("#fwb-more").hidden = !c.history.length && !other.length;
@@ -387,7 +387,7 @@ function drawFirmware() {
   const place = f => { const on = fw.cameras.filter(c => c.build === f.build && c.board === f.board), to = fw.cameras.filter(c => c.update?.file === f.id), like = fw.cameras.some(c => c.board === f.board);
     return on.length ? "On " + on.map(fwName).join(", ") : to.length ? "Newer, for " + to.map(fwName).join(", ") : like ? "Older version" : "For other boards" };
   box.innerHTML = fw.cameras.map(c => {
-    const j = fw.job?.cameras[c.id], show = j && (run || Date.now() / 1000 - fw.job.finished < 3600);
+    const j = fw.job?.cameras[c.id], show = j && (run || fwJob(c));
     return `<div class="fwcam"><div><strong>${esc(cam(c.id)?.name || c.name)}</strong><span class="soft">${esc([c.version && "Version " + c.version, c.note].filter(Boolean).join(" · ") || "Version unknown")}</span>
       ${show && run && STEPS.some(s => s[0] === j.state) || j?.state === "checking" ? fwSteps(j) : ""}${show ? `<span class="${j.state === "failed" ? "err" : "soft"}">${esc(stateText(j))}</span>${j.state === "sending" || j.state === "building" ? `<progress max="100" value="${j.percent || 0}"></progress>` : ""}` : ""}</div>
       ${c.can_update && c.update ? `<button class="btn main" data-up="${esc(c.id)}" data-file="${esc(c.update.file)}" ${lock}>Update to ${esc(c.update.version)}</button>` : ""}</div>` }).join("")
