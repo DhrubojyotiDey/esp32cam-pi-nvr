@@ -531,3 +531,33 @@ imposes, and the right dimensions for the model.
   `/storage/cam/esp32cam-580978/doorbell/person_2026-12-25_18-02-14.jpg` (1024x768, box drawn).
   89 posts OK, 0 failed. Stream afterwards: board 28.4 fps, Pi 24.9 fps over 60 s.
 - Undo: restore the hub backup and delete doorbell.env, restart esp32cam-nvr-hub.
+
+## 2026-12-27 ESP32-S3: slow times, and `s3-1.7`
+
+Measured on the Pi with `s3-1.6` on the camera, 10:56:58 to 10:57:28 IST, during a slow time that lasted more than 10 minutes:
+
+| | ESP32-S3 (580978) | ESP32-CAM (643200) at the same time |
+|---|---|---|
+| Ping min/avg/max | 52/248/402 ms, 0 % lost | 10 ms average |
+| Pictures taken / sent per second | 27-28 / 1.4-3.1 | |
+| Speed of the stream | 87-119 kB/s (about 800 in good times) | |
+| Free internal memory | 18-27 KB | |
+| Wi-Fi level | -57/-58 dBm (-36 to -45 in good times) | |
+
+The router answered in 0.4 ms, so the Pi and the router were not the cause. What was: not known. `s3-1.7` removes one suspect (Wi-Fi's send buffers) and reports the others.
+
+Emulator (QEMU, ESP32-S3 with a wired network, so nothing about Wi-Fi): the stream code of `s3-1.6` and `s3-1.7` in a small test program, 1024x768 pictures of 32.8 KB, each one byte longer than the one before.
+
+```
+new 1600 pictures all right, every last-packet size, 132 fps, 4435 kB/s
+new ffmpeg 60 pictures 0
+new reader stuck: given up after 24 s {'clients': 0, ...}
+new next reader works
+new closes for an update
+new no crash in the log
+old 1600 pictures all right, every last-packet size, 142 fps, 4759 kB/s
+packets sent that were not full: old 7.6 %, new 4.4 %
+```
+
+Changing `packets` during a stream (32, 8, 44, 20, 43, 9, 32): each time the connection's allowance was exactly that many packets 0.8 s later.
+The number of pictures per second in the emulator says nothing about the camera. `s3-1.7` has not run on a camera.

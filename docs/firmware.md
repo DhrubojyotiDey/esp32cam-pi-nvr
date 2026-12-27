@@ -41,7 +41,7 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 
 - OV2640/OV3660/OV5640: camera JPEG, default XGA. Modules without JPEG (GC2145 and others): YUV capture, JPEG made on both cores, default VGA, at most SVGA.
 - Motion detection on a 40x30 grid, about 5 checks/s. Reports go to `POST /api/v1/detections` on the paired Pi (`engine: esp32`, `label: motion`).
-- `motion-10` (compiled, rule tested on a PC, NOT yet on the board): colour comes back after night mode. Changing from `night=1` to `night=0` (automatic) starts with colour at once, and
+- `motion-10` (on the board since 2026-12-27, about 09:47 IST; its night mode is not checked there yet): colour comes back after night mode. Changing from `night=1` to `night=0` (automatic) starts with colour at once, and
   automatic night ends when the night picture needs no more gain than the day limit (248) for 10 s. Before, it had to fall below a quarter of that (62). On 2026-12-26 the camera stood at 157 in night mode with a bright picture (light 145) and stayed black and white; with more light it was at 34 and colour came back after 10-15 s.
   `/settings` also reports `night_on`: whether night mode is active now. The S3 has the same from `s3-1.6`.
 - `motion-9`: adds `build_config.h` for firmware built by the Pi for one board, see [firmware-builds.md](firmware-builds.md).
@@ -61,5 +61,21 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 - Serial: `i` status, `f` forget Wi-Fi and pairing, `d` default picture settings.
 
 ## ESP32-S3 camera (`firmware/s3-ov3660-bench`)
-ESP-IDF v6.0. `s3-1.6` (compiled, NOT yet on the board) has the same `/settings`, `/info` and `/ai` as the ESP32-CAM, night mode, a frame rate limit (`fps`), wiring detection for two S3 boards (the one that worked is remembered),
+ESP-IDF v6.0. `s3-1.6` (on the board since 2026-12-27) has the same `/settings`, `/info` and `/ai` as the ESP32-CAM, night mode, a frame rate limit (`fps`), wiring detection for two S3 boards (the one that worked is remembered),
 and works with modules without JPEG (YUV, compressed on the board, at most VGA). `/set` and `/status` still work; `sat`, `con` and `ae_level` there are the base picture, `/settings` works on top of it.
+
+`s3-1.7` (compiled, sending tested in the QEMU emulator, NOT yet on the board) is meant for the times when the camera takes 27 pictures/s but sends only 1 to 8. That these changes cure it is not proven:
+- **Wi-Fi memory.** Wi-Fi can send only from internal memory. ESP-IDF's guide says that with PSRAM in use its send buffers must be "static", reserved at the start. Ours were taken when needed, and during a slow time only 18-27 KB of internal memory was left. Now 16 are reserved, and the network's copies of what is sent go to PSRAM.
+- **Less under way.** At most 32 packets (46,720 bytes) instead of 65,534 bytes, so that pictures are less old when Wi-Fi is slow. `/settings?packets=8..44` changes it at once.
+- **One block per picture**, as on the ESP32-CAM, instead of six small pieces.
+- **`/status` tells more.** Rates are averages since `/status` was last asked for:
+
+| Field | Meaning |
+|---|---|
+| `wifi`, `channel` | what the router agreed to, for example `n 40 MHz`, and its channel |
+| `send_kBps` | how fast the pictures leave |
+| `send_wait` | percent of the time that sending waited for Wi-Fi. Near 100 with few pictures: the connection is the limit, not the camera |
+| `min_heap`, `max_block` | lowest free internal memory since the start, and the largest free piece now |
+| `wifi_down`, `wifi_reason` | lost connections since the start, and ESP-IDF's number for the last reason |
+
+The present link rate is not in there: ESP-IDF v6.0 has no function that tells it for ordinary traffic.
