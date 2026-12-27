@@ -538,6 +538,23 @@ def pair_camera(url):
 
 
 # ------------------------------------------------------------------ capture (the only camera client)
+HOLD = {"until": 0.0, "active": threading.Event()}      # while its firmware is updated, the camera is left alone
+
+
+def on_hold():
+    return time.monotonic() < HOLD["until"]
+
+
+def hold(seconds):
+    """Pauses the recording and lets go of the camera; 0 ends it. It ends by itself, so a recording can never stay off
+    because whoever asked for the pause has gone."""
+    HOLD["until"] = time.monotonic() + seconds
+    log(f"paused for at most {seconds:.0f} s, the camera gets new firmware" if seconds else "pause ended")
+    if seconds:
+        HOLD["active"].wait(8)
+    return HOLD["active"].is_set()
+
+
 def capture_loop():
     if PUSH_MODE:
         log("push mode: waiting for MaixDuino JPEG frames")
@@ -549,18 +566,25 @@ def capture_loop():
     credit, counted = 1.0, 0.0       # live pictures that may be sent now; up to 2, as they arrive unevenly
     backoff = 1
     while not STOP.is_set():
+        if on_hold():
+            HOLD["active"].set()
+            STOP.wait(0.2)
+            continue
+        HOLD["active"].clear()
         url = current_cam_url()
         pair_camera(url)   # the camera only streams to the Pi it is paired with
         cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
         if not cap.isOpened():
             log(f"camera not reachable ({url}), retry in {backoff}s")
             cap.release()
-            STOP.wait(backoff)
+            end = time.monotonic() + backoff
+            while time.monotonic() < end and not on_hold() and not STOP.wait(0.2):
+                pass
             backoff = min(backoff * 2, 30)
             continue
         log("camera connected")
         backoff = 1
-        while not STOP.is_set():
+        while not STOP.is_set() and not on_hold():
             ok, frame = cap.read()
             if not ok or frame is None:
                 break
@@ -584,6 +608,8 @@ def capture_loop():
                         S.jpeg_id += 1
                         S.cond.notify_all()
         cap.release()
+        if on_hold():
+            continue
         log("camera stream lost, reconnecting")
         STOP.wait(2)
 
@@ -678,6 +704,11 @@ def writer_loop():
         if credit < 1:
             STOP.wait((1 - credit) / RECORD_FPS)
             credit, counted = 1.0, time.monotonic()
+        if on_hold():
+            REC.pause()
+            S.recording = False
+            STOP.wait(0.2)
+            continue
         if REQUIRE_MOUNT and not os.path.ismount(REQUIRE_MOUNT):
             if not warned:
                 log(f"{REQUIRE_MOUNT} is not mounted, NOT recording (protects the SD card)")
@@ -755,7 +786,7 @@ class Handler(BaseHTTPRequestHandler):
                         "last_frame_age_s": age, "motion": S.motion,
                         "width": None if S.raw is None else S.raw.shape[1], "height": None if S.raw is None else S.raw.shape[0],
                         "view_ms": round(S.view_ms, 1),
-                        "recording": S.recording, "viewers": S.viewers,
+                        "recording": S.recording, "paused": on_hold(), "viewers": S.viewers,
                         "ai_posts": S.ai_posts,
                         "engines": {k: {"labels": [d.get("label") for d in v["items"]], "age_s": round(time.time()-v["ts"], 1)} for k,v in S.detections.items()},
                         "pi_model_available": NANODET_MODEL.is_file(),
@@ -1026,6 +1057,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/settings":return self._camera_settings_set()
         if path=="/view":return self._view_set()
+        if path=="/hold":return self._hold()
         if path not in ("/labels","/detections"):
             self._send(404,"text/plain",b"not found");return
         try:
@@ -1041,6 +1073,14 @@ class Handler(BaseHTTPRequestHandler):
             store_detections(engine,items,iw,ih,float(msg.get("inference_ms",0)))
             self._send(200,"application/json",json.dumps({"ok":True,"engine":engine,"accepted":len(items)}).encode())
         except Exception as e:self._send(400,"application/json",json.dumps({"error":str(e)}).encode())
+
+    def _hold(self):
+        """Only programs on the Pi itself may pause a recording."""
+        if self.client_address[0]!="127.0.0.1" or PUSH_MODE:
+            return self._send(403,"application/json",b'{"error":"not allowed"}')
+        try:seconds=max(0.0,min(300.0,float(self._json_body()["seconds"])))
+        except (ValueError,KeyError,TypeError):return self._send(400,"application/json",b'{"error":"seconds?"}')
+        self._send(200,"application/json",json.dumps({"ok":True,"paused":hold(seconds) and seconds>0}).encode())
 
     def _stream(self):
         self.send_response(200)
@@ -1072,6 +1112,8 @@ def watchdog():
     while not STOP.wait(10):
         if PUSH_MODE and S.frames == 0:
             continue
+        if on_hold():
+            S.last_frame_time = time.time()
         if time.time() - S.last_frame_time > WATCHDOG_SECONDS:
             log(f"no frames for {WATCHDOG_SECONDS}s, exiting so systemd restarts me")
             REC.shutdown()

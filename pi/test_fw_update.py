@@ -7,7 +7,7 @@ from pathlib import Path
 W = Path(tempfile.mkdtemp())
 (W / "conf").mkdir()
 os.environ.update(CONF_DIR=str(W / "conf"), FIRMWARE_DIR=str(W / "fw"), FIRMWARE_CHECK_EVERY="9999",
-                  FIRMWARE_POLL_EVERY="0.05", FIRMWARE_RESULT_WAIT="12")
+                  FIRMWARE_POLL_EVERY="0.05", FIRMWARE_RESULT_WAIT="12", FIRMWARE_RESUME_WAIT="2", FIRMWARE_SEARCH_EVERY="0")
 import fw_update as fw
 
 
@@ -70,6 +70,23 @@ class Cam:
         self.srv.shutdown(); self.srv.server_close(); (W / "conf" / f"{self.cid}.env").unlink()
 
 
+class Recorder:
+    """The recorder of cam-a. picture = does it get one again after the update?"""
+    def __init__(self, cam, picture=True):
+        self.calls, self.paused, rec = [], False, self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def out(self, obj):
+                b = json.dumps(obj).encode(); self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+            def do_GET(self): self.out({"recording": picture and not rec.paused, "paused": rec.paused, "last_frame_age_s": .1})
+            def do_POST(self):
+                s = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["seconds"]
+                rec.calls.append((s > 0, len(cam.got))); rec.paused = s > 0; self.out({"ok": True})
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        f = W / "conf" / f"{cam.cid}.env"; f.write_text(f.read_text().replace("9000", str(self.srv.server_port)))
+
+
 import socket
 with socket.socket() as s:
     s.bind(("127.0.0.1", 0)); PORT = fw.BOARD_PORT = s.getsockname()[1]
@@ -105,7 +122,7 @@ class Test(unittest.TestCase):
         fw.refresh()
         f = call("POST", "/files", raw=image())[1]["file"]
         page = {c["id"]: c for c in call("GET", "")[1]["cameras"]}
-        self.assertEqual(page["cam-a"]["update"], {"file": f["id"], "version": "v2"})
+        self.assertEqual(page["cam-a"]["update"], {"file": f["id"], "version": "v2", "newer": True})
         self.assertIsNone(page["cam-c"]["update"])
         self.assertIn("USB", page["cam-d"]["note"]); self.assertEqual(page["cam-d"]["version"], "motion-6c")
         self.assertEqual(call("POST", "/update", {"file": f["id"], "cameras": "all"})[0], 202)
@@ -130,6 +147,40 @@ class Test(unittest.TestCase):
         for words in ("cam-a: sending", "s after sending: answers with v1", "last restart: 9 (low voltage)", "cam-a: failed", "--- failed after"):
             self.assertIn(words, lines)
         self.assertNotIn(json.loads((fw.DIR / "keys.json").read_text())["cam-a"], fw.LOG_FILE.read_text())
+
+    def steps(self, behaviour="good", picture=True):
+        a = self.cam("cam-a", "127.0.0.1", behaviour); r = Recorder(a, picture); fw.refresh()
+        f = call("POST", "/files", raw=image())[1]["file"]; seen, step = [], fw._step
+        fw._step = lambda cid, state, *x: (seen.append(state) if state not in seen else None, step(cid, state, *x))
+        try: call("POST", "/update", {"file": f["id"], "cameras": ["cam-a"]}); job = self.finish()
+        finally: fw._step = step; r.srv.shutdown(); r.srv.server_close()
+        return r, seen, job["cameras"]["cam-a"]
+
+    def test_recording_pauses_only_while_sending(self):
+        r, seen, c = self.steps()
+        self.assertEqual(seen[:3] + seen[-2:], ["pausing", "sending", "restarting", "resuming", "done"])
+        self.assertEqual(r.calls, [(True, 0), (False, 1)]); self.assertEqual(c["text"], "")
+
+    def test_recording_goes_on_after_a_failure(self):
+        r, seen, c = self.steps("bad")
+        self.assertEqual((c["state"], r.paused, r.calls[-1][0]), ("failed", False, False))
+
+    def test_says_when_the_picture_is_missing(self):
+        self.assertIn("no picture", self.steps(picture=False)[2]["text"])
+
+    def test_new_version_from_github(self):
+        self.cam("cam-a", "127.0.0.1"); fw.refresh(); fw._write("plans.json", {"cam": {"board": "cam", "family": "x"}})
+        asked, old = [], fw.fw_build.search
+        def search(p, log, above):
+            asked.append(above); return ("v3", image(version="v3")) if above == "v1" else None
+        fw.fw_build.search = search
+        try: fw.look_for_new(); fw.look_for_new()
+        finally: fw.fw_build.search = old
+        self.assertEqual(asked, ["v1", "v3"])
+        real = fw.fw_build.version; fw.fw_build.version = lambda f: "v1"
+        try: up = call("GET", "")[1]["cameras"][0]["update"]
+        finally: fw.fw_build.version = real
+        self.assertEqual((up["version"], up["newer"]), ("v3", True))
 
     def test_camera_never_returns(self):
         self.cam("cam-a", "127.0.0.1", "silent"); fw.refresh(); f = call("POST", "/files", raw=image())[1]["file"]

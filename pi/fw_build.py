@@ -144,9 +144,10 @@ def _get(url, most):
     return data
 
 
-def search(p, log=print):
+def search(p, log=print, above=None):
     """The newest finished firmware for this plan in the repository: (version, .bin) or None. Looks for files called
-    <board type>_<version>.bin in every folder and among the files of the releases. Older than our own code does not count."""
+    <board type>_<version>.bin in every folder and among the files of the releases. Older than our own code does not count.
+    above = look only for versions newer than this one."""
     if not REPO:
         return None
     found = {}
@@ -168,7 +169,8 @@ def search(p, log=print):
             m = want.fullmatch(a["name"])
             if m:
                 found.setdefault(m[1], ("file", a["browser_download_url"]))
-    for v in sorted((v for v in found if number(v) >= number(version(p["family"]))), key=number, reverse=True):
+    good = [v for v in found if (number(v) > number(above) if above else number(v) >= number(version(p["family"])))]
+    for v in sorted(good, key=number, reverse=True):
         kind, url = found[v]
         try:
             if kind == "file":

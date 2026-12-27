@@ -14,6 +14,10 @@ The first version with update support has to go in by USB, because it also chang
 2. Arduino IDE: Sketch > Export Compiled Binary, take `esp32cam_motion.ino.bin` (not `merged`, `bootloader` or `partitions`). ESP-IDF: `build/s3_ov3660_bench.bin`.
 3. Upload it on the Pi's Firmware page and choose one camera, or all cameras of that type.
 
+The page tells about a newer version in the notifications (the bell), with an "Update firmware" button. The Pi then pauses that camera's recording, which also stops its video and leaves the Wi-Fi link to the file, sends the file, starts the recorder again, and calls the update done once the picture is back. The recorder ends a pause by itself after 2 minutes (`POST /hold`, only from the Pi itself).
+
+New versions come with the web app, from "Add a .bin file", or from GitHub: every 6 hours (`FIRMWARE_SEARCH_EVERY`) the Pi looks for finished files newer than what it has, for boards that were set up on the page. It only fetches them; somebody has to press the button.
+
 Cameras are updated one after the other. The first failure stops the rest. The camera is offline for roughly a minute and keeps its Wi-Fi, pairing and settings.
 
 Each update is logged in `/var/lib/esp32cam-nvr/camera-setup.log`, see new-cameras.md, "When it fails".
@@ -36,10 +40,10 @@ Each update is logged in `/var/lib/esp32cam-nvr/camera-setup.log`, see new-camer
 | `POST .../files/delete` | `{"file": id}` | |
 | `POST .../update` | `{"file": id, "cameras": ["id"] or "all"}` | answers 202 |
 
-- camera: `id, name, online, version, board, build, last, can_update, note, update` (`update` = `{file, version}` or null)
+- camera: `id, name, online, version, board, build, last, can_update, note, update` (`update` = `{file, version, newer}` or null; `newer` = worth a notification)
 - file: `id, board, version, build, size, chip, sha256, added, made_for` (`made_for` = the hardware, empty for ready-made files). Files stay until somebody deletes them.
 - `update.file` can be `build:<board>`: the camera runs firmware made for it and the Pi can build a newer version. `POST .../update` takes it like a file id.
-- job: `state` running/done/failed, `file`, `started`, `finished`, `cameras: {id: {state, text, percent}}` with state waiting/searching/building/sending/restarting/checking/done/failed/skipped
+- job: `state` running/done/failed, `file`, `started`, `finished`, `cameras: {id: {state, text, percent}}` with state waiting/searching/building/pausing/sending/restarting/checking/resuming/done/failed/skipped
 
 ## Tests
 - `python3 pi/test_fw_update.py`: the Pi side against simulated cameras.

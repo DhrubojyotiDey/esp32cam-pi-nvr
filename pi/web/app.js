@@ -69,7 +69,7 @@ function drawGrid() {
     let e = $(`.card[data-id="${c.id}"]`, g);
     if (!e) {
       e = document.createElement("article"); e.className = "card"; e.dataset.id = c.id;
-      e.innerHTML = `<img alt=""><div class="dead" hidden><strong>Camera is offline</strong><span></span></div><div class="fade"></div><button class="open"></button><div class="tags"></div>
+      e.innerHTML = `<img alt=""><div class="dead" hidden><strong></strong><span></span></div><div class="fade"></div><button class="open"></button><div class="tags"></div>
         <div class="meta"><div><h2></h2><p></p></div><button class="pill"><i data-i="moon"></i><span>Night</span></button></div>`;
       drawIcons(e); g.insertBefore(e, $("#btn-add"));
       $(".open", e).onclick = () => location.hash = c.id;
@@ -79,11 +79,11 @@ function drawGrid() {
     // A browser keeps at most six connections to one address: past four cameras, use stills.
     if (i < 4) play(img, show ? src(c.id, "stream", { w: 640, fps: 6 }) : "");
     else if (show && Date.now() - (img.last || 0) > 1500) { img.last = Date.now(); img.src = src(c.id, "preview.jpg", { w: 640, t: img.last }) }
-    img.hidden = !c.online; $(".dead", e).hidden = c.online; $(".dead span", e).textContent = ago(c.frame_age_s);
+    img.hidden = !c.online; $(".dead", e).hidden = c.online; $(".dead strong", e).textContent = c.updating ? "Updating firmware" : "Camera is offline"; $(".dead span", e).textContent = c.updating ? STATES[c.updating] : ago(c.frame_age_s);
     $("h2", e).textContent = c.name; $(".meta p", e).textContent = [label(c), c.online && `${Math.round(c.fps)} fps`].filter(Boolean).join(" · ");
     $(".open", e).setAttribute("aria-label", `Open ${c.name}`);
     const n = $(".pill", e); n.setAttribute("aria-pressed", val(c, "night") === "on"); $("span", n).textContent = nightText(c);
-    $(".tags", e).innerHTML = (c.online ? `<span class="tag live">Live</span>` : `<span class="tag">Offline</span>`) + (c.recording ? `<span class="tag recording">Rec</span>` : "") + (c.online && c.motion ? `<span class="tag move">Motion</span>` : "");
+    $(".tags", e).innerHTML = (c.online && !c.updating ? `<span class="tag live">Live</span>` : `<span class="tag">${c.updating ? "Updating" : "Offline"}</span>`) + (c.recording ? `<span class="tag recording">Rec</span>` : "") + (c.online && c.motion ? `<span class="tag move">Motion</span>` : "");
   });
   $("#btn-add").hidden = !loaded; $("#welcome").hidden = !loaded || cams.length > 0; drawBell(); g.classList.toggle("empty", !cams.length);
   const on = cams.filter(c => c.online).length;
@@ -116,7 +116,7 @@ function openCam(id) {
   v.innerHTML = `<div class="vbar"><button class="round" data-a="back" aria-label="Back to all cameras"><i data-i="back"></i></button><div class="name"><h2></h2><p></p></div>
       <button class="round" data-a="prev" aria-label="Previous camera"><i data-i="left"></i></button><button class="round" data-a="next" aria-label="Next camera"><i data-i="right"></i></button></div>
     <div class="vbody"><aside class="panel"><div class="tabs" role="tablist"></div><div id="tab"></div></aside>
-    <div class="stagecol"><div class="stage"><img alt="Live picture"><div class="dead" hidden><strong>Camera is offline</strong><span></span></div><span class="tag zoomed" hidden></span><button class="round exit" data-a="full" aria-label="Leave full screen"><i data-i="close"></i></button></div>
+    <div class="stagecol"><div class="stage"><img alt="Live picture"><div class="dead" hidden><strong></strong><span></span></div><span class="tag zoomed" hidden></span><button class="round exit" data-a="full" aria-label="Leave full screen"><i data-i="close"></i></button></div>
     <div class="quick">${[["night", "moon", "Night"], ["mirror", "mirror", "Mirror"], ["rotate", "rotate", "Rotate"], ["photo", "photo", "Photo"], ["rec", "film", "Recordings"], ["full", "expand", "Full screen"]]
       .map(([a, i, t]) => `<button data-a="${a}"><span class="round"><i data-i="${i}"></i></span><span>${t}</span></button>`).join("")}</div><div class="presets" aria-label="Picture presets"></div></div></div>`;
   drawIcons(v); $$('[data-a=prev],[data-a=next]', v).forEach(b => b.hidden = cams.length < 2);
@@ -175,7 +175,7 @@ function syncViewer() {
   $(".vbar p", v).textContent = [label(c), c.online ? `${Number(c.fps).toFixed(1)} fps` : "Offline", c.recording && "Recording", c.motion && "Motion"].filter(Boolean).join(" · ");
   const img = $(".stage img", v); play(img, c.online && !document.hidden ? src(c.id, "stream", { full: 1 }) : ""); img.hidden = !c.online;
   if (c.width) $(".stage", v).style.setProperty("--ar", `${c.width}/${c.height}`);
-  $(".stage .dead", v).hidden = c.online; $(".stage .dead span", v).textContent = ago(c.frame_age_s);
+  $(".stage .dead", v).hidden = c.online; $(".stage .dead strong", v).textContent = c.updating ? "Updating firmware" : "Camera is offline"; $(".stage .dead span", v).textContent = c.updating ? STATES[c.updating] : ago(c.frame_age_s);
   $("[data-a=night]", v).setAttribute("aria-pressed", val(c, "night") === "on"); $("[data-a=night] > span:last-child", v).textContent = nightText(c); $("[data-a=mirror]", v).setAttribute("aria-pressed", !!val(c, "mirror")); $("[data-a=photo]", v).disabled = !c.online;
   const p = matchPreset(c); $$("[data-preset]", v).forEach(b => b.setAttribute("aria-pressed", b.dataset.preset === p));
   $$("[data-k]", v).forEach(e => { const x = val(c, e.dataset.k) ?? 0; if (document.activeElement !== e || pending[c.id]?.[e.dataset.k] === undefined) e.value = x;
@@ -296,15 +296,48 @@ $("#btn-settings").onclick = () => {
 
 // ---------- camera firmware (fw_update.py on the Pi) ----------
 let fw = null, fwTimer, fwBusy = "";
-const STATES = { waiting: "Waiting", searching: "Looking for a finished firmware", building: "Building the firmware", sending: "Sending", restarting: "Restarting", checking: "Testing the new version", done: "Updated", failed: "Failed", skipped: "Not updated" };
+const STATES = { waiting: "Waiting", searching: "Looking for a finished firmware", building: "Building the firmware", pausing: "Pausing the recording", sending: "Sending", resuming: "Waiting for the picture", restarting: "Restarting", checking: "Testing the new version", done: "Updated", failed: "Failed", skipped: "Not updated" };
 const stateText = j => [STATES[j.state] + (j.percent != null && ["building", "sending"].includes(j.state) ? ` ${j.percent} %` : ""), j.text].filter(Boolean).join(". ");
-const fwOpen = () => $("#sheet").open && $("#fw");
+const fwOpen = () => $("#sheet").open && $("#fw"), newsOpen = () => $("#sheet").open && $("#news-fw");
+const fwName = c => cam(c.id)?.name || c.name;
+const fwOffers = () => (fw?.cameras || []).filter(c => cam(c.id) && c.can_update && c.update?.newer), fwKey = c => c.id + ":" + c.update.version;
+const fwJob = c => { const j = fw.job?.cameras[c.id]; return j && !fw.job.setup && (fw.job.state === "running" || Date.now() / 1000 - fw.job.finished < 3600) ? j : null };
+const STEPS = [["pausing", "Pause the recording"], ["sending", "Send the new version"], ["restarting", "Restart and test it"], ["resuming", "Back in service"]];
+function fwSteps(j) {
+  const at = j.state === "done" ? 4 : j.state === "checking" ? 2 : STEPS.findIndex(s => s[0] === j.state);
+  return `<ol class="steps">${STEPS.map(([k, t], i) => `<li class="${i < at ? "ok" : i === at ? "now" : ""}" ${i === at ? 'aria-current="step"' : ""}>${t}${i === at && k === "sending" ? ` <b>${j.percent || 0} %</b>` : ""}${i < at ? `<span class="vh"> (finished)</span>` : ""}</li>`).join("")}</ol>`;
+}
 function firmwareSheet() { sheet("Camera firmware", `<div id="fw"><p class="soft">Loading…</p></div>`); clearTimeout(fwTimer); loadFirmware() }
 async function loadFirmware() {
+  if (!loaded) { clearTimeout(fwTimer); fwTimer = setTimeout(loadFirmware, 1000); return }
   let error; try { fw = await api("/api/v1/firmware") } catch (e) { error = e.message }
+  clearTimeout(fwTimer); fwTimer = setTimeout(loadFirmware, fw?.job?.state === "running" ? 1000 : fwOpen() || newsOpen() ? 8000 : 60000);
+  if (fw) fwNews();
   if (!fwOpen()) return;
   if (error && !fw) $("#fw").innerHTML = `<p>Firmware information could not be loaded: ${esc(error)}</p>`; else drawFirmware();
-  clearTimeout(fwTimer); fwTimer = setTimeout(() => fwOpen() && loadFirmware(), fw?.job?.state === "running" ? 1000 : 8000);
+}
+let fwLast = null;       // the job as it was at the last look
+function fwNews() {
+  const told = store.get("fwtold", []), fresh = fwOffers().filter(c => !told.includes(fwKey(c)));
+  if (fresh.length) { store.set("fwtold", [...told, ...fresh.map(fwKey)].slice(-40)); if (!newsOpen()) toast(`New firmware for ${fwName(fresh[0])}. Tap to see it.`, notifications) }
+  const j = fw.job;
+  if (fwLast === "running" && j && j.state !== "running" && !j.setup && !newsOpen() && !fwOpen()) toast(j.state === "done" ? `${Object.keys(j.cameras).map(id => cam(id)?.name || id).join(", ")}: updated to ${j.file.version}` : "The firmware update failed. Tap to see why.", notifications);
+  fwLast = j?.state; drawBell(); if (newsOpen()) drawFwNews();
+}
+function drawFwNews() {
+  const run = fw?.job?.state === "running";
+  const list = (fw?.cameras || []).filter(c => cam(c.id) && (fwJob(c) || (c.can_update && c.update?.newer)));
+  const html = list.map(c => {
+    const j = fwJob(c), name = esc(fwName(c)), v = esc(j ? fw.job.file.version : c.update.version), again = !run && c.can_update && c.update?.newer;
+    const [head, text] = !j ? [`New firmware for ${name}`, `Version ${v} is ready. The camera runs ${esc(c.version)}.`]
+      : j.state === "done" ? [`${name} is updated`, `It runs ${v} now. ${j.text ? esc(j.text) + "." : "The picture is back and recording goes on."}`]
+      : j.state === "failed" ? [`${name} was not updated`, esc(j.text)]
+      : j.state === "skipped" ? [`${name} was not updated`, "The update stopped at another camera."]
+      : [`Updating ${name} to ${v}`, ["searching", "building"].includes(j.state) ? esc(stateText(j)) + ". Recording goes on meanwhile." : j.state === "waiting" ? "Waiting for the camera before it." : "Keep the camera powered. You can close this page."];
+    return `<div class="join"><strong>${head}</strong><span class="${j?.state === "failed" ? "err" : "soft"}">${text}</span>${j && run && !["done", "failed", "skipped"].includes(j.state) ? fwSteps(j) + (j.state === "sending" ? `<progress max="100" value="${j.percent || 0}" aria-label="Sent"></progress>` : "") : ""}
+      ${again && (!j || j.state !== "done") ? `<div class="btns"><button class="btn main" data-up="${esc(c.id)}" data-file="${esc(c.update.file)}" ${fwBusy ? "disabled" : ""}>${j ? "Try again" : "Update firmware"}</button></div>${j ? "" : `<p class="hint">${c.update.file.startsWith("build:") ? "The Pi may have to build it first, which can take 20 minutes. " : ""}Recording pauses while it installs, about a minute or two, and starts again by itself. If the new version doesn't work, the camera goes back to its old one.</p>`}` : ""}</div>` }).join("");
+  const box = $("#news-fw"); if (box.dataset.html !== html) { box.innerHTML = html; box.dataset.html = html }
+  $("#no-news").hidden = !!(joining?.length || alerts.length || list.length);
 }
 function drawFirmware() {
   const box = $("#fw"), run = fw.job?.state === "running", lock = run || fwBusy ? "disabled" : "";
@@ -312,12 +345,12 @@ function drawFirmware() {
   box.innerHTML = fw.cameras.map(c => {
     const j = fw.job?.cameras[c.id], show = j && (run || Date.now() / 1000 - fw.job.finished < 3600);
     return `<div class="fwcam"><div><strong>${esc(cam(c.id)?.name || c.name)}</strong><span class="soft">${esc([c.version && "Version " + c.version, c.note].filter(Boolean).join(" · ") || "Version unknown")}</span>
-      ${show ? `<span class="${j.state === "failed" ? "err" : "soft"}">${esc(stateText(j))}</span>${j.state === "sending" || j.state === "building" ? `<progress max="100" value="${j.percent || 0}"></progress>` : ""}` : ""}</div>
+      ${show && run && STEPS.some(s => s[0] === j.state) || j?.state === "checking" ? fwSteps(j) : ""}${show ? `<span class="${j.state === "failed" ? "err" : "soft"}">${esc(stateText(j))}</span>${j.state === "sending" || j.state === "building" ? `<progress max="100" value="${j.percent || 0}"></progress>` : ""}` : ""}</div>
       ${c.can_update && c.update ? `<button class="btn main" data-up="${esc(c.id)}" data-file="${esc(c.update.file)}" ${lock}>Install ${esc(c.update.version)}</button>` : ""}</div>` }).join("")
     + newest.map(f => `<div class="btns" style="margin:14px 0"><button class="btn main" data-up="all" data-file="${esc(f.id)}" ${lock}>Update all ${esc(f.board)} cameras to ${esc(f.version)}</button></div>`).join("")
     + `<h3>Firmware files</h3>${fw.files.map(f => `<div class="fwcam"><div><strong>${esc(f.version)}</strong><span class="soft">${f.made_for ? `Made for ${esc(f.made_for)}` : esc(f.board)} · ${(f.size / 1e6).toFixed(1)} MB · ${esc(new Date(f.added * 1000).toLocaleDateString([], { dateStyle: "medium" }))}</span></div><button class="btn" data-del="${esc(f.id)}" aria-label="Delete ${esc(f.version)}" ${lock}>Delete</button></div>`).join("") || `<p class="soft">None yet.</p>`}`
     + `<div class="btns" style="margin-top:14px"><label class="btn main">${esc(fwBusy || "Add a .bin file")}<input type="file" id="fw-file" accept=".bin" class="hidden-file" ${lock}></label></div>`
-    + `<p class="hint">Cameras update one at a time and are offline for about a minute. If a new version doesn't work, the camera goes back to its old one. Firmware files stay on the Pi until you delete them.</p>`;
+    + `<p class="hint">Cameras update one at a time. Recording pauses meanwhile and starts again by itself. If a new version doesn't work, the camera goes back to its old one. Firmware files stay on the Pi until you delete them.</p>`;
 }
 async function fwPost(path, body, raw, base = "/api/v1/firmware") {
   const r = await fetch(base + path, { method: "POST", headers: { "Content-Type": raw ? "application/octet-stream" : "application/json" }, body: raw ? body : JSON.stringify(body) });
@@ -490,7 +523,7 @@ const alertCam = a => cam(a.camera)?.name || a.camera;
 const alertTime = a => new Date(a.t).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
 let pairAt = 0, joining = null;      // cameras that wait for "Allow"; null: not asked yet
 function drawBell() {
-  const n = alerts.filter(a => a.t > store.get("seen", "")).length + (joining?.length || 0), b = $("#alert-count");
+  const n = alerts.filter(a => a.t > store.get("seen", "")).length + (joining?.length || 0) + fwOffers().filter(c => !store.get("fwseen", []).includes(fwKey(c))).length, b = $("#alert-count");
   b.hidden = !n; b.textContent = n > 9 ? "9+" : n; $("#btn-alerts").setAttribute("aria-label", n ? `Notifications, ${n} new` : "Notifications");
   $("#btn-alerts").hidden = loaded && !cams.length && !joining?.length;
 }
@@ -512,12 +545,12 @@ async function pollHub() {
 }
 function drawJoining() {
   $("#joining").innerHTML = (joining || []).map(x => `<div class="join"><strong>New camera wants to join</strong><span class="soft">${esc(x.camera)} at ${esc(x.ip)}</span><div class="btns"><button class="btn main" data-pair="${esc(x.camera)}" data-d="approved">Allow</button><button class="btn" data-pair="${esc(x.camera)}" data-d="rejected">Refuse</button></div></div>`).join("");
-  $("#no-news").hidden = !!(joining?.length || alerts.length);
+  drawFwNews();
 }
 function notifications() {
-  if (alerts[0]) store.set("seen", alerts[0].t); drawBell();
-  sheet("Notifications", `<div id="joining"></div>` + alerts.map(a => `<a class="alert" href="${a.photo ? `/api/v1/doorbell/photo/${esc(a.camera)}/${esc(a.photo)}` : "#" + esc(a.camera)}" ${a.photo ? 'target="_blank"' : "data-close"}>${a.photo ? `<img alt="" loading="lazy" src="/api/v1/doorbell/photo/${esc(a.camera)}/${esc(a.photo)}">` : "<span></span>"}<span><strong>Person at ${esc(alertCam(a))}</strong><br><span class="soft">${esc(alertTime(a))}</span></span></a>`).join("") + `<p id="no-news">Nothing new. You'll see people spotted by the cameras and new cameras here.</p>`);
-  drawJoining();
+  if (alerts[0]) store.set("seen", alerts[0].t); store.set("fwseen", fwOffers().map(fwKey)); drawBell();
+  sheet("Notifications", `<div id="news-fw"></div><div id="joining"></div>` + alerts.map(a => `<a class="alert" href="${a.photo ? `/api/v1/doorbell/photo/${esc(a.camera)}/${esc(a.photo)}` : "#" + esc(a.camera)}" ${a.photo ? 'target="_blank"' : "data-close"}>${a.photo ? `<img alt="" loading="lazy" src="/api/v1/doorbell/photo/${esc(a.camera)}/${esc(a.photo)}">` : "<span></span>"}<span><strong>Person at ${esc(alertCam(a))}</strong><br><span class="soft">${esc(alertTime(a))}</span></span></a>`).join("") + `<p id="no-news">Nothing new. You'll see people spotted by the cameras, new cameras and new firmware here.</p>`);
+  drawJoining(); loadFirmware();
 }
 $("#btn-alerts").onclick = notifications;
 $("#sheet").addEventListener("click", async e => {
@@ -561,4 +594,4 @@ async function poll() {
   polling = false; drawGrid(); syncViewer();
 }
 document.addEventListener("visibilitychange", () => { drawGrid(); syncViewer(); poll() });
-drawIcons(document); paintTheme(); poll(); pollHub(); setInterval(poll, 2000); setInterval(pollHub, 4000);
+drawIcons(document); paintTheme(); poll(); pollHub(); setTimeout(loadFirmware, 1500); setInterval(poll, 2000); setInterval(pollHub, 4000);
