@@ -598,7 +598,7 @@ The parts of `main.cpp` for the stream and for coming back, in a small test prog
 | Nothing gets through for 40 s | no restart; the same stream program works again after 8 s |
 | `video` switched on and off during a stream | the packets change from TOS 0x00 to 0x80 and back |
 
-On the S3 since 12:26 IST: sent over Wi-Fi in 73 s and confirmed 8 s later. About 26 pictures/s reach the Pi. `/status` at 12:34: `uptime_s` 420, `rssi` -39, `wifi_down` 0, `reset_reason` 3, `restart_why` empty, `free_heap` 47899, `min_heap` 32043, `max_block` 31744, `det_err` 3 of 1062 runs. It has not lost its connection there yet, so the restart itself is not proven on the board.
+On the S3 since 12:26 IST: sent over Wi-Fi in 73 s and confirmed 8 s later. About 26 pictures/s reach the Pi. `/status` at 12:34: `uptime_s` 420, `rssi` -39, `wifi_down` 0, `reset_reason` 3, `restart_why` empty, `free_heap` 47899, `min_heap` 32043, `max_block` 31744, `det_err` 3 of 1062 runs. Six readings 1 s apart gave `free_heap` 47899 or 65583: the JPEG decoder of the person detection holds the difference while it works. At about 600 s `det_err` was 6, roughly 0.6 % of the runs; these pictures are skipped. It has not lost its connection there yet, so the restart itself is not proven on the board.
 
 ### 2026-12-27 OV2640: brightness and contrast without effect (`motion-10`)
 On the camera, brightness and contrast at both ends changed nothing: average brightness 66, spread 33 each time. Night mode made the picture brighter (68 to 97).
@@ -615,7 +615,15 @@ contrast +2     on=02  48 48 80 80 20 28 0c 06             on=06  48 48 80 80 20
 night           on=18  48 48 80 80 20 20 20 06             on=1c  48 48 80 80 20 20 20 06
 ```
 
-So brightness and contrast were never switched on, and brightness was also overwritten by contrast. Black and white was already right in `motion-10`: at night the camera's own picture (`/snap`) had colour 0.0. The Pi's picture was tinted because the Pi added the warmth chosen on its page.
+On the camera with `motion-11` (since 12:37 IST), measured on `/snap` with the page's sliders at -100, 0 and +100; `picture_regs` changed as in the table:
+
+| | -100 | 0 | +100 |
+|---|---|---|---|
+| Brightness: average of the picture | 34.2 | 63.7 | 95.1 |
+| Contrast: spread | 25.0 | 33.6 | 41.4 |
+| Contrast: average | 76 | 63.7 | 52 |
+
+So with `motion-10` brightness and contrast were never switched on, and brightness was also overwritten by contrast. Black and white was already right in `motion-10`: at night the camera's own picture (`/snap`) had colour 0.0. The Pi's picture was tinted because the Pi added the warmth chosen on its page.
 
 ### 2026-12-27 S3 with a better signal (`s3-1.7`)
 After the owner moved the camera: -43 dBm, 21.2 of 23.2 pictures/s sent, 1056 kB/s, `send_wait` 76, ping 13 ms on average and 90 at most, with 32 packets. At -60 dBm it had been 7 to 14 pictures/s and 131 ms.
