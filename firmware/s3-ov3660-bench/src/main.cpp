@@ -68,6 +68,10 @@ static const char *TAG = "bench";
 static framesize_t g_fs = FRAMESIZE_XGA;   // 1024x768: 27 fps on the Pi (2026-12-25 sweep)
 static int g_q = 12;
 static int g_xclk_mhz = 20;
+// OV3660 only: its clock in MHz, and the length of a line in steps of that clock. The driver's 50 and 2300 damage about
+// 2 % of the pictures: the chip's compressor loses step. At 40 none of 1217 was damaged (2026-12-27). The shorter line
+// keeps the time per line, and with it pictures per second, exposure and flicker. Not saved; see sensor_clock.
+static int g_clock = 40, g_line = 1840;
 static int g_fb = 3;
 static int g_det = BUILD_DETECT ? 2 : 0;     // 0 off, 1 face, 2 person
 static int g_every = 3;   // run detection on every Nth new frame
@@ -228,6 +232,19 @@ static bool encoder_start(int w, int h)
     return g_enc_buf != nullptr;
 }
 
+// Right after the driver has set up the OV3660 for JPEG. Never change this while pictures are being taken: on 2026-12-27
+// the board stopped answering when the clock was changed for the sixth time.
+static void sensor_clock(void)
+{
+    sensor_t *s = esp_camera_sensor_get();
+    if (!s || s->id.PID != OV3660_PID || !s->set_pll || !s->set_reg) return;
+    // clock = crystal * multiplier / 12 with these dividers, which are the driver's own
+    s->set_pll(s, 0, cam_limit(g_clock * 12 / g_xclk_mhz, 12, 30), 1, 0, 3, 0, 1, 10);
+    if (!s->status.binning) return;              // above 1024x768 all columns are read: that needs the driver's line
+    s->set_reg(s, 0x380C, 0xFF, g_line >> 8);
+    s->set_reg(s, 0x380D, 0xFF, g_line & 0xFF);
+}
+
 static bool cam_try(const CamBoard &board, bool raw)
 {
     camera_config_t c = {};
@@ -242,6 +259,7 @@ static bool cam_try(const CamBoard &board, bool raw)
     c.grab_mode = CAMERA_GRAB_LATEST;
     esp_err_t e = esp_camera_init(&c);
     if (e != ESP_OK) { ESP_LOGW(TAG, "%s, %s: %s", board.name, raw ? "raw" : "JPEG", esp_err_to_name(e)); return false; }
+    if (!raw) sensor_clock();
     // Prove that it really delivers pictures.
     camera_fb_t *fb = nullptr;
     for (int i = 0; i < 2 && !fb; i++) fb = esp_camera_fb_get();
@@ -797,7 +815,7 @@ static esp_err_t status_handler(httpd_req_t *req)
         "\"fps_camera\":%.1f,\"fps_sent\":%.1f,\"jpeg_kb\":%.1f,\"night\":%s,\"gain\":%d,\"light\":%d,\"free_heap\":%u,\"uptime_s\":%lld,"
         "\"wifi\":\"%s\",\"channel\":%u,\"wifi_down\":%lu,\"wifi_reason\":%d,\"send_kBps\":%.0f,\"send_wait\":%.0f,\"packets\":%d,\"video\":%d,"
         "\"reset_reason\":%d,\"restart_why\":\"%s\",\"starts\":%lu,\"last_starts\":\"%s\",\"min_heap\":%u,\"max_block\":%u,"
-        "\"size\":\"%s\",\"w\":%u,\"h\":%u,\"q\":%d,\"xclk\":%d,\"fb\":%d,\"cap_fps\":%.2f,\"sent_fps\":%.2f,"
+        "\"size\":\"%s\",\"w\":%u,\"h\":%u,\"q\":%d,\"xclk\":%d,\"clock\":%d,\"line\":%d,\"fb\":%d,\"cap_fps\":%.2f,\"sent_fps\":%.2f,"
         "\"frames\":%lu,\"sent\":%lu,\"cap_fail\":%lu,\"bytes\":%lu,\"clients\":%d,"
         "\"bad\":%lu,\"bad_size\":%lu,\"filter\":%d,\"gave_up\":%lu,\"checked\":%lu,\"check_ms\":%.1f,\"vsync\":%lu,\"pieces\":%lu,"
         "\"det\":%d,\"every\":%d,\"dscale\":%d,\"bgr\":%d,\"det_runs\":%lu,\"det_hits\":%lu,\"det_err\":%lu,"
@@ -812,7 +830,7 @@ static esp_err_t status_handler(httpd_req_t *req)
         (int)esp_reset_reason(), g_restart_why, (unsigned long)g_starts, g_last_starts,
         (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
-        fs_name(g_fs), w, h, g_q, g_xclk_mhz, g_fb, fc, fsent, (unsigned long)c_cap, (unsigned long)c_sent,
+        fs_name(g_fs), w, h, g_q, g_xclk_mhz, g_clock, g_line, g_fb, fc, fsent, (unsigned long)c_cap, (unsigned long)c_sent,
         (unsigned long)c_cap_fail, (unsigned long)c_last_bytes, g_clients, (unsigned long)(g_filter ? g_filter->bad : 0),
         (unsigned long)(g_filter ? g_filter->large : 0),
         g_filter && !g_filter->off, (unsigned long)(g_filter ? g_filter->gave_up : 0),
@@ -834,7 +852,7 @@ static esp_err_t status_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
-// /set?size=VGA&q=12&xclk=20&fb=3   restarts the camera
+// /set?size=VGA&q=12&xclk=20&fb=3&clock=40&line=1840   restarts the camera; clock and line are for the OV3660, not saved
 // /set?det=0|1|2&every=3&dscale=2&bgr=0&score=70
 // /set?try_watchdog=1&save=0   stops the main loop for 5 minutes. The watchdog must reset the board after about 2.5.
 // /set?sat=&con=&bri=&sharp=&denoise=&awb=&awb_gain=&wbmode=&aec=&aec2=&ae_level=&aec_value=&agc=&agc_gain=
@@ -858,6 +876,8 @@ static esp_err_t set_handler(httpd_req_t *req)
     if (httpd_query_key_value(q, "q", v, sizeof v) == ESP_OK) { g_q = atoi(v); restart = true; }
     if (httpd_query_key_value(q, "xclk", v, sizeof v) == ESP_OK) { g_xclk_mhz = atoi(v); restart = true; }
     if (httpd_query_key_value(q, "fb", v, sizeof v) == ESP_OK) { g_fb = atoi(v); restart = true; }
+    restart |= query_int(q, "clock", 20, 50, &g_clock);
+    restart |= query_int(q, "line", 1600, 2600, &g_line);
     if (httpd_query_key_value(q, "det", v, sizeof v) == ESP_OK) { g_det = atoi(v); c_det_runs = c_det_hits = 0; }
     if (httpd_query_key_value(q, "every", v, sizeof v) == ESP_OK) g_every = atoi(v);
     if (httpd_query_key_value(q, "dscale", v, sizeof v) == ESP_OK) g_dscale = atoi(v);
@@ -869,6 +889,7 @@ static esp_err_t set_handler(httpd_req_t *req)
         for (int i = 0; i < 500 && g_reinit; i++) vTaskDelay(pdMS_TO_TICKS(10));
         c_cap = c_sent = 0;
     }
+    xSemaphoreTake(g_sensor_mux, portMAX_DELAY);
     sensor_t *s = g_cam_ok ? esp_camera_sensor_get() : nullptr;
     if (s) {
         struct { const char *k; int (*f)(sensor_t *, int); } t[] = {
@@ -890,6 +911,7 @@ static esp_err_t set_handler(httpd_req_t *req)
             if (sscanf(v, "%x:%x:%x", &r, &m, &val) == 3) s->set_reg(s, r, m, val);
         }
     }
+    xSemaphoreGive(g_sensor_mux);
     if (httpd_query_key_value(q, "sat", v, sizeof v) == ESP_OK) g_sat = atoi(v);
     if (httpd_query_key_value(q, "con", v, sizeof v) == ESP_OK) g_con = atoi(v);
     if (httpd_query_key_value(q, "ae_level", v, sizeof v) == ESP_OK) g_ae = atoi(v);
@@ -1002,12 +1024,14 @@ static esp_err_t detect_handler(httpd_req_t *req)
     return send_json(req, g_test_out);
 }
 
+static httpd_handle_t g_http = nullptr;       // the server on port 80
 static void http_start(void)
 {
     httpd_config_t c = HTTPD_DEFAULT_CONFIG();
     c.server_port = 80; c.max_uri_handlers = 16; c.ctrl_port = 32768; c.core_id = 0; c.stack_size = 8192;
     httpd_handle_t h = nullptr;
     if (httpd_start(&h, &c) == ESP_OK) {
+        g_http = h;
         static const httpd_uri_t page[] = {{"/settings", HTTP_GET, settings_handler, nullptr},
                                            {"/info", HTTP_GET, info_handler, nullptr}, {"/ai", HTTP_GET, ai_handler, nullptr}};
         for (const httpd_uri_t &u : page) httpd_register_uri_handler(h, &u);
@@ -1034,7 +1058,11 @@ static void http_start(void)
 // Restarts the board after a minute without Wi-Fi (longer with several saved networks), or a minute in which the router did not answer and no picture got
 // out. The second is for a connection that looks fine but carries nothing. A router that never answers pings is not
 // counted. While an update is on trial, wireless_update.h decides instead.
+// Also after a minute without a new picture (after 20 s the camera is started again), and when the server on port 80 has
+// not come round for two minutes. A camera that has given no picture since the start is not worth another start.
 #define LINK_LOST_S 60
+#define NO_PICTURE_S 20
+#define HTTP_STUCK_S 120
 static volatile uint32_t g_router = 0;       // its address
 static volatile int g_router_seen = -1;      // when it last answered, in seconds since the start; -1 = never
 RTC_NOINIT_ATTR static char s_why[32];       // survives a restart, but holds anything after a power cut
@@ -1042,6 +1070,8 @@ RTC_NOINIT_ATTR static uint32_t s_why_set;
 static const uint32_t WHY_SET = 0x57485953;
 RTC_NOINIT_ATTR static uint32_t s_ran, s_ran_check;   // how long this run has lasted, in seconds, for the start after it
 static int s_down, s_sent;                   // when Wi-Fi was last there, and when picture data last left
+static int s_picture = -1;                   // when the last new picture came, -1 = none so far
+static volatile int g_http_asked = -1;       // since when the server on port 80 owes an answer, -1 = it doesn't
 
 static int seconds(void) { return (int)(esp_timer_get_time() / 1000000); }
 
@@ -1068,6 +1098,31 @@ static void link_watch(void *)               // every 5 s from a timer; calls no
     if (bytes != c_sent_bytes || !g_wifi_up || g_updating || wu_trial) { bytes = c_sent_bytes; s_sent = now; }
     if (now - s_down >= (int)(wn_patience_ms() / 1000)) restart_because("no Wi-Fi");
     if (g_router_seen >= 0 && now - g_router_seen >= LINK_LOST_S && now - s_sent >= LINK_LOST_S) restart_because("connection stuck");
+    // A connection that comes and goes keeps putting off the two above. So also after three minutes more than Wi-Fi is
+    // given to come back, without an answer from the router and without picture data getting out.
+    static int proof = 0;
+    static uint32_t sent = 0;
+    if (sent != c_sent_bytes || g_updating || wu_trial || !wn.n || g_router_seen < 0) { sent = c_sent_bytes; proof = now; }
+    if (g_router_seen > proof) proof = g_router_seen;
+    if (now - proof >= (int)(wn_patience_ms() / 1000) + 180) restart_because("no connection");
+    static uint32_t pictures = 0;
+    static bool again = false;
+    if (pictures != c_cap) { pictures = c_cap; s_picture = now; again = false; }
+    if (g_updating || wu_trial) {
+        if (s_picture >= 0) s_picture = now;
+        g_http_asked = -1;
+        return;
+    }
+    if (s_picture >= 0 && now - s_picture >= LINK_LOST_S) restart_because("no pictures");
+    if (s_picture >= 0 && now - s_picture >= NO_PICTURE_S && !again) { again = true; g_reinit = true; }
+    const int asked = g_http_asked;
+    if (asked >= 0 && now - asked >= HTTP_STUCK_S) restart_because("web server stuck");
+}
+static void http_poll(void)                 // every 5 s from the main loop: asks the server for a sign of life
+{
+    if (!g_http) return;
+    if (g_http_asked < 0) g_http_asked = seconds();     // asked again until it answers: a message can get lost
+    httpd_queue_work(g_http, [](void *) { g_http_asked = -1; }, nullptr);
 }
 static void link_poll(void)                 // every 5 s from the main loop: keeps asking the router
 {
@@ -1086,16 +1141,27 @@ static void link_poll(void)                 // every 5 s from the main loop: kee
     if (esp_ping_start(ping) == ESP_OK) asked = router;
 }
 // Keeps the reasons of the last starts in flash, the newest first: reset reason, why if the firmware did it itself, and
-// how long the run before had lasted ("?" after a power cut). Written once per start.
+// how long the run before had lasted. After a power cut that is what remember_alive noted last: ">1200s" is between 1200
+// and 1500 s. So a camera that was found silent tells whether it had stopped at that moment or gone on without a network.
+static void remember_alive(void)             // every 5 minutes from the main loop
+{
+    nvs_handle_t h;
+    if (nvs_open("starts", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u32(h, "alive", seconds());
+    nvs_commit(h); nvs_close(h);
+}
 static void remember_start(void)
 {
-    char was[sizeof g_last_starts] = "", ran[12] = "?";
+    char was[sizeof g_last_starts] = "", ran[16] = "?";
     nvs_handle_t h;
     if (nvs_open("starts", NVS_READWRITE, &h) != ESP_OK) return;
     size_t l = sizeof was;
     if (nvs_get_str(h, "last", was, &l) != ESP_OK) was[0] = 0;
     nvs_get_u32(h, "n", &g_starts);
+    uint32_t alive;
     if (esp_reset_reason() != ESP_RST_POWERON && s_ran == ~s_ran_check) snprintf(ran, sizeof ran, "%lus", (unsigned long)s_ran);
+    else if (nvs_get_u32(h, "alive", &alive) == ESP_OK) snprintf(ran, sizeof ran, ">%lus", (unsigned long)alive);
+    nvs_set_u32(h, "alive", 0);
     s_ran_check = s_ran;                      // not valid until link_watch has run
     int n = snprintf(g_last_starts, sizeof g_last_starts, "%d%s%s after %s", (int)esp_reset_reason(), *g_restart_why ? " " : "",
                      g_restart_why, ran);
@@ -1233,8 +1299,10 @@ extern "C" void app_main(void)
         wn_tick(esp_timer_get_time() / 1000);        // also during an update, to come back after a short loss
         if (g_updating) continue;
         if (turn % 20) continue;                     // the rest every 5 s
+        if (turn % 1200 == 0) remember_alive();
         wu_poll();
         link_poll();
+        http_poll();
         printf("STAT cap %.1f sent %.1f fps | %s q%d %lu B | det %d runs %lu hits %lu %.0f+%.0f ms | heap %u psram %u\n",
                (c_cap - lc) / 5.0, (c_sent - ls) / 5.0, fs_name(g_fs), g_q, (unsigned long)c_last_bytes, g_det,
                (unsigned long)c_det_runs, (unsigned long)c_det_hits, last_decode_ms, last_det_ms,

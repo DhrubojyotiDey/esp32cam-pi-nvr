@@ -723,3 +723,25 @@ The recorders were not restarted. Pi idle 39 % before and 40 % after.
 19:57:03 first picture in the recorder, by itself; 19:57:33 21.3 fps, min_heap 31855
 ```
 30 minutes undisturbed in the dark, 19:22:17 to 19:52:18, -40 dBm: 852 of 43,966 pictures dropped as damaged (1.9 %), no "mjpeg error" in the recorder's log. `fps_camera` 23.9 and 23.1, `fps_sent` 21.8 and 22.5, recorder 22.0 pictures/s on average, `min_heap` 31855.
+
+### 2026-12-27 evening: what damages the S3's pictures, with `s3-2.2`
+Installed at 20:00:50 IST, 76 s from start to done. 57 KB padded to 200 KB sent to `/detect`: `min_heap` 31855 before and after, so the smaller receive window works.
+
+**Eight damaged pictures beside the good ones before them** (`tools/compare_broken_jpeg.py`): from some row between 13 and 80 on nothing matches any more, the data is twice as dense, and the averages stay wrong to the last row. All eight still hold one whole picture (6,143 or 6,144 of 6,144 blocks, with the data ending there). So nothing is lost on the way: the chip's compressor loses step with the picture.
+
+**`tools/broken_by_setting.py`,** three turns each: normal 108 of 4785 = 2.3 %, exposure and white balance held still 73 of 4885 = 1.5 %, the chip's own colour bars 16 of 5192 = 0.3 % (their pictures are half as large).
+
+**Clocks of the OV3660,** changed while it was running, counted on the Pi with `JpegCheck.check()` on about 40 % of all pictures, 60 s each:
+
+| Condition | Damaged | Camera's pictures per second |
+|---|---|---|
+| normal: chip 50 MHz, data handed over at 10 MHz | 50 of 1777 = 2.8 % | 23.6 to 25.1 |
+| data at 16.7 MHz | 112 of 1217 = 9.2 % | 27.4 to 27.6 |
+| data at 7.7 MHz | 54 of 1687 = 3.2 % | 24.1 to 24.7 |
+| chip 40 MHz, data at 8 MHz | 0 of 1217 | 19.7 to 20.1 |
+
+A first run of the same test on the camera's own counters was useless: 12 damaged pictures in a row had switched the check off, and it stayed off. 8 of 182 damaged pictures were less than 1/8 larger than usual, which the camera's check lets through.
+
+**Silence.** At 20:46:45 IST, as the clock was switched to 40 MHz for the sixth time, the S3 vanished: no picture, no ping, no ARP answer, also not after 10 minutes, though the watchdog should have reset it after 150 s. Both cameras had been slow for a moment at 20:45:00.
+
+**`s3-2.3`** compiles for both boards, `fw_update.inspect()` reads board, version and chip, and the tests of the check for damaged pictures pass. Its question to the web server was tried in the emulator: 500 of 500 answered within 20 ms, and with a request that hangs for 40 s it reported 35 s without an answer and 0 again afterwards. Not run on a camera yet.
