@@ -248,7 +248,7 @@ class Doorbell:
                 with self.lock:
                     self.stats["send_errors"] += 1
                     self.stats["last_error"] = err or "not sent"
-        self._event(cid, {"conf": round(conf, 3), "photo": str(path) if path else None,
+        self._event(cid, {"t": rec["t"], "conf": round(conf, 3), "photo": str(path) if path else None,
                           "pushed": ok, "error": err})
         _log("alert", cid, "conf=%.2f" % conf, "photo=%s" % (path.name if path else None),
              "" if ok is None else ("pushed" if ok else "push FAILED " + (err or "")))
