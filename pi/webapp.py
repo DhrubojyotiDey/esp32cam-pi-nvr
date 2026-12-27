@@ -486,7 +486,7 @@ class Handler(BaseHTTPRequestHandler):
             LAST_ASKED[0] = time.time()
             return self.reply(200, {"cameras": [camera_json(c, w) for c, w in workers().items() if not is_removed(c)],
                                     "removed": [{"id": c, "name": STORE.cam(c).get("name") or w["name"],
-                                                 "recording": camera_json(c, w)["recording"]} for c, w in workers().items() if is_removed(c)],
+                                                 "online": is_online(HEALTH.get(c, {})), "recording": bool(HEALTH.get(c, {}).get("recording"))} for c, w in workers().items() if is_removed(c)],
                                     "system": SYSTEM})
         m = CAM_GET.match(p)
         if m:
