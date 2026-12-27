@@ -546,7 +546,7 @@ def capture_loop():
         return
     motion = Motion()
     events = Events()
-    last_pub = 0.0
+    credit, counted = 1.0, 0.0       # live pictures that may be sent now; up to 2, as they arrive unevenly
     backoff = 1
     while not STOP.is_set():
         url = current_cam_url()
@@ -574,8 +574,9 @@ def capture_loop():
                 S.mark_frame(now)
             S.fresh.set()
             PI_AI.offer(frame)
-            if S.viewers > 0 and now - last_pub >= 1.0 / STREAM_FPS:
-                last_pub = now
+            credit, counted = min(2.0, credit + max(0.0, now - counted) * STREAM_FPS), now
+            if S.viewers > 0 and credit >= 1:
+                credit -= 1
                 jpg = encode_jpeg(annotate(frame, boxes), STREAM_QUALITY)
                 if jpg:
                     with S.cond:
