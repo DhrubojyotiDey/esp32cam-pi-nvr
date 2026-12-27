@@ -301,8 +301,8 @@ static void night_check(int light)
     if (now - last < 1000000 || !g_cam_ok || g_reinit) return;
     last = now;
     g_light = light;
-    int gain = g_night.gain;                     // the last one read; read only when it matters, to leave the camera alone
-    if (cam_night_needs_gain(g_night, g_module, g_night_mode, light)) {
+    int gain = 0;
+    if (g_module.gain) {
         xSemaphoreTake(g_sensor_mux, portMAX_DELAY);
         sensor_t *s = esp_camera_sensor_get();
         if (s) gain = s->get_reg(s, 0x350A, 0xFFFF) & 0x3FF;

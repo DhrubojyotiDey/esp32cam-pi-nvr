@@ -90,24 +90,6 @@ int main() {
   assert(!cam_night_step(&n, m, 0, 157, 0xF8, 145, t += 1000));
   assert(cam_night_step(&n, m, 0, 157, 0xF8, 145, t += 10001) && !n.on);
 
-  // The gain is read only when it can decide something: with an old value the rest of the time, night changes just the same.
-  {
-    CamNight x{}, y{};
-    unsigned r = 1; auto rnd = [&](int n) { r = r * 1103515245u + 12345u; return (int)(r >> 16) % n; };
-    int reads = 0, changes = 0, light = 100, gain = 60, mode = 0;
-    for (int i = 0; i < 200000; i++) {
-      if (!rnd(15)) { light = rnd(256); gain = rnd(3) ? rnd(0x3FF) : 0xF8; }
-      if (!rnd(200)) mode = rnd(3);
-      const bool need = cam_night_needs_gain(y, m, mode, light);
-      reads += need;
-      const bool a = cam_night_step(&x, m, mode, gain, 0xF8, light, t += 1000);
-      const bool b = cam_night_step(&y, m, mode, need ? gain : y.gain, 0xF8, light, t);
-      assert(a == b && x.on == y.on && x.since == y.since);
-      changes += a;
-    }
-    assert(changes > 100 && reads < 200000 / 2);
-  }
-
   // Every light level, starting by day and by night, with a sensor that follows the light: automatic mode settles,
   // never goes back and forth, and a scene that the day settings expose well ends in colour. ratio: night gain to day
   // gain in the same light, measured 34/62. The picture is between linear and gamma 2.2; not known exactly.
