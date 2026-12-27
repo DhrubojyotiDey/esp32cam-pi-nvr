@@ -240,7 +240,7 @@ static esp_err_t hardware_handler(httpd_req_t* req) {
   String j; j.reserve(1000);
   j = "{\"id\":\"" + g_host + "\",\"family\":\"" FAMILY "\",\"chip\":\"" + ESP.getChipModel() + "\",\"revision\":" + ESP.getChipRevision() +
       ",\"cores\":" + ESP.getChipCores() + ",\"mhz\":" + ESP.getCpuFreqMHz() + ",\"flash\":" + flash + ",\"psram\":" + ESP.getPsramSize() +
-      ",\"max_size\":" + (slot ? slot->size : 0) + ",\"rssi\":" + WiFi.RSSI() + ",\"starter\":\"" FW_VERSION "\",\"own_pins\":true,\"layouts\":[";
+      ",\"max_size\":" + (slot ? slot->size : 0) + ",\"rssi\":" + WiFi.RSSI() + ",\"reset_reason\":" + (int)esp_reset_reason() + ",\"starter\":\"" FW_VERSION "\",\"own_pins\":true,\"layouts\":[";
   for (int i = 0; i < n; i++) j += String(i ? "," : "") + "\"" + boards[i].name + "\"";
   j += String("],\"camera\":{\"ok\":") + (g_test.ok ? "true" : "false") + ",\"layout\":" + (g_test.layout < 0 ? String("null") : String(g_test.layout)) +
        ",\"sensor\":\"" + g_test.sensor + "\",\"pid\":" + g_test.pid + ",\"makes_jpeg\":" + (g_test.jpeg ? "true" : "false") +

@@ -486,7 +486,8 @@ class Handler(BaseHTTPRequestHandler):
             LAST_ASKED[0] = time.time()
             return self.reply(200, {"cameras": [camera_json(c, w) for c, w in workers().items() if not is_removed(c)],
                                     "removed": [{"id": c, "name": STORE.cam(c).get("name") or w["name"],
-                                                 "online": is_online(HEALTH.get(c, {})), "recording": bool(HEALTH.get(c, {}).get("recording"))} for c, w in workers().items() if is_removed(c)],
+                                                 "online": is_online(h), "recording": bool(h.get("recording"))}
+                                                for c, w in workers().items() if is_removed(c) for h in [HEALTH.get(c, {})]],
                                     "system": SYSTEM})
         m = CAM_GET.match(p)
         if m:
@@ -521,6 +522,7 @@ class Handler(BaseHTTPRequestHandler):
                         STORE.cam(m[1])["removed"] = obj.get("removed") is True
                     STORE.save()
                     log(m[1], "removed from the page" if is_removed(m[1]) else "back on the page")
+                    fw_update.record(f"{m[1]}: {'removed from the page' if is_removed(m[1]) else 'back on the page'}")
                 else:
                     errors = change(m[1], w, obj)
                 return self.reply(200, {"ok": not errors, "errors": errors, "camera": camera_json(m[1], w)})

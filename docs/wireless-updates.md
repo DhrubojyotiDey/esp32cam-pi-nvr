@@ -16,6 +16,8 @@ The first version with update support has to go in by USB, because it also chang
 
 Cameras are updated one after the other. The first failure stops the rest. The camera is offline for roughly a minute and keeps its Wi-Fi, pairing and settings.
 
+Each update is logged in `/var/lib/esp32cam-nvr/camera-setup.log`, see new-cameras.md, "When it fails".
+
 ## What protects the cameras
 - The new version goes into the unused half of the flash and starts on trial. It is kept once the camera delivers pictures and the Pi has reached it again. After a crash, a power cut or 5 minutes without that, the old version returns.
 - The Pi gives each camera a random key at first contact. The camera installs only files signed with it (HMAC-SHA256 with a one-time number, board type, size and checksum).

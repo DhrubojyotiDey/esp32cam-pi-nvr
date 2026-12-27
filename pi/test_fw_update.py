@@ -22,7 +22,7 @@ def image(board="cam", version="v2", tag=True):
 
 
 class Cam:
-    """behaviour: good, bad (goes back), silent (never returns), old (no update service, redirects like the old sketch)"""
+    """behaviour: good, bad (goes back), weak (goes back because of low voltage), silent (never returns), old (no update service, redirects like the old sketch)"""
     def __init__(self, cid, ip, behaviour="good", board="cam"):
         self.cid, self.behaviour, self.board = cid, behaviour, board
         self.version, self.build, self.key, self.last, self.trial = "v1", "11" * 8, None, "none", 0
@@ -40,6 +40,7 @@ class Cam:
                     if self.path == "/info": return self.out(200, {"type": "esp32cam", "id": cam.cid, "fw": "motion-6c"})
                     return self.out(302, {}, Location="http://127.0.0.1:1/")
                 if cam.boot > time.time(): return self.connection.close()
+                if self.path == "/info": return self.out(200, {"id": cam.cid, "reset_reason": 9 if cam.behaviour == "weak" else 3})
                 cam.nonce = os.urandom(16).hex()
                 if cam.trial and time.time() > cam.boot + .2: cam.trial, cam.last = 0, "ok"
                 self.out(200, {"id": cam.cid, "board": cam.board, "version": cam.version, "build": cam.build, "max_size": 1 << 20,
@@ -62,7 +63,7 @@ class Cam:
 
     def restart(self, b):
         self.boot = time.time() + (99 if self.behaviour == "silent" else .2)
-        if self.behaviour == "bad": self.last = "rolled_back"
+        if self.behaviour in ("bad", "weak"): self.last = "rolled_back"
         else: self.version, self.build, self.trial = fw.TAG_RE.search(b)[2].decode(), b[0xB0:0xB8].hex(), 1
 
     def close(self):
@@ -120,6 +121,15 @@ class Test(unittest.TestCase):
         call("POST", "/update", {"file": f["id"], "cameras": "all"}); job = self.finish()
         self.assertEqual((job["state"], job["cameras"]["cam-a"]["state"], job["cameras"]["cam-b"]["state"]), ("failed", "failed", "skipped"))
         self.assertIn("went back to v1", job["cameras"]["cam-a"]["text"]); self.assertEqual(b.got, [])
+
+    def test_low_voltage_is_named_and_logged(self):
+        self.cam("cam-a", "127.0.0.1", "weak"); fw.refresh(); f = call("POST", "/files", raw=image())[1]["file"]
+        call("POST", "/update", {"file": f["id"], "cameras": ["cam-a"]}); job = self.finish()
+        self.assertIn("voltage dropped too low", job["cameras"]["cam-a"]["text"])
+        lines = fw.LOG_FILE.read_text().split("--- update of cam-a to v2")[-1]
+        for words in ("cam-a: sending", "s after sending: answers with v1", "last restart: 9 (low voltage)", "cam-a: failed", "--- failed after"):
+            self.assertIn(words, lines)
+        self.assertNotIn(json.loads((fw.DIR / "keys.json").read_text())["cam-a"], fw.LOG_FILE.read_text())
 
     def test_camera_never_returns(self):
         self.cam("cam-a", "127.0.0.1", "silent"); fw.refresh(); f = call("POST", "/files", raw=image())[1]["file"]

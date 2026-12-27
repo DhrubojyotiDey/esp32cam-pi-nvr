@@ -16,6 +16,8 @@ import hmac
 import http.client
 import ipaddress
 import json
+import logging
+import logging.handlers
 import os
 import re
 import secrets
@@ -35,6 +37,9 @@ DIR = Path(os.environ.get("FIRMWARE_DIR", "/var/lib/esp32cam-nvr/firmware"))
 BUNDLED = Path(os.environ.get("FIRMWARE_BUNDLED", str(Path(__file__).resolve().parent / "firmware")))   # .bin files that come with the web app
 BOARD_PORT = int(os.environ.get("BOARD_PORT", "80"))
 CHECK_EVERY = float(os.environ.get("FIRMWARE_CHECK_EVERY", "60"))
+LOG_FILE = Path(os.environ.get("CAMERA_LOG", str(DIR.parent / "camera-setup.log")))   # finding, pairing, setting up and updating cameras
+BOARD_TRIAL = 300                                                     # WU_TRIAL_MS in wireless_update.h, in seconds
+LOW_VOLTAGE = 9                                                       # ESP_RST_BROWNOUT, the reason for the last restart
 RESULT_WAIT = float(os.environ.get("FIRMWARE_RESULT_WAIT", "480"))    # longer than the camera's own 5 minute trial
 POLL_EVERY = float(os.environ.get("FIRMWARE_POLL_EVERY", "3"))
 MAX_FILE = 8 << 20
@@ -51,8 +56,36 @@ _LAST_SCAN = {}
 ON_SETUP = []                                                         # called with (camera id, choices) after a new board was set up
 
 
+_FILE_LOG = logging.getLogger("camera-setup")
+_FILE_LOG.propagate = False
+
+
+def record(*a):
+    """Adds a line to the log file only. It never holds a Wi-Fi name, a password or an update key."""
+    try:
+        if not _FILE_LOG.handlers:
+            LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            h = logging.handlers.RotatingFileHandler(LOG_FILE, maxBytes=1 << 20, backupCount=4, encoding="utf-8")
+            h.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%d %H:%M:%S"))
+            _FILE_LOG.addHandler(h)
+            _FILE_LOG.setLevel(logging.INFO)
+        _FILE_LOG.info("%s", " ".join(str(x) for x in a).replace("\n", " "))
+    except OSError as e:
+        print("firmware: log file:", e, flush=True)
+
+
 def log(*a):
     print("firmware:", *a, flush=True)
+    record(*a)
+
+
+def _pi_state():
+    """The Pi's own condition, to tell its problems from those of a camera."""
+    try:
+        temp = f"{int(Path('/sys/class/thermal/thermal_zone0/temp').read_text()) / 1000:.0f} C"
+    except (OSError, ValueError):
+        temp = "temperature unknown"
+    return f"Pi: load {os.getloadavg()[0]:.1f}, {temp}"
 
 
 class Problem(Exception):
@@ -334,6 +367,8 @@ def _step(cid, state, text="", percent=None):
     with _LOCK:
         c = _JOB["cameras"][cid]
         changed = c["state"] != state
+        if not changed and percent is not None and percent // 25 > (c["percent"] or 0) // 25:
+            record(f"{cid}: {state} {percent} %")
         c.update(state=state, text=text, percent=percent)
         if changed:
             log(f"{cid}: {state} {text}")
@@ -369,10 +404,21 @@ def _send(cid, cam, info, data):
     return st, True
 
 
+def _low_voltage(cid, st):
+    """Did the board restart because of low voltage? Starters before starter-4 can't tell."""
+    try:
+        _, obj = ask(_HOSTS[cid], path="/hardware" if st["board"] in STARTERS else "/info")
+        why = (obj or {}).get("reset_reason")
+    except (OSError, http.client.HTTPException):
+        why = None
+    record(f"{cid}: reason for its last restart: {why if why is not None else 'not told'}{' (low voltage)' * (why == LOW_VOLTAGE)}")
+    return why == LOW_VOLTAGE
+
+
 def _result(cid, cam, info, sent):
     """Waits until the camera has decided. It needs our requests for that, see wu_poll() in wireless_update.h.
     sent = when the file went out; an answer from a camera that has been up longer than that is from before its restart."""
-    end, st = time.time() + RESULT_WAIT, None
+    end, st, before = time.time() + RESULT_WAIT, None, ""
     while time.time() < end:
         time.sleep(POLL_EVERY)
         with _BOARD_LOCK:
@@ -380,6 +426,10 @@ def _result(cid, cam, info, sent):
             if st is None and time.time() > end - RESULT_WAIT + 60:
                 st = look(cid, cam)
             _STATE[cid] = {"seen": time.time(), "st": st}
+        now = "no answer" if not st or "nonce" not in st else f"answers with {st['version']}, on trial: {st['trial']}, last update: {st.get('last')}"
+        if now != before:
+            record(f"{cid}: {time.time() - sent:.0f} s after sending: {now}" + (f", up for {st['uptime_s']} s" if now != "no answer" else ""))
+            before = now
         if not st or "nonce" not in st:
             continue
         if st["build"] == info["build"]:
@@ -387,6 +437,13 @@ def _result(cid, cam, info, sent):
                 return
             _step(cid, "checking", "The new version is running and being tested")
         elif st["uptime_s"] < time.time() - sent:
+            back = "the starter" if st["board"] in STARTERS else st["version"]
+            if _low_voltage(cid, st):
+                raise Problem(f"The board's supply voltage dropped too low while the new firmware was starting, so it went back to {back}. "
+                              "Use a 5 V, 2 A supply and a short cable, then try again")
+            if time.time() - sent < BOARD_TRIAL - 30:         # it did not even use its trial time
+                raise Problem(f"The new firmware arrived, but the board restarted by itself while starting it, so it went back to {back}. "
+                              "The usual cause is weak power: use a 5 V, 2 A supply and a short cable, then try again")
             if st["board"] in STARTERS:
                 raise Problem("The camera firmware did not get a picture or could not reach the Pi, so the board went back to the starter")
             raise Problem(f"The new version did not work, so the camera went back to {st['version']}")
@@ -443,6 +500,7 @@ def _run(cids, info, resume=None):
             if c["state"] not in ("done", "failed"):
                 c.update(state="skipped", text="Not updated", percent=None)
         _JOB.update(state="done" if ok else "failed", finished=time.time())
+        record(f"--- {_JOB['state']} after {_JOB['finished'] - _JOB['started']:.0f} s. {_pi_state()}")
         _write("job.json", _JOB)
 
 
@@ -473,6 +531,7 @@ def _begin(cids, info, **more):
     if more.get("setup"):
         _JOB["cameras"][cids[0]]["name"] = more["setup"].get("name") or ""
     _write("job.json", _JOB)
+    record(f"--- {'setup' if more.get('setup') else 'update'} of {', '.join(cids)} to {info['version']} ({info['board']}). {_pi_state()}")
     threading.Thread(target=_run, args=(cids, info), daemon=True).start()
 
 

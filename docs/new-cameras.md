@@ -32,6 +32,11 @@ A board can report its chip, flash, PSRAM and camera module, but not how the cam
 
 The S3 camera firmware is too big for "Minimal SPIFFS". At its first start on an S3 the starter therefore enlarges the two firmware areas to 6.25 MB each (3.9 MB with 8 MB flash) and restarts. If the power fails in that instant, upload it again.
 
+## When it fails
+The Pi writes everything it sees to `/var/lib/esp32cam-nvr/camera-setup.log`: searches and what they found, pairing, wiring tests, each step of an installation, when the board came back and with which version, and the reason for the board's last restart (from starter-4 on). Updates of cameras that are already set up are in it too. It keeps the last 5 MB. It holds no Wi-Fi names, passwords or keys.
+
+`E BOD: Brownout detector was triggered` in the Arduino Serial Monitor means that the supply voltage dropped too low and the board restarted. If that happens while the new firmware starts, the starter comes back. Use a 5 V, 2 A supply and a short cable.
+
 ## What protects the board
 - On the open setup network the board only takes the Wi-Fi details; it accepts no firmware and no pairing there.
 - The first Pi that installs something becomes the board's Pi. From then on only that Pi can change it.
