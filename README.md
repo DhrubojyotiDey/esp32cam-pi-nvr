@@ -47,12 +47,16 @@ a ZFS-formatted 2 TB HDD, MaixPy v0.6.3 on a MaixDuino. Resolution 1280x1024 (SX
 | `pi/*.service`, `pi/*.timer`, `pi/esp32cam-nvr.env`, `pi/install.sh` | systemd units, base config, installer |
 | `maixduino/wifi_setup.py` | MaixDuino Wi-Fi setup (LCD plus serial prompts, saves and auto-connects) |
 | `maixduino/det_test.py` | Detection benchmark: fetch from the Pi, decode, run YOLO, print timings |
-| `docs/` | Architecture, firmware, Pi, MaixDuino, troubleshooting |
+| `docs/` | [Settings for flashing each board](docs/board-settings.md), architecture, firmware, Pi, MaixDuino, troubleshooting |
 | `CLAUDE.md` | Context file for AI coding agents (Claude Code, Hermes) |
 
 ## Quick start
 
 ### 1. Flash a camera
+**Settings for every board, the newest versions, and what to do when an upload fails: [docs/board-settings.md](docs/board-settings.md).**
+New cameras get the starter (`firmware/camera_starter`) once by USB, and the Pi installs the rest over Wi-Fi: [docs/new-cameras.md](docs/new-cameras.md).
+The steps below are for the older sketch `esp32cam_stream`, without the Pi's setup page.
+
 1. Arduino IDE, install **esp32 by Espressif** (3.x). Board: **AI Thinker ESP32-CAM** (or *ESP32 Wrover Module*), PSRAM enabled.
 2. Open `firmware/esp32cam_stream/esp32cam_stream.ino`. No secrets are in the file.
 3. Boards without USB: connect an FTDI adapter (3.3 V, TX to U0R, RX to U0T, GND, 5 V) and short **IO0 to GND** while uploading.
