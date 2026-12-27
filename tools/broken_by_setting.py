@@ -8,7 +8,10 @@ Run it on the Pi:  python3 tools/broken_by_setting.py <camera address> [conditio
   bus      like "quiet", but one register of the sensor is read and written back unchanged 5 times per second
   frozen   exposure, gain and white balance stay as they are, instead of following the light
   bars     the sensor's own colour bars instead of the scene. The recording shows them, too
+  out8, out17, out25   the OV3660 hands its data over at 7.7, 16.7 or 25 MHz instead of 10
+  clock45, clock40     the OV3660 works at 45 or 40 MHz instead of 50: a tenth or a fifth fewer pictures per second
 
+Out and clock conditions are for the OV3660 at 20 MHz only; the camera is started afresh behind them (about a second).
 Without conditions: normal, frozen and bars. (normal, quiet and bus made no difference on 2026-12-27: 1.6, 1.3 and 1.4 %.)
 Person detection is as good as off during quiet, bus and bars. Nothing is saved on the camera and no picture is fetched:
 from s3-2.1 on the camera counts the damaged pictures it drops (`bad` in /status).
@@ -16,7 +19,11 @@ from s3-2.1 on the camera counts the damaged pictures it drops (`bad` in /status
 import http.client, json, sys, time
 
 BACK = "/set?save=0&every=3&aec=1&agc=1&awb=1&colorbar=0"
-CONDITIONS = {"normal": "", "quiet": "&every=300", "bus": "&every=300", "frozen": "&aec=0&agc=0&awb=0", "bars": "&colorbar=1"}
+CONDITIONS = {"normal": "", "quiet": "&every=300", "bus": "&every=300", "frozen": "&aec=0&agc=0&awb=0", "bars": "&colorbar=1",
+              # 0x3824: 100 MHz divided by this (the driver sets 10). 0x303B: times 1.67 MHz (the driver sets 30)
+              "out8": "&reg=3824:1f:0d", "out17": "&reg=3824:1f:06", "out25": "&reg=3824:1f:04",
+              "clock45": "&reg=303b:1f:1b", "clock40": "&reg=303b:1f:18"}
+CLOCKS_BACK = ("/set?save=0&reg=3824:1f:0a", "/set?save=0&reg=303b:1f:1e")
 SAME = "/set?save=0&reg=3a18:0:0"            # upper bits of the gain limit; mask 0 = keep them all
 
 
@@ -47,10 +54,15 @@ def main():
         sys.exit(f"not as usual: {other}. Somebody is testing something")
     if "bad" not in before:
         sys.exit(f"{before['fw']} does not count damaged pictures, s3-2.1 or newer does")
+    clocks = any("reg=" in CONDITIONS[name] for name in names)
+    if clocks and (before["sensor"], before["xclk"]) != ("OV3660", 20):
+        sys.exit("out and clock conditions are for an OV3660 at 20 MHz")
+    back = (BACK, *(CLOCKS_BACK if clocks else ()))
     try:
         for turn in range(turns):
             for name in names:
-                get(address, BACK)
+                for path in back:
+                    get(address, path)
                 if CONDITIONS[name]:
                     time.sleep(3)                # let exposure and colours settle before they are frozen
                     get(address, "/set?save=0" + CONDITIONS[name])
@@ -76,7 +88,10 @@ def main():
     finally:
         for _ in range(10):
             try:
-                get(address, BACK)
+                for path in back:
+                    get(address, path)
+                if clocks:                       # the same quality once more: starts the camera with all the driver's values
+                    get(address, f"/set?save=0&q={before['q']}")
                 s = json.loads(get(address, "/status"))
                 if all(s[k] == v for k, v in usual.items()):
                     print("everything is back as it was")
