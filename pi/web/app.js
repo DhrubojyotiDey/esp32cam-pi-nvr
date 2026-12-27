@@ -161,7 +161,7 @@ function drawTab() {
     t.innerHTML = `<p class="soft">Loading…</p>`; drawDetect(c.id);
   } else {
     t.innerHTML = `<div class="field"><label class="lab" for="cam-name">Name</label><input type="text" id="cam-name" maxlength="40" value="${esc(c.name)}"></div>`
-      + (k.framesize ? `<div class="field"><label class="lab" for="f-size">Resolution</label><select id="f-size" data-sel="framesize">${k.framesize.options.map(o => `<option>${o}</option>`).join("")}</select><p class="hint">The camera restarts. The new picture appears after about 20 seconds, and the recording pauses meanwhile.</p><p class="err" hidden></p></div>` : "")
+      + (k.framesize ? `<div class="field"><label class="lab" for="f-size">Resolution</label><select id="f-size" data-sel="framesize">${k.framesize.options.map(o => `<option>${o}</option>`).join("")}</select><p class="hint">The new picture can take about 20 seconds to appear. The recording has a short gap meanwhile.</p><p class="err" hidden></p></div>` : "")
       + (k.quality ? `<div class="field"><label class="lab" for="f-q">Picture detail</label><select id="f-q" data-sel="quality"><option value="10">Best</option><option value="15">High</option><option value="25">Medium</option><option value="40">Low, smoothest on weak Wi-Fi</option></select></div>` : "")
       + (k.fps ? `<div class="field"><label class="lab" for="s-fps">Frame rate limit<output></output></label><input type="range" id="s-fps" data-k="fps" min="1" max="${k.fps.max}" step="1"></div>` : "")
       + `<div id="dev"></div><dl class="kv" id="kv"></dl><div class="btns" style="margin-top:20px"><button class="btn danger" data-a="remove">Remove from page</button></div>`;
@@ -301,7 +301,8 @@ const stateText = j => [STATES[j.state] + (j.percent != null && ["building", "se
 const fwOpen = () => $("#sheet").open && $("#fw"), newsOpen = () => $("#sheet").open && $("#news-fw");
 const fwName = c => cam(c.id)?.name || c.name;
 const fwOffers = () => (fw?.cameras || []).filter(c => cam(c.id) && c.can_update && c.update?.newer), fwKey = c => c.id + ":" + c.update.version;
-const fwJob = c => { const j = fw.job?.cameras[c.id]; return j && !fw.job.setup && (fw.job.state === "running" || Date.now() / 1000 - fw.job.finished < 3600) ? j : null };
+const fwJob = c => { const j = fw.job?.cameras[c.id]; if (!j || fw.job.setup) return null; if (fw.job.state === "running") return j;
+  return Date.now() / 1000 - fw.job.finished < 3600 && !(c.update?.newer && (j.state === "done" || c.update.version !== fw.job.file.version)) ? j : null };
 const STEPS = [["pausing", "Pause the recording"], ["sending", "Send the new version"], ["restarting", "Restart and test it"], ["resuming", "Back in service"]];
 function fwSteps(j) {
   const at = j.state === "done" ? 4 : j.state === "checking" ? 2 : STEPS.findIndex(s => s[0] === j.state);

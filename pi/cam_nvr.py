@@ -541,6 +541,16 @@ def pair_camera(url):
 HOLD = {"until": 0.0, "active": threading.Event()}      # while its firmware is updated, the camera is left alone
 
 
+REOPEN = [0.0]      # when to open the stream again: OpenCV scales every picture to the size the stream began with
+
+
+def reopen_due():
+    if REOPEN[0] and time.monotonic() > REOPEN[0]:
+        REOPEN[0] = 0.0
+        return True
+    return False
+
+
 def on_hold():
     return time.monotonic() < HOLD["until"]
 
@@ -584,7 +594,11 @@ def capture_loop():
             continue
         log("camera connected")
         backoff = 1
+        again = False
         while not STOP.is_set() and not on_hold():
+            again = reopen_due()
+            if again:
+                break
             ok, frame = cap.read()
             if not ok or frame is None:
                 break
@@ -608,7 +622,9 @@ def capture_loop():
                         S.jpeg_id += 1
                         S.cond.notify_all()
         cap.release()
-        if on_hold():
+        if again:
+            log("new resolution, opening the stream again")
+        if again or on_hold():
             continue
         log("camera stream lost, reconnecting")
         STOP.wait(2)
@@ -953,6 +969,8 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as e:
             self._send(400,"application/json",json.dumps({"ok":False,"error":str(e)}).encode());return
         self._ask_camera("/settings?"+urllib.parse.urlencode(values),5)
+        if "framesize" in values:
+            REOPEN[0]=time.monotonic()+3          # the board needs a moment to change over; one that restarts ends the stream itself
 
     def _view_set(self):
         global VIEW
