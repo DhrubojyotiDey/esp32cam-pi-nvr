@@ -39,7 +39,7 @@
 #include "wireless_update.h"
 #include "camera_module.h"
 
-#define FW_VERSION "starter-3"
+#define FW_VERSION "starter-4"
 #if CONFIG_IDF_TARGET_ESP32S3
 #include "esp32s3/rom/crc.h"
 #define FW_BOARD   "starter-esp32s3"
@@ -445,13 +445,13 @@ void loop() {
     if (g_join != JOIN_OK) { delay(5); return; }
   }
   wu_poll();
-  if (g_has_creds && !wu_busy) {
+  if (g_has_creds) {                    // also while an update arrives: after a short drop the transfer goes on
     static uint32_t down = 0;
     const bool online = WiFi.status() == WL_CONNECTED;
     if (wifi_retry_due(millis(), online, WiFi.STA.connected())) WiFi.reconnect();
     if (online) down = 0;
     else if (!down) down = millis() | 1;
-    else if ((int32_t)(millis() - down) > 60000) ESP.restart();
+    else if (!wu_busy && (int32_t)(millis() - down) > 60000) ESP.restart();     // an update gives up and restarts by itself
   }
   delay(g_portal ? 5 : 200);
 }

@@ -51,7 +51,7 @@ try:
     r = call("POST", f"/{CID}/test", {"wiring": 3}); check("wrong wiring: no picture", not r[1]["ready"], r[1]["problem"])
     r = install("cam-good", wiring=3); check("install refuses a wiring without a picture", r[0] == 400, r[1])
     r = install("cam-s3"); check("install refuses firmware for another chip", r[0] == 400, r[1])
-    check("nothing was installed", state()["version"] == "starter-3" and state()["last"] == "none")
+    check("nothing was installed", state()["version"] == "starter-4" and state()["last"] == "none")
 
     for bad, words in ((text(OWN[:15]), "16 pin numbers"), (text(OWN + [1]), "16 pin numbers"), ("", "16 pin numbers"), ("1,,2", "16 pin numbers"),
                        (text(OWN) + ",", "16 pin numbers"), ("x" * 90, "16 pin numbers"), ("9" * 400, "unknown wiring"), (text(changed(2, -1)), "XCLK"),
@@ -76,7 +76,7 @@ try:
     call("POST", "/scan")
 
     r = install("cam-dark"); s = state()
-    check("firmware without a picture: the starter is back", r[0] == "failed" and s["version"] == "starter-3", r)
+    check("firmware without a picture: the starter is back", r[0] == "failed" and s["version"] == "starter-4", r)
     check("the board can be set up again", call("POST", "/scan")[1]["boards"][0]["ready"])
     got = []; fw.ON_SETUP.append(lambda c, x: got.append((c, x)))
     r = install("cam-good", name="Garage", settings={"mirror": True}); s = state()
