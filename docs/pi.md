@@ -25,7 +25,7 @@ Options: `X264_PRESET=ultrafast`, `ENCODER=h264_v4l2m2m` (hardware encoder, bitr
 | `STREAM_PORT`, `STREAM_FPS`, `STREAM_QUALITY` | 8081, 8, 70 | Live view |
 | `STREAM_USER`, `STREAM_PASS` | empty | Optional login for the live view |
 | `MOTION_FPS` | 8 | Pictures per second searched for motion, so the frame rate of the video does not depend on it |
-| `PERSON_CHECK` | 0 | 1 = while something moves, the Pi's own detector looks for a person and raises the alert ([person_check.py](../pi/person_check.py)). For cameras whose own detection is missing or weak. It runs at low priority: up to twice a second where the picture is usually still, every 4 s where something moves all the time |
+| `PERSON_CHECK` | 0 | 1 = while something moves, the Pi's own detector looks for a person and raises the alert ([person_check.py](../pi/person_check.py)). For cameras whose own detection is missing or weak. It runs at low priority: up to twice a second where the picture is usually still, every 3 s where something moves all the time |
 | `PERSON_CONF` | 0.45 | How sure the Pi's detector must be for that |
 | `DETECT_WIDTH`, `MOTION_SENS`, `MOTION_MIN_AREA_PCT`, `MOTION_HOLD`, `SNAPSHOT_EVERY` | 320, 32, 0.15, 3, 30 | Motion detection |
 | `WATCHDOG_SECONDS` | 90 | Restart a stalled stream |

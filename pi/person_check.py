@@ -13,10 +13,10 @@ import numpy as np
 PERSON_CONF = 0.45       # how sure the detector must be. A person close to the camera and cut off by its edge gets 0.4 to 0.6
 MIN_HEIGHT = 0.12        # of the picture. With a wide lens somebody a few metres away has 0.22 to 0.27 (2026-12-27)
 NEEDED, WINDOW = 2, 6.0  # so many pictures with a person within so many seconds
-QUICK, SLOW = 0.5, 4.0   # seconds between two looks
-AT_ONCE, REFILL = 12, 0.1    # so many quick looks in a row, and how many come back per second
+QUICK, SLOW = 0.5, 3.0   # seconds between two looks
+AT_ONCE, REFILL = 30, 0.2    # so many quick looks in a row, and how many come back per second
 CELLS = (16, 12)         # the picture is divided into so many columns and rows, to learn where it usually moves
-MEMORY = 120.0           # seconds; how long that takes
+MEMORY = 600.0           # seconds; how long that takes. With 120, a visitor's own place was "usual" after 6 s
 USUAL = 0.05             # share of the time from which on motion in a place is nothing special
 QUIET = 60.0             # seconds after an alert in which nobody is looked for
 STILL = 3.0              # somebody who stops moving is looked for this much longer

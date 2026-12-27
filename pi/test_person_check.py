@@ -72,10 +72,16 @@ class Rules(unittest.TestCase):
         c = PersonCheck()
         tree = lambda t: [(700, 100, 200, 300)] if t % 6 < 2 else []         # now and then, a third of the time
         looks, _ = self.watch(c, 0, 600, tree)
-        self.assertLessEqual(len([t for t in looks if t > 120]), 480 / 4 + 1, "at most one look in 4 seconds")
+        self.assertLessEqual(len([t for t in looks if t > 200]), 400 / 3 + 1, "at most one look in 3 seconds")
         came = lambda t: tree(t) + [(100, 400, 60, 170)]
         looks, alert = self.watch(c, 600, 30, came, lambda t: person(x=95, y=390, w=70, h=180) if t > 601 else [])
         self.assertTrue(alert and alert - 601 < 1.2, (looks, alert))
+
+    def test_a_visitor_who_is_not_recognised_at_once(self):
+        c = PersonCheck()                                  # as in the recording of 2026-12-27: 10 s from the first move to the first find
+        self.watch(c, 0, 600, lambda t: [(700, 100, 200, 300)] if t % 6 < 2 else [])
+        looks, alert = self.watch(c, 600, 30, lambda t: [(420, 550, 70, 180)], lambda t: person(x=420, y=550, w=70, h=170) if t > 610 else [])
+        self.assertTrue(alert and alert - 610 < 1.2, (looks, alert))
 
     def test_a_visitor_in_front_of_the_tree(self):
         c = PersonCheck()
@@ -87,7 +93,7 @@ class Rules(unittest.TestCase):
     def test_no_more_than_a_few_quick_looks_at_changing_places(self):
         c = PersonCheck()                                  # rain, or a light that goes on and off
         looks, _ = self.watch(c, 0, 600, lambda t: [(int(t * 7919) % 900, int(t * 104729) % 600, 100, 100)])
-        self.assertLess(len(looks), 600 * .4)
+        self.assertLess(len(looks), 600 * .55)
 
 
 class FromPictureToAlert(unittest.TestCase):
