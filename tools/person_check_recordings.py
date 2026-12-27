@@ -46,7 +46,7 @@ def main():
             frame[H - 40:, :320] = 0
             boxes = motion._search(frame) or ([(0, 0, W, H)] if motion.flood else [])
             moving += bool(boxes)
-            if not check.wants(t, boxes):
+            if not check.wants(t, boxes, (W, H)):
                 continue
             t0 = time.time()
             items = nanodet.detect(model, frame, .25, ["person"])

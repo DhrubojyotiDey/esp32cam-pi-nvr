@@ -426,7 +426,7 @@ class PiDetector:
     def offer(self, frame, boxes=()):
         now = time.time()
         with self.lock:
-            look = self.person is not None and self.person.wants(now, list(boxes))
+            look = self.person is not None and self.person.wants(now, list(boxes), frame.shape[1::-1])
             enabled = self.enabled and now - self.last >= PI_DETECT_INTERVAL
         if not enabled and not look: return
         self.last = now

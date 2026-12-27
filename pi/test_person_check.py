@@ -15,7 +15,7 @@ os.environ.update(CONF_DIR=str(W / "conf"), CAMERAS_JSON=str(W / "none"), HUB_DB
 sys.path.insert(0, str(HERE))
 import cv2, numpy as np
 import cam_nvr, nanodet, nvr_hub as hub
-from person_check import PersonCheck, PATIENCE
+from person_check import PersonCheck
 
 hub.init_db()
 MOVE = [(100, 100, 50, 50)]
@@ -25,42 +25,69 @@ def person(conf=.5, x=90, y=50, w=100, h=300, label="person"):
     return [{"label": label, "conf": conf, "x": x, "y": y, "w": w, "h": h}]
 
 
+SIZE = (1024, 768)
+
+
 class Rules(unittest.TestCase):
     def test_looks_only_while_something_moves(self):
         c = PersonCheck()
-        self.assertFalse(c.wants(0, []))
-        self.assertTrue(c.wants(1, MOVE))
-        self.assertFalse(c.wants(1.2, MOVE), "at most two looks per second")
-        self.assertTrue(c.wants(1.6, []), "somebody who stops moving")
-        self.assertFalse(c.wants(5, []))
+        self.assertFalse(c.wants(0, [], SIZE))
+        self.assertTrue(c.wants(1, MOVE, SIZE))
+        self.assertFalse(c.wants(1.2, MOVE, SIZE), "at most two looks per second")
+        self.assertTrue(c.wants(1.6, [], SIZE), "somebody who stops moving")
+        self.assertFalse(c.wants(5, [], SIZE))
 
     def test_two_looks_make_an_alert_and_then_it_is_quiet(self):
         c = PersonCheck()
-        c.wants(1, MOVE)
+        c.wants(1, MOVE, SIZE)
         self.assertIsNone(c.found(1, person(.5), 768, "a"))
-        c.wants(2, MOVE)
+        c.wants(2, MOVE, SIZE)
         self.assertEqual(c.found(2, person(.47), 768, "b"), (.5, "a"))
-        self.assertFalse(c.wants(30, MOVE))
-        self.assertTrue(c.wants(63, MOVE))
+        self.assertFalse(c.wants(30, MOVE, SIZE))
+        self.assertTrue(c.wants(63, MOVE, SIZE))
 
     def test_what_does_not_count(self):
         for items in ([], person(.44), person(h=80), person(x=600, y=400), person(label="dog")):
             c = PersonCheck()
             for t in (1, 2, 3, 4):
-                c.wants(t, MOVE)
+                c.wants(t, MOVE, SIZE)
                 self.assertIsNone(c.found(t, items, 768), items)
         c = PersonCheck()                                  # too far apart
-        for t in (1, 6, 11):
-            c.wants(t, MOVE)
+        for t in (1, 9, 17):
+            c.wants(t, MOVE, SIZE)
             self.assertIsNone(c.found(t, person(), 768))
 
-    def test_fewer_looks_at_something_that_keeps_moving(self):
-        c, looks = PersonCheck(), 0
-        for i in range(8 * 60):
-            if c.wants(i / 8, MOVE):
-                looks += 1
-                c.found(i / 8, [], 768)
-        self.assertTrue(PATIENCE + 20 <= looks <= PATIENCE + 30, looks)
+    def watch(self, c, begin, seconds, boxes, items=()):
+        """8 pictures per second. boxes, items: functions of the time. Returns the times of the looks and of the alert."""
+        looks = []
+        for i in range(int(seconds * 8)):
+            t = begin + i / 8
+            if c.wants(t, boxes(t), SIZE):
+                looks.append(t)
+                if c.found(t, items(t) if items else [], 768):
+                    return looks, t
+        return looks, None
+
+    def test_a_tree_gets_few_looks_and_a_visitor_quick_ones(self):
+        c = PersonCheck()
+        tree = lambda t: [(700, 100, 200, 300)] if t % 6 < 2 else []         # now and then, a third of the time
+        looks, _ = self.watch(c, 0, 600, tree)
+        self.assertLessEqual(len([t for t in looks if t > 120]), 480 / 4 + 1, "at most one look in 4 seconds")
+        came = lambda t: tree(t) + [(100, 400, 60, 170)]
+        looks, alert = self.watch(c, 600, 30, came, lambda t: person(x=95, y=390, w=70, h=180) if t > 601 else [])
+        self.assertTrue(alert and alert - 601 < 1.2, (looks, alert))
+
+    def test_a_visitor_in_front_of_the_tree(self):
+        c = PersonCheck()
+        tree = lambda t: [(700, 100, 200, 300)] if t % 6 < 2 else []
+        self.watch(c, 0, 600, tree)
+        looks, alert = self.watch(c, 600, 30, lambda t: [(700, 100, 200, 300)], lambda t: person(x=750, y=150))
+        self.assertTrue(alert and alert - 600 < 5, (looks, alert))
+
+    def test_no_more_than_a_few_quick_looks_at_changing_places(self):
+        c = PersonCheck()                                  # rain, or a light that goes on and off
+        looks, _ = self.watch(c, 0, 600, lambda t: [(int(t * 7919) % 900, int(t * 104729) % 600, 100, 100)])
+        self.assertLess(len(looks), 600 * .4)
 
 
 class FromPictureToAlert(unittest.TestCase):
