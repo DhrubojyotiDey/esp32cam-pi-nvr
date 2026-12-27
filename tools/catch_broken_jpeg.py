@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Catches damaged pictures of an ESP32 camera, byte for byte as the camera sent them, and says what they look like.
 
-Run it on the Pi:  python3 tools/catch_broken_jpeg.py 192.168.0.160 --minutes 5 --out /storage/cam/broken
+Run it on the Pi:  python3 tools/catch_broken_jpeg.py <camera address> --minutes 5 --out /storage/cam/broken
 It asks for /capture a few times per second next to the recorder, which keeps running. Only damaged pictures are kept,
 each with the good one before it. The pictures show your home: don't put them in the public repository.
 
