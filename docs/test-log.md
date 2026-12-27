@@ -638,3 +638,14 @@ After the owner moved the camera: -43 dBm, 21.2 of 23.2 pictures/s sent, 1056 kB
 | 32 again | 26.6 | 23.5 | 1156 | 81 | 12 / 82 |
 
 16 is slower, and 44 lies between the two runs with 32. So 32 stays the default. One minute each with a good signal; nothing is known about 44 with a weak one.
+
+### 2026-12-27 `motion-13` and `s3-2.0`: several Wi-Fi networks, without a camera
+**Nothing of this has run on a real camera or a real router yet.** Both firmwares and the starter for the ESP32-CAM compile; the starter for the S3 was not compiled again (only a comment in it changed).
+
+| Test | Result |
+|---|---|
+| `firmware/test_wifi_networks`: the network code on a PC with a pretend radio, 28 situations (wrong password, network gone, no Pi, weak signal, lost connection, forgetting, full list, 49 days; from the review: the Pi off for a while, a password refused for a minute, a network without the Pi or without addresses, short losses) | all passed |
+| `pi/test_wifi_networks.py`: web app and recorder with pretend cameras, 15 tests (there and back with a new address, three kinds of failure, saving on two cameras, older firmware, no password in answers or the log) | all passed |
+| The page in Chromium at 1280x850 and 390x844, light and dark, with pretend cameras: look for networks, wrong password, then the right one | works, no script errors |
+
+Still to do on the cameras: a second network there and back, a wrong password, a network without the Pi, and whether looking around disturbs the stream.

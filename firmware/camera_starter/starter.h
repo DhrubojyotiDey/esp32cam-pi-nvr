@@ -39,7 +39,7 @@
 #include "wireless_update.h"
 #include "camera_module.h"
 
-#define FW_VERSION "starter-3"
+#define FW_VERSION "starter-4"
 #if CONFIG_IDF_TARGET_ESP32S3
 #include "esp32s3/rom/crc.h"
 #define FW_BOARD   "starter-esp32s3"
@@ -240,7 +240,7 @@ static esp_err_t hardware_handler(httpd_req_t* req) {
   String j; j.reserve(1000);
   j = "{\"id\":\"" + g_host + "\",\"family\":\"" FAMILY "\",\"chip\":\"" + ESP.getChipModel() + "\",\"revision\":" + ESP.getChipRevision() +
       ",\"cores\":" + ESP.getChipCores() + ",\"mhz\":" + ESP.getCpuFreqMHz() + ",\"flash\":" + flash + ",\"psram\":" + ESP.getPsramSize() +
-      ",\"max_size\":" + (slot ? slot->size : 0) + ",\"rssi\":" + WiFi.RSSI() + ",\"starter\":\"" FW_VERSION "\",\"own_pins\":true,\"layouts\":[";
+      ",\"max_size\":" + (slot ? slot->size : 0) + ",\"rssi\":" + WiFi.RSSI() + ",\"reset_reason\":" + (int)esp_reset_reason() + ",\"starter\":\"" FW_VERSION "\",\"own_pins\":true,\"layouts\":[";
   for (int i = 0; i < n; i++) j += String(i ? "," : "") + "\"" + boards[i].name + "\"";
   j += String("],\"camera\":{\"ok\":") + (g_test.ok ? "true" : "false") + ",\"layout\":" + (g_test.layout < 0 ? String("null") : String(g_test.layout)) +
        ",\"sensor\":\"" + g_test.sensor + "\",\"pid\":" + g_test.pid + ",\"makes_jpeg\":" + (g_test.jpeg ? "true" : "false") +
@@ -445,13 +445,13 @@ void loop() {
     if (g_join != JOIN_OK) { delay(5); return; }
   }
   wu_poll();
-  if (g_has_creds && !wu_busy) {
+  if (g_has_creds) {                    // also while an update arrives: after a short drop the transfer goes on
     static uint32_t down = 0;
     const bool online = WiFi.status() == WL_CONNECTED;
     if (wifi_retry_due(millis(), online, WiFi.STA.connected())) WiFi.reconnect();
     if (online) down = 0;
     else if (!down) down = millis() | 1;
-    else if ((int32_t)(millis() - down) > 60000) ESP.restart();
+    else if (!wu_busy && (int32_t)(millis() - down) > 60000) ESP.restart();     // an update gives up and restarts by itself
   }
   delay(g_portal ? 5 : 200);
 }

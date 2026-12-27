@@ -16,8 +16,8 @@ The two camera boards use the same folder. The **starter** goes on once by USB; 
 
 | Board | Camera firmware | Installed by |
 |---|---|---|
-| Generic ESP32-CAM | `motion-11` | Pi page: Page settings > Camera firmware |
-| ESP32-S3 camera | `s3-1.8` | Pi page: Page settings > Camera firmware |
+| Generic ESP32-CAM | `motion-13` | Pi page: Page settings > Camera firmware |
+| ESP32-S3 camera | `s3-2.0` | Pi page: Page settings > Camera firmware |
 | MaixDuino | K210: `maixpy_fastjpeg_v11`; ESP32: `maixlink` | USB, see [below](#maixduino) |
 | Both cameras, first upload by USB | the starter; its number is `FW_VERSION` in [starter.h](../firmware/camera_starter/starter.h) | Arduino IDE |
 

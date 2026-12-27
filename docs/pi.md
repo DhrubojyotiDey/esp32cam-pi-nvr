@@ -44,6 +44,7 @@ Discovery (`cam_discover.py`) variables: `STORAGE_ROOT`, `RUN_USER`, `FIRST_PORT
 `http://<pi-ip>:8092/` is the phone and desktop page. It runs beside the hub and does not replace it.
 
 - `pi/webapp.py` serves `pi/web/` and keeps one set of wanted settings per camera in `/var/lib/esp32cam-nvr/webapp.json`. A setting goes to the board when the board's `GET /settings` lists it, and to the recorder's `POST /view` otherwise. It is sent again when a camera returns after a restart or upload.
+- `pi/wifi_networks.py` reads the signal strength and changes the Wi-Fi of a camera, see [wifi-networks.md](wifi-networks.md). `pi/camera_address.py` remembers where each camera was found; the recorders use it too, so a camera with a new address keeps recording.
 - `pi/view.py` does the Pi's share: mirror, rotate, colour, sharpness and night. Recordings, motion and detection boxes all use the changed picture.
 - Install or update: `sudo ./install_webapp.sh`. It makes a backup, checks that the cameras come back and undoes itself if they don't.
 - A day with more than one picture size (a camera was turned) is not merged into one daily file.

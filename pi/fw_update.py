@@ -6,7 +6,10 @@ The other half is firmware/common/wireless_update.h on the cameras, which explai
 
 Firmware files come from the Arduino IDE (Sketch > Export Compiled Binary) or ESP-IDF and are uploaded
 on the page. "Update" sends one to one camera or to all cameras of that type, one after the other, and
-stops at the first failure, so a bad version can never reach every camera.
+stops at the first failure, so a bad version can never reach every camera. The recorder of the camera is paused while the
+file is sent, which also leaves the camera's whole Wi-Fi link to it, and the job ends when the picture is back.
+
+New versions come with the web app or from the owner's GitHub repository, which is looked through every few hours.
 
 There is no password (the owner's decision, 2026-12-26): whoever is in the home network can add, delete and install firmware.
 Other web sites can't, because their pages may not send these content types to the Pi.
@@ -16,6 +19,8 @@ import hmac
 import http.client
 import ipaddress
 import json
+import logging
+import logging.handlers
 import os
 import re
 import secrets
@@ -27,6 +32,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import camera_address
 import fw_build
 
 CONF_DIR = Path(os.environ.get("CONF_DIR", "/etc/esp32cam-nvr.d"))
@@ -35,6 +41,12 @@ DIR = Path(os.environ.get("FIRMWARE_DIR", "/var/lib/esp32cam-nvr/firmware"))
 BUNDLED = Path(os.environ.get("FIRMWARE_BUNDLED", str(Path(__file__).resolve().parent / "firmware")))   # .bin files that come with the web app
 BOARD_PORT = int(os.environ.get("BOARD_PORT", "80"))
 CHECK_EVERY = float(os.environ.get("FIRMWARE_CHECK_EVERY", "60"))
+LOG_FILE = Path(os.environ.get("CAMERA_LOG", str(DIR.parent / "camera-setup.log")))   # finding, pairing, setting up and updating cameras
+RESUME_WAIT = float(os.environ.get("FIRMWARE_RESUME_WAIT", "60"))      # for the first picture after an update
+SEARCH_EVERY = float(os.environ.get("FIRMWARE_SEARCH_EVERY", "21600"))   # looking for new versions on GitHub, seconds; 0 = never
+HOLD = 120                                                            # the recorder starts again by itself after this time
+BOARD_TRIAL = 300                                                     # WU_TRIAL_MS in wireless_update.h, in seconds
+LOW_VOLTAGE = 9                                                       # ESP_RST_BROWNOUT, the reason for the last restart
 RESULT_WAIT = float(os.environ.get("FIRMWARE_RESULT_WAIT", "480"))    # longer than the camera's own 5 minute trial
 POLL_EVERY = float(os.environ.get("FIRMWARE_POLL_EVERY", "3"))
 MAX_FILE = 8 << 20
@@ -51,8 +63,36 @@ _LAST_SCAN = {}
 ON_SETUP = []                                                         # called with (camera id, choices) after a new board was set up
 
 
+_FILE_LOG = logging.getLogger("camera-setup")
+_FILE_LOG.propagate = False
+
+
+def record(*a):
+    """Adds a line to the log file only. It never holds a Wi-Fi name, a password or an update key."""
+    try:
+        if not _FILE_LOG.handlers:
+            LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            h = logging.handlers.RotatingFileHandler(LOG_FILE, maxBytes=1 << 20, backupCount=4, encoding="utf-8")
+            h.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%d %H:%M:%S"))
+            _FILE_LOG.addHandler(h)
+            _FILE_LOG.setLevel(logging.INFO)
+        _FILE_LOG.info("%s", " ".join(str(x) for x in a).replace("\n", " "))
+    except OSError as e:
+        print("firmware: log file:", e, flush=True)
+
+
 def log(*a):
     print("firmware:", *a, flush=True)
+    record(*a)
+
+
+def _pi_state():
+    """The Pi's own condition, to tell its problems from those of a camera."""
+    try:
+        temp = f"{int(Path('/sys/class/thermal/thermal_zone0/temp').read_text()) / 1000:.0f} C"
+    except (OSError, ValueError):
+        temp = "temperature unknown"
+    return f"Pi: load {os.getloadavg()[0]:.1f}, {temp}"
 
 
 class Problem(Exception):
@@ -167,7 +207,7 @@ def cameras():
         cid = env.get("CAM_ID", f.stem)
         if ID_RE.fullmatch(cid) and env.get("STREAM_PORT"):     # doorbell.env and the like are not cameras
             out[cid] = {"name": names.get(cid) or cid, "push": env.get("PUSH_MODE") == "1",
-                        "host": urlsplit(env.get("CAM_URL", "")).hostname}
+                        "host": urlsplit(env.get("CAM_URL", "")).hostname, "port": env["STREAM_PORT"]}
     return out
 
 
@@ -217,7 +257,7 @@ def _is(cid, host, timeout=5):
 
 def _scan(cid):
     """Looks for a camera whose address has changed. At most every 2 minutes per camera."""
-    if time.time() - _LAST_SCAN.get(cid, 0) < 120:
+    if time.time() - _LAST_SCAN.get(cid, 0) < 120 or not camera_address.may_search(cid, 40):      # a recorder may have just done it
         return None
     _LAST_SCAN[cid] = time.time()
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -232,6 +272,7 @@ def _scan(cid):
         for host, st in ex.map(lambda h: (h, _is(cid, h, 1)), [str(h) for h in net.hosts()]):
             if st:
                 _HOSTS[cid] = host
+                camera_address.put(cid, host)
                 return st
     return None
 
@@ -239,7 +280,7 @@ def _scan(cid):
 def look(cid, cam, scan=True):
     """Current state of a camera, None when it does not answer."""
     unnamed = None
-    for host in dict.fromkeys(h for h in (_HOSTS.get(cid), cam["host"], cid + ".local") if h):
+    for host in dict.fromkeys(h for h in (_HOSTS.get(cid), camera_address.get(cid), cam["host"], cid + ".local") if h):
         st = _is(cid, host)
         if st:
             _HOSTS[cid] = host
@@ -334,10 +375,51 @@ def _step(cid, state, text="", percent=None):
     with _LOCK:
         c = _JOB["cameras"][cid]
         changed = c["state"] != state
+        if not changed and percent is not None and percent // 25 > (c["percent"] or 0) // 25:
+            record(f"{cid}: {state} {percent} %")
         c.update(state=state, text=text, percent=percent)
         if changed:
             log(f"{cid}: {state} {text}")
             _write("job.json", _JOB)
+
+
+def _recorder(cam, path, body=None):
+    """The answer of this camera's recorder on the Pi, or None. A new board has no recorder yet."""
+    if not str(cam.get("port", "")).isdigit():
+        return None
+    c = http.client.HTTPConnection("127.0.0.1", int(cam["port"]), timeout=12)
+    try:
+        c.request("POST" if body else "GET", path, json.dumps(body) if body else None, {"Content-Type": "application/json"})
+        r = c.getresponse()
+        obj = json.loads(r.read(1 << 16))
+        return obj if r.status == 200 and isinstance(obj, dict) else None
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+    finally:
+        c.close()
+
+
+def _pause(cid, cam):
+    """Pauses the recording. Without it the update still works, as the recorder just loses the camera for a while."""
+    if not str(cam.get("port", "")).isdigit():
+        return False
+    _step(cid, "pausing")
+    got = _recorder(cam, "/hold", {"seconds": HOLD})
+    if not got:
+        log(f"{cid}: its recorder could not be paused, going on without that")
+    return bool(got)
+
+
+def _back(cid, cam):
+    """Waits for a new picture. Returns what to tell the person when none came."""
+    _step(cid, "resuming")
+    end = time.time() + RESUME_WAIT
+    while time.time() < end:
+        h = _recorder(cam, "/health") or {}
+        if h.get("recording") and not h.get("paused") and (h.get("last_frame_age_s") if h.get("last_frame_age_s") is not None else 99) < 3:
+            return ""
+        time.sleep(min(1, POLL_EVERY))
+    return "The new version is running, but there is no picture on the Pi yet"
 
 
 def _send(cid, cam, info, data):
@@ -359,20 +441,38 @@ def _send(cid, cam, info, data):
     if not key:
         raise Problem("The camera accepts updates from another Pi only. Upload the firmware once by USB to reset that")
     text = f"{st['nonce']}|{info['board']}|{info['size']}|{info['sha256']}"
+    held = [time.time()]
+
+    def progress(n):
+        _step(cid, "sending", "", int(100 * n / info["size"]))
+        if cam.get("held") and time.time() - held[0] > HOLD / 4:       # a slow link: keep the recorder paused
+            held[0] = time.time()
+            _recorder(cam, "/hold", {"seconds": HOLD})
     mac = hmac.new(bytes.fromhex(key), text.encode(), hashlib.sha256).hexdigest()
     status, obj = ask(_HOSTS[cid], "POST", "/update", data, timeout=60, headers={
         "Content-Type": "application/octet-stream", "X-Update-Board": info["board"],
         "X-Update-Sha256": info["sha256"], "X-Update-Mac": mac},
-        progress=lambda n: _step(cid, "sending", "", int(100 * n / info["size"])))
+        progress=progress)
     if status != 200:
         raise Problem("The camera refused the update: " + ((obj or {}).get("error") or f"answer {status}"))
     return st, True
 
 
+def _low_voltage(cid, st):
+    """Did the board restart because of low voltage? Starters before starter-4 can't tell."""
+    try:
+        _, obj = ask(_HOSTS[cid], path="/hardware" if st["board"] in STARTERS else "/info")
+        why = (obj or {}).get("reset_reason")
+    except (OSError, http.client.HTTPException):
+        why = None
+    record(f"{cid}: reason for its last restart: {why if why is not None else 'not told'}{' (low voltage)' * (why == LOW_VOLTAGE)}")
+    return why == LOW_VOLTAGE
+
+
 def _result(cid, cam, info, sent):
     """Waits until the camera has decided. It needs our requests for that, see wu_poll() in wireless_update.h.
     sent = when the file went out; an answer from a camera that has been up longer than that is from before its restart."""
-    end, st = time.time() + RESULT_WAIT, None
+    end, st, before = time.time() + RESULT_WAIT, None, ""
     while time.time() < end:
         time.sleep(POLL_EVERY)
         with _BOARD_LOCK:
@@ -380,6 +480,10 @@ def _result(cid, cam, info, sent):
             if st is None and time.time() > end - RESULT_WAIT + 60:
                 st = look(cid, cam)
             _STATE[cid] = {"seen": time.time(), "st": st}
+        now = "no answer" if not st or "nonce" not in st else f"answers with {st['version']}, on trial: {st['trial']}, last update: {st.get('last')}"
+        if now != before:
+            record(f"{cid}: {time.time() - sent:.0f} s after sending: {now}" + (f", up for {st['uptime_s']} s" if now != "no answer" else ""))
+            before = now
         if not st or "nonce" not in st:
             continue
         if st["build"] == info["build"]:
@@ -387,6 +491,13 @@ def _result(cid, cam, info, sent):
                 return
             _step(cid, "checking", "The new version is running and being tested")
         elif st["uptime_s"] < time.time() - sent:
+            back = "the starter" if st["board"] in STARTERS else st["version"]
+            if _low_voltage(cid, st):
+                raise Problem(f"The board's supply voltage dropped too low while the new firmware was starting, so it went back to {back}. "
+                              "Use a 5 V, 2 A supply and a short cable, then try again")
+            if time.time() - sent < BOARD_TRIAL - 30:         # it did not even use its trial time
+                raise Problem(f"The new firmware arrived, but the board restarted by itself while starting it, so it went back to {back}. "
+                              "The usual cause is weak power: use a 5 V, 2 A supply and a short cable, then try again")
             if st["board"] in STARTERS:
                 raise Problem("The camera firmware did not get a picture or could not reach the Pi, so the board went back to the starter")
             raise Problem(f"The new version did not work, so the camera went back to {st['version']}")
@@ -408,11 +519,13 @@ def _run(cids, info, resume=None):
         data = b"" if resume or not cids else (DIR / (info["id"] + ".bin")).read_bytes()
         cams = {**cameras(), **_JOB.get("extra", {})}
         for cid in cids:
+            held = False
             try:
                 if cid not in cams:
                     raise Problem("The camera is no longer set up on the Pi")
                 sent = True
                 if resume != cid:
+                    held = cams[cid]["held"] = _pause(cid, cams[cid])
                     _step(cid, "sending", "", 0)
                     try:
                         with _BOARD_LOCK:
@@ -420,11 +533,15 @@ def _run(cids, info, resume=None):
                     except (OSError, http.client.HTTPException) as e:
                         log(f"{cid}: {e!r}")
                         raise Problem("The connection broke while sending. The camera keeps its old version")
+                    finally:
+                        if held:                       # the board only keeps a version that works together with the recorder
+                            _recorder(cams[cid], "/hold", {"seconds": 0})
                 if sent:
                     since = _JOB["started"] if resume == cid else time.time()
                     _step(cid, "restarting")
                     _result(cid, cams[cid], info, since)
-                _step(cid, "done", "" if sent else "Already had this version")
+                missing = _back(cid, cams[cid]) if held or resume == cid and _recorder(cams[cid], "/health") else ""
+                _step(cid, "done", missing or ("" if sent else "Already had this version"))
             except Problem as e:
                 _step(cid, "failed", str(e))
                 ok = False
@@ -443,6 +560,7 @@ def _run(cids, info, resume=None):
             if c["state"] not in ("done", "failed"):
                 c.update(state="skipped", text="Not updated", percent=None)
         _JOB.update(state="done" if ok else "failed", finished=time.time())
+        record(f"--- {_JOB['state']} after {_JOB['finished'] - _JOB['started']:.0f} s. {_pi_state()}")
         _write("job.json", _JOB)
 
 
@@ -473,6 +591,7 @@ def _begin(cids, info, **more):
     if more.get("setup"):
         _JOB["cameras"][cids[0]]["name"] = more["setup"].get("name") or ""
     _write("job.json", _JOB)
+    record(f"--- {'setup' if more.get('setup') else 'update'} of {', '.join(cids)} to {info['version']} ({info['board']}). {_pi_state()}")
     threading.Thread(target=_run, args=(cids, info), daemon=True).start()
 
 
@@ -527,6 +646,8 @@ def overview():
                 c["update"] = {"file": "build:" + c["board"], "version": fw_build.version(p["family"])}
             elif newest and newest["build"] != c["build"]:
                 c["update"] = {"file": newest["id"], "version": newest["version"]}
+            if c["update"]:                            # worth a notification? The same or an older version is only offered in the list
+                c["update"]["newer"] = fw_build.number(c["update"]["version"]) > fw_build.number(c["version"])
         out.append(c)
     with _LOCK:
         job = json.loads(json.dumps(_JOB)) or None
@@ -597,6 +718,42 @@ def _route(method, path, headers, rfile):
     return 202, {"ok": True, "job": overview()["job"]}
 
 
+def updating(cid):
+    """The step this camera's update is at, or None."""
+    c = _JOB.get("cameras", {}).get(cid) if running() and not making() else None
+    return c["state"] if c and c["state"] not in ("waiting", "done", "failed", "skipped") else None
+
+
+def look_for_new():
+    """Fetches newer finished firmware for the connected cameras from GitHub. A version is fetched once, so a deleted one
+    stays deleted. Nothing is installed by this."""
+    plans, seen = _plans(), _read("github.json", {})
+    for board in sorted({(s.get("st") or {}).get("board", "") for s in list(_STATE.values())} & set(plans)):
+        have = [f["version"] for f in files() if f["board"] == board] + seen.get(board, []) \
+            + [s["st"]["version"] for s in list(_STATE.values()) if (s.get("st") or {}).get("board") == board]
+        got = fw_build.search(plans[board], log, above=max(have, key=fw_build.number))
+        if not got:
+            continue
+        seen.setdefault(board, []).append(got[0])
+        try:
+            if inspect(got[1])["board"] == board:
+                add_file(got[1])
+        except Problem as e:
+            log(f"{board} {got[0]} from GitHub can't be used: {e}")
+        _write("github.json", seen)
+
+
+def _search_loop():
+    time.sleep(min(120, SEARCH_EVERY))                 # until the cameras have answered
+    while True:
+        try:
+            if not running():
+                look_for_new()
+        except Exception as e:
+            log(f"search for new versions failed: {e!r}")
+        time.sleep(SEARCH_EVERY)
+
+
 def _loop():
     while True:
         try:
@@ -615,7 +772,7 @@ def start():
     _JOB.clear()
     _JOB.update(old)
     if running():
-        waiting = [c for c, x in _JOB["cameras"].items() if x["state"] in ("restarting", "checking")]
+        waiting = [c for c, x in _JOB["cameras"].items() if x["state"] in ("restarting", "checking", "resuming")]
         if making():
             _step(next(iter(_JOB["cameras"])), "waiting")
             threading.Thread(target=_run, args=(list(_JOB["cameras"]), _JOB["file"]), daemon=True).start()
@@ -628,3 +785,5 @@ def start():
             _JOB.update(state="failed", finished=time.time())
             _write("job.json", _JOB)
     threading.Thread(target=_loop, daemon=True).start()
+    if SEARCH_EVERY > 0:
+        threading.Thread(target=_search_loop, daemon=True).start()

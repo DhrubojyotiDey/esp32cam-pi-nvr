@@ -16,6 +16,7 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rw_timeout;15000000")
 
 import base64
 import concurrent.futures
+import http.client
 from collections import deque
 import ipaddress
 import socket
@@ -25,6 +26,7 @@ import urllib.request
 from urllib.parse import urlparse, urlunparse
 import json
 import queue
+import re
 import signal
 import subprocess
 import sys
@@ -37,6 +39,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import camera_address
 from view import View, clean as clean_view
 
 
@@ -265,8 +268,9 @@ class Motion:
         h, w = frame.shape[:2]
         dw = DETECT_WIDTH
         dh = max(1, int(h * dw / w))
-        small = cv2.resize(frame, (dw, dh), interpolation=cv2.INTER_AREA)
-        gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+        # grey before shrinking gives the same picture in half the time
+        small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (dw, dh), interpolation=cv2.INTER_AREA)
+        gray = cv2.GaussianBlur(small, (5, 5), 0)
         fg = self.bs.apply(gray)
         if self.warm > 0:
             self.warm -= 1
@@ -454,10 +458,69 @@ def _is_cam(ip, port=80):
     """Camera identity check on port 80 (/info), which is never blocked by the video stream."""
     try:
         with urllib.request.urlopen(f"http://{ip}:{port}/info", timeout=1.2) as r:
-            info = json.loads(r.read(400).decode(errors="replace"))
+            info = json.loads(r.read(4096).decode(errors="replace"))
         return info.get("type") == "esp32cam" and (not CAM_ID or info.get("id") == CAM_ID)
     except Exception:
         return False
+
+
+def _who_answers(ip, port=80):
+    """True: our camera is there. False: nobody, or something else. None: it answers too slowly to tell, so it may be busy."""
+    try:
+        s = socket.create_connection((ip, port), 2)
+    except OSError:
+        return False
+    try:
+        c = http.client.HTTPConnection(ip, port)
+        c.sock = s
+        s.settimeout(3.5)
+        c.request("GET", "/info")
+        return json.loads(c.getresponse().read(4096).decode(errors="replace")).get("id") == CAM_ID
+    except (OSError, http.client.HTTPException):
+        return None
+    except (ValueError, AttributeError):
+        return False
+    finally:
+        s.close()
+
+
+def _search():
+    """Looks through the local network for this camera. Gives up as soon as the camera is to be left alone."""
+    ex = concurrent.futures.ThreadPoolExecutor(48)
+    try:
+        hosts = [str(h) for h in _local_net().hosts()]
+        for ip, ok in zip(hosts, ex.map(_is_cam, hosts)):
+            if ok or on_hold():
+                return ip if ok else None
+    except OSError:
+        pass
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    return None
+
+
+def _fixed_address(host, look):
+    """CAM_URL holds an address, but the camera may have another one since, for example on another Wi-Fi network."""
+    global _cam_ip
+    known = _cam_ip or camera_address.get(CAM_ID) or host
+    if not look:
+        return known
+    for ip in dict.fromkeys((known, camera_address.get(CAM_ID) or host, host)):
+        there = _who_answers(ip)
+        if there:
+            _cam_ip = ip
+            camera_address.put(CAM_ID, ip)
+        if there is not False or on_hold():
+            return ip
+    if camera_address.may_search(CAM_ID, 40):
+        log(f"the camera is not at {known} any more, searching the network")
+        ip = _search()
+        if ip:
+            _cam_ip = ip
+            camera_address.put(CAM_ID, ip)
+            log(f"found camera at {ip}")
+            return ip
+    return known
 
 
 def _local_net():
@@ -470,11 +533,13 @@ def _local_net():
     return ipaddress.ip_network(ip + "/24", strict=False)
 
 
-def current_cam_url():
-    """URL to open now: the configured one if it resolves, else a discovered board."""
+def current_cam_url(look=False):
+    """URL to open now: the configured one if it resolves, else a discovered board. look: make sure that the camera is there."""
     global _cam_ip
     u = urlparse(CAM_URL)
     host, port = u.hostname, u.port or 80   # port = the stream port; identity is checked on port 80
+    if CAM_SCAN and CAM_ID and re.fullmatch(r"[0-9.]+", host or ""):
+        return urlunparse(u._replace(netloc=f"{_fixed_address(host, look)}:{port}"))
     try:
         ip = socket.getaddrinfo(host, port, socket.AF_INET)[0][4][0]   # resolve here: ffmpeg's own mDNS lookup is flaky
         _cam_ip = None
@@ -538,6 +603,33 @@ def pair_camera(url):
 
 
 # ------------------------------------------------------------------ capture (the only camera client)
+HOLD = {"until": 0.0, "active": threading.Event()}      # while its firmware is updated, the camera is left alone
+
+
+REOPEN = [0.0]      # when to open the stream again: OpenCV scales every picture to the size the stream began with
+
+
+def reopen_due():
+    if REOPEN[0] and time.monotonic() > REOPEN[0]:
+        REOPEN[0] = 0.0
+        return True
+    return False
+
+
+def on_hold():
+    return time.monotonic() < HOLD["until"]
+
+
+def hold(seconds):
+    """Pauses the recording and lets go of the camera; 0 ends it. It ends by itself, so a recording can never stay off
+    because whoever asked for the pause has gone."""
+    HOLD["until"] = time.monotonic() + seconds
+    log(f"paused for at most {seconds:.0f} s, the camera gets new firmware" if seconds else "pause ended")
+    if seconds:
+        HOLD["active"].wait(8)
+    return HOLD["active"].is_set()
+
+
 def capture_loop():
     if PUSH_MODE:
         log("push mode: waiting for MaixDuino JPEG frames")
@@ -546,21 +638,34 @@ def capture_loop():
         return
     motion = Motion()
     events = Events()
-    last_pub = 0.0
+    credit, counted = 1.0, 0.0       # live pictures that may be sent now; up to 2, as they arrive unevenly
     backoff = 1
     while not STOP.is_set():
-        url = current_cam_url()
+        if on_hold():
+            HOLD["active"].set()
+            STOP.wait(0.2)
+            continue
+        HOLD["active"].clear()
+        url = current_cam_url(look=True)
+        if on_hold():
+            continue
         pair_camera(url)   # the camera only streams to the Pi it is paired with
         cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
         if not cap.isOpened():
             log(f"camera not reachable ({url}), retry in {backoff}s")
             cap.release()
-            STOP.wait(backoff)
+            end = time.monotonic() + backoff
+            while time.monotonic() < end and not on_hold() and not STOP.wait(0.2):
+                pass
             backoff = min(backoff * 2, 30)
             continue
         log("camera connected")
         backoff = 1
-        while not STOP.is_set():
+        again = False
+        while not STOP.is_set() and not on_hold():
+            again = reopen_due()
+            if again:
+                break
             ok, frame = cap.read()
             if not ok or frame is None:
                 break
@@ -574,8 +679,9 @@ def capture_loop():
                 S.mark_frame(now)
             S.fresh.set()
             PI_AI.offer(frame)
-            if S.viewers > 0 and now - last_pub >= 1.0 / STREAM_FPS:
-                last_pub = now
+            credit, counted = min(2.0, credit + max(0.0, now - counted) * STREAM_FPS), now
+            if S.viewers > 0 and credit >= 1:
+                credit -= 1
                 jpg = encode_jpeg(annotate(frame, boxes), STREAM_QUALITY)
                 if jpg:
                     with S.cond:
@@ -583,6 +689,10 @@ def capture_loop():
                         S.jpeg_id += 1
                         S.cond.notify_all()
         cap.release()
+        if again:
+            log("new resolution, opening the stream again")
+        if again or on_hold():
+            continue
         log("camera stream lost, reconnecting")
         STOP.wait(2)
 
@@ -677,6 +787,11 @@ def writer_loop():
         if credit < 1:
             STOP.wait((1 - credit) / RECORD_FPS)
             credit, counted = 1.0, time.monotonic()
+        if on_hold():
+            REC.pause()
+            S.recording = False
+            STOP.wait(0.2)
+            continue
         if REQUIRE_MOUNT and not os.path.ismount(REQUIRE_MOUNT):
             if not warned:
                 log(f"{REQUIRE_MOUNT} is not mounted, NOT recording (protects the SD card)")
@@ -754,7 +869,7 @@ class Handler(BaseHTTPRequestHandler):
                         "last_frame_age_s": age, "motion": S.motion,
                         "width": None if S.raw is None else S.raw.shape[1], "height": None if S.raw is None else S.raw.shape[0],
                         "view_ms": round(S.view_ms, 1),
-                        "recording": S.recording, "viewers": S.viewers,
+                        "recording": S.recording, "paused": on_hold(), "viewers": S.viewers,
                         "ai_posts": S.ai_posts,
                         "engines": {k: {"labels": [d.get("label") for d in v["items"]], "age_s": round(time.time()-v["ts"], 1)} for k,v in S.detections.items()},
                         "pi_model_available": NANODET_MODEL.is_file(),
@@ -921,6 +1036,8 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as e:
             self._send(400,"application/json",json.dumps({"ok":False,"error":str(e)}).encode());return
         self._ask_camera("/settings?"+urllib.parse.urlencode(values),5)
+        if "framesize" in values:
+            REOPEN[0]=time.monotonic()+3          # the board needs a moment to change over; one that restarts ends the stream itself
 
     def _view_set(self):
         global VIEW
@@ -965,7 +1082,7 @@ class Handler(BaseHTTPRequestHandler):
                     ai = ai + [b for b in ai_boxes_for(frame) if b[6] == "pi"]
                 frame = annotate(frame, boxes, ai_snapshot=ai, add_stamp=False)
             h = max(1, round(frame.shape[0] * w / frame.shape[1]))
-            jpg = encode_jpeg(cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA), 75)
+            jpg = encode_jpeg(cv2.resize(frame, (w, h), interpolation=cv2.INTER_LINEAR if 2 * w >= frame.shape[1] else cv2.INTER_AREA), 75)
             self.PREVIEWS[key] = (ts, view, jpg)
             return jpg
 
@@ -1025,6 +1142,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/settings":return self._camera_settings_set()
         if path=="/view":return self._view_set()
+        if path=="/hold":return self._hold()
         if path not in ("/labels","/detections"):
             self._send(404,"text/plain",b"not found");return
         try:
@@ -1040,6 +1158,14 @@ class Handler(BaseHTTPRequestHandler):
             store_detections(engine,items,iw,ih,float(msg.get("inference_ms",0)))
             self._send(200,"application/json",json.dumps({"ok":True,"engine":engine,"accepted":len(items)}).encode())
         except Exception as e:self._send(400,"application/json",json.dumps({"error":str(e)}).encode())
+
+    def _hold(self):
+        """Only programs on the Pi itself may pause a recording."""
+        if self.client_address[0]!="127.0.0.1" or PUSH_MODE:
+            return self._send(403,"application/json",b'{"error":"not allowed"}')
+        try:seconds=max(0.0,min(300.0,float(self._json_body()["seconds"])))
+        except (ValueError,KeyError,TypeError):return self._send(400,"application/json",b'{"error":"seconds?"}')
+        self._send(200,"application/json",json.dumps({"ok":True,"paused":hold(seconds) and seconds>0}).encode())
 
     def _stream(self):
         self.send_response(200)
@@ -1071,6 +1197,8 @@ def watchdog():
     while not STOP.wait(10):
         if PUSH_MODE and S.frames == 0:
             continue
+        if on_hold():
+            S.last_frame_time = time.time()
         if time.time() - S.last_frame_time > WATCHDOG_SECONDS:
             log(f"no frames for {WATCHDOG_SECONDS}s, exiting so systemd restarts me")
             REC.shutdown()

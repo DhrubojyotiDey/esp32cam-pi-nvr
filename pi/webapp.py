@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import fw_update
+import wifi_networks
 try:
     import setup_camera                        # the "Set up a new camera" wizard
 except ImportError:
@@ -258,6 +259,9 @@ def sync(cid, w):
                             errors[k] = str(obj.get("error") or f"the camera answered {status}")[:200]
                 except Unreachable as e:
                     errors["camera"] = str(e)[:200]
+        # The board's black and white night picture must stay grey: colour changes on the Pi would tint it.
+        if want.get("night") == NIGHT_TO_CAM["on"] or want.get("night") == NIGHT_TO_CAM["auto"] and (board or BOARD.get(cid, {})).get("night_on"):
+            pi.update(warmth=0, tint=0, saturation=0)
         try:
             status, now = call(worker(w, "/view"))
             if status != 200:
@@ -365,9 +369,13 @@ def camera_json(cid, w):
     board = BOARD.get(cid, {})
     values = {**DEFAULT_VALUES, **{k: board[k] for k in ("framesize", "quality", "fps") if k in board}, **rec["values"]}
     ctl = controls(rec)
+    if board.get("sensor") == "OV2640":            # the firmware can't tell from this module how dark it is, so automatic night never starts
+        ctl["night"]["auto"] = False
+        values["night"] = "off" if values.get("night") == "auto" else values.get("night")
     return {"id": cid, "name": rec.get("name") or w["name"], "board": board.get("board") or w["board"], "push": w["push"],
             "sensor": board.get("sensor") or ("GC0328" if w["push"] else ""),
-            "online": is_online(h), "recording": bool(h.get("recording")) and is_online(h), "motion": bool(h.get("motion")),
+            "updating": fw_update.updating(cid), "online": is_online(h), "recording": bool(h.get("recording")) and is_online(h), "motion": bool(h.get("motion")),
+            "rssi": wifi_networks.signal(cid),
             "fps": h.get("capture_fps", 0), "viewers": h.get("viewers"), "frame_age_s": h.get("last_frame_age_s"),
             "width": h.get("width"), "height": h.get("height"),
             "night_now": board.get("night_on"),        # real state when automatic; None: the firmware does not tell (before motion-10, s3-1.6)
@@ -416,7 +424,7 @@ def health_loop():
 def sync_loop():
     while True:
         for cid, w in workers().items():
-            if is_removed(cid):
+            if is_removed(cid) or fw_update.updating(cid):
                 continue
             try:
                 before = ERRORS.get(cid)
@@ -434,6 +442,7 @@ TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
 CAM_GET = re.compile(r"^/cam/([a-z0-9-]{3,40})/(stream|preview\.jpg|snapshot\.jpg|recordings(?:/.*)?|board-status)$")
 HUB_GET = re.compile(r"^/api/v1/(cameras|engines|pair-requests|doorbell/alerts|doorbell/photo/[a-z0-9-]+/[A-Za-z0-9_.-]+)$")
 FIRMWARE = re.compile(r"^/api/v1/(firmware|setup)(?:/|$)")
+WIFI = re.compile(r"^/api/v2/cameras/([a-z0-9-]{3,40})/wifi$")
 HUB_SET = re.compile(r"^/api/v1/(cameras/[a-z0-9-]+/ai|pair-requests/[a-z0-9-]+)$")
 
 
@@ -485,8 +494,13 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/v2/cameras":
             LAST_ASKED[0] = time.time()
             return self.reply(200, {"cameras": [camera_json(c, w) for c, w in workers().items() if not is_removed(c)],
-                                    "removed": [{"id": c, "name": STORE.cam(c).get("name") or w["name"]} for c, w in workers().items() if is_removed(c)],
+                                    "removed": [{"id": c, "name": STORE.cam(c).get("name") or w["name"],
+                                                 "online": is_online(h), "recording": bool(h.get("recording"))}
+                                                for c, w in workers().items() if is_removed(c) for h in [HEALTH.get(c, {})]],
                                     "system": SYSTEM})
+        if m := WIFI.match(p):
+            cam = fw_update.cameras().get(m[1])
+            return self.reply(200, wifi_networks.view(m[1], cam)) if cam else self.reply(404, {"error": "camera not found"})
         m = CAM_GET.match(p)
         if m:
             w = workers().get(m[1])
@@ -520,13 +534,22 @@ class Handler(BaseHTTPRequestHandler):
                         STORE.cam(m[1])["removed"] = obj.get("removed") is True
                     STORE.save()
                     log(m[1], "removed from the page" if is_removed(m[1]) else "back on the page")
+                    fw_update.record(f"{m[1]}: {'removed from the page' if is_removed(m[1]) else 'back on the page'}")
                 else:
                     errors = change(m[1], w, obj)
                 return self.reply(200, {"ok": not errors, "errors": errors, "camera": camera_json(m[1], w)})
+            if m := WIFI.match(p):
+                cams = fw_update.cameras()
+                if m[1] not in cams:
+                    return self.reply(404, {"error": "camera not found"})
+                others = wifi_networks.command(m[1], cams, obj)
+                return self.reply(200, {"ok": True, "others": others, "wifi": wifi_networks.view(m[1], cams[m[1]])})
             if HUB_SET.match(p):
                 status, out = self.to_hub(p, obj)
                 return self.reply(status, out)
             return self.reply(404, {"error": "not found"})
+        except fw_update.Problem as e:
+            return self.reply(e.code, {"error": str(e)})
         except Unreachable as e:
             return self.reply(502, {"error": str(e)})
         except (ValueError, TypeError) as e:
@@ -583,6 +606,8 @@ def main():
     if hasattr(fw_update, "ON_SETUP"):
         fw_update.ON_SETUP.append(set_up)
     fw_update.start()
+    wifi_networks.PAGE_OPEN[0] = lambda: time.time() - LAST_ASKED[0] < 15
+    wifi_networks.start()
     for fn in (health_loop, sync_loop):
         threading.Thread(target=fn, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)

@@ -75,10 +75,20 @@ def _probe(host):
 
 def scan():
     with _LOCK:
+        _FOUND.clear()                                            # only what this search finds is listed
         with ThreadPoolExecutor(48) as ex:
             found = dict(x for x in ex.map(_probe, _hosts()) if x)
-        _FOUND.clear()
         _FOUND.update(found)
+        fw.record(f"search: {len(found)} new board{'s' * (len(found) != 1)}")
+        for cid, b in found.items():
+            fw.record(f"{cid}: found at {b['host']}, {_about(b['hw'])}")
+
+
+def _about(hw):
+    cam, why = hw["camera"], hw.get("reset_reason")
+    return (f"{hw['starter']}, {hw['chip']}, flash {hw['flash'] // MB} MB, PSRAM {round(hw['psram'] / MB)} MB, Wi-Fi {hw['rssi']} dBm, "
+            f"camera {cam['sensor'] or 'none'}, wiring {_wiring(hw)[0] or 'none'}" + (f", problem: {cam['problem']}" if cam["problem"] else "")
+            + (f", reason for its last restart: {why}{' (low voltage)' * (why == fw.LOW_VOLTAGE)}" if why is not None else ""))
 
 
 def _board(cid):
@@ -157,7 +167,8 @@ def describe(cid, b):
                   {"label": "Flash", "value": f"{hw['flash'] // MB} MB"},
                   {"label": "Extra memory (PSRAM)", "value": f"{round(hw['psram'] / MB)} MB" if hw["psram"] else "none found"},
                   {"label": "Wi-Fi signal", "value": f"{hw['rssi']} dBm"},
-                  {"label": "Camera module", "value": cam["sensor"] or "not found"}],
+                  {"label": "Camera module", "value": cam["sensor"] or "not found"},
+                  *([{"label": "Power", "value": "the voltage dropped too low, use a 5 V, 2 A supply"}] if hw.get("reset_reason") == fw.LOW_VOLTAGE else [])],
         "camera": {"ok": cam["ok"], "sensor": cam["sensor"], "makes_jpeg": cam["makes_jpeg"], "problem": cam["problem"],
                    "picture": f"/api/v1/setup/{cid}/snap.jpg?t={int(b['seen'] * 1000)}" if cam["ok"] else None},
         "wiring": {"value": "custom" if now == fw_build.OWN else cam["layout"], "choices": wirings,
@@ -208,6 +219,7 @@ def test_wiring(cid, layout, pins=None):
         if hw.get("id") != cid:
             raise Problem("Another board answers at this address now. Look again", 409)
         b.update(hw=hw, seen=time.time())
+    fw.record(f"{cid}: wiring test {query}: {'picture received' if hw['camera']['ok'] else hw['camera']['problem']}")
     return describe(cid, b)
 
 
@@ -243,6 +255,7 @@ def install(cid, obj):
         f = {"id": f}
     with _LOCK:
         _ask(b["host"], path=f"/pair?port={HUB_PORT}")
+        fw.record(f"{cid}: paired with this Pi, {_about(b['hw'])}")
         _ask(b["host"], "POST", f"/choose?{query}")
     fw.log(f"{cid}: setup with {'firmware made for it' if make else f['version']}, {query}, {hw['starter']}")
     fw._HOSTS[cid] = b["host"]
@@ -286,6 +299,8 @@ def handle(method, path, headers, rfile):
             return _json(202, overview())
         raise Problem("Not found", 404)
     except Problem as e:
+        if method == "POST":
+            fw.record(f"setup page: {path}: {e}")
         return _json(e.code, {"ok": False, "error": str(e)})
 
 

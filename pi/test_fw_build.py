@@ -183,7 +183,7 @@ class Getting(unittest.TestCase):
         self.addCleanup(lambda: setattr(fb, "version", kept))
         fw.refresh()
         up = fw.overview()["cameras"][0]["update"]
-        self.assertEqual(up, {"file": "build:esp32-cam-6ecca0", "version": "motion-77"})
+        self.assertEqual(up, {"file": "build:esp32-cam-6ecca0", "version": "motion-77", "newer": True})
         self.builder(lambda key: self.bin("motion-77"))
         self.assertEqual(call("POST", "/update", {"file": up["file"], "cameras": ["cam-n"]})[0], 202)
         while fw.running(): time.sleep(.02)
