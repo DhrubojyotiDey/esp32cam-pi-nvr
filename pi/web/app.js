@@ -6,7 +6,7 @@ const ICONS = {
   bell: "M6 9a6 6 0 0 1 12 0c0 6 2 7 2 8H4c0-1 2-2 2-8M10 20a2 2 0 0 0 4 0", moon: "M20 14A8 8 0 1 1 10 4a6.5 6.5 0 0 0 10 10z",
   sun: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19",
   gear: "M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4", back: "M19 12H5M11 6l-6 6 6 6", expand: "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5",
-  plus: "M12 5v14M5 12h14", close: "M6 6l12 12M18 6L6 18", photo: "M4 8h3l2-3h6l2 3h3v11H4zM12 10a3 3 0 1 0 0 6 3 3 0 0 0 0-6", mirror: "M12 3v18M9 7L3 17h6zM15 7l6 10h-6z",
+  plus: "M12 5v14M5 12h14", close: "M6 6l12 12M18 6L6 18", off: "M4 4l16 16M10 5h4l2 3h4v9M6 8H4v11h13M9.5 12.5a3 3 0 0 0 4 4", photo: "M4 8h3l2-3h6l2 3h3v11H4zM12 10a3 3 0 1 0 0 6 3 3 0 0 0 0-6", mirror: "M12 3v18M9 7L3 17h6zM15 7l6 10h-6z",
   rotate: "M20 12a8 8 0 1 1-3-6.2M20 3v4h-4", rotateccw: "M4 12a8 8 0 1 0 3-6.2M4 3v4h4", film: "M4 5h16v14H4zM8 5v14M16 5v14M4 12h16", left: "M15 5l-7 7 7 7", right: "M9 5l7 7-7 7", box: "M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4M9 9h6v6H9z" };
 const turnButtons = () => `<div class="field"><div class="lab">Rotate</div><div class="turns">${[[-90, "rotateccw", "Rotate counterclockwise"], [90, "rotate", "Rotate clockwise"]].map(([d, i, t]) => `<button class="btn" data-turn="${d}" aria-label="${t}" title="${t}">${icon(i)}</button>`).join("")}</div></div>`;
 // Mirror and flip apply after the rotation. With one of them on, the picture turns the other way round, so reverse the step.
@@ -351,7 +351,7 @@ function drawFwNews() {
     return `<div class="join"><strong>${head}</strong><span class="${j?.state === "failed" ? "err" : "soft"}">${text}</span>${j && run && !["done", "failed", "skipped"].includes(j.state) ? fwSteps(j) + (j.state === "sending" ? `<progress max="100" value="${j.percent || 0}" aria-label="Sent"></progress>` : "") : ""}
       ${again && (!j || j.state !== "done") ? `<div class="btns"><button class="btn main" data-up="${esc(c.id)}" data-file="${esc(c.update.file)}" ${fwBusy ? "disabled" : ""}>${j ? "Try again" : "Update firmware"}</button></div>${j ? "" : `<p class="hint">${c.update.file.startsWith("build:") ? "The Pi may have to build it first, which can take 20 minutes. " : ""}Recording pauses while it installs, about a minute or two, and starts again by itself. If the new version doesn't work, the camera goes back to its old one.</p>`}` : ""}</div>` }).join("");
   const box = $("#news-fw"); if (box.dataset.html !== html) { box.innerHTML = html; box.dataset.html = html }
-  $("#no-news").hidden = !!(joining?.length || alerts.length || list.length);
+  $("#no-news").hidden = !!(joining?.length || alerts.length || outages?.length || list.length);
 }
 // ---------- one camera's versions, under Details ----------
 const fwDay = t => new Date(t * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }), fwCheck = {};      // fwCheck: camera -> what the last check said
@@ -640,11 +640,23 @@ $("#sheet").addEventListener("click", async e => {
 
 // ---------- alerts and new cameras (from the hub) ----------
 let alerts = [], lastAlert = null;
+// Cameras that sent no pictures for two minutes: one entry each, which says so when the camera is back.
+let outages = null;
+const outKey = o => o.id + (o.to ? "back" : "off"), outWhen = o => o.to || o.from;
+const outName = o => cam(o.camera)?.name || o.camera, outTitle = o => `${outName(o)} is ${o.to ? "back" : "offline"}`;
+const lasted = s => s < 5400 ? `${Math.max(1, Math.round(s / 60))} min` : s < 172800 ? `${Math.floor(s / 3600)} h ${Math.floor(s % 3600 / 60)} min` : `${Math.round(s / 86400)} days`;
+const outText = o => o.to ? `No pictures for ${lasted(o.to - o.from)}, from ${alertTime({ t: o.from * 1000 })} to ${alertTime({ t: o.to * 1000 })}` : `No pictures since ${alertTime({ t: o.from * 1000 })}`;
+function takeOutages(list) {
+  const fresh = outages && list.filter(o => !outages.some(x => outKey(x) === outKey(o)));
+  outages = list;
+  if (fresh?.length && !newsOpen()) toast(outTitle(fresh.at(-1)), notifications);
+}
 const alertCam = a => cam(a.camera)?.name || a.camera;
 const alertTime = a => new Date(a.t).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
 let pairAt = 0, joining = null;      // cameras that wait for "Allow"; null: not asked yet
 function drawBell() {
-  const n = alerts.filter(a => a.t > store.get("seen", "")).length + (joining?.length || 0) + fwOffers().filter(c => !store.get("fwseen", []).includes(fwKey(c))).length, b = $("#alert-count");
+  const n = alerts.filter(a => a.t > store.get("seen", "")).length + (joining?.length || 0) + fwOffers().filter(c => !store.get("fwseen", []).includes(fwKey(c))).length
+    + (outages || []).filter(o => !store.get("outseen", []).includes(outKey(o))).length, b = $("#alert-count");
   b.hidden = !n; b.textContent = n > 9 ? "9+" : n; $("#btn-alerts").setAttribute("aria-label", n ? `Notifications, ${n} new` : "Notifications");
   $("#btn-alerts").hidden = loaded && !cams.length && !joining?.length;
 }
@@ -669,8 +681,10 @@ function drawJoining() {
   drawFwNews();
 }
 function notifications() {
-  if (alerts[0]) store.set("seen", alerts[0].t); store.set("fwseen", fwOffers().map(fwKey)); drawBell();
-  sheet("Notifications", `<div id="news-fw"></div><div id="joining"></div>` + alerts.map(a => `<a class="alert" href="${a.photo ? `/api/v1/doorbell/photo/${esc(a.camera)}/${esc(a.photo)}` : "#" + esc(a.camera)}" ${a.photo ? 'target="_blank"' : "data-close"}>${a.photo ? `<img alt="" loading="lazy" src="/api/v1/doorbell/photo/${esc(a.camera)}/${esc(a.photo)}">` : "<span></span>"}<span><strong>Person at ${esc(alertCam(a))}</strong><br><span class="soft">${esc(alertTime(a))}</span></span></a>`).join("") + `<p id="no-news">Nothing new. You'll see people spotted by the cameras, new cameras and new firmware here.</p>`);
+  if (alerts[0]) store.set("seen", alerts[0].t); store.set("fwseen", fwOffers().map(fwKey)); store.set("outseen", (outages || []).map(outKey)); drawBell();
+  const people = alerts.map(a => [Date.parse(a.t), `<a class="alert" href="${a.photo ? `/api/v1/doorbell/photo/${esc(a.camera)}/${esc(a.photo)}` : "#" + esc(a.camera)}" ${a.photo ? 'target="_blank"' : "data-close"}>${a.photo ? `<img alt="" loading="lazy" src="/api/v1/doorbell/photo/${esc(a.camera)}/${esc(a.photo)}">` : "<span></span>"}<span><strong>Person at ${esc(alertCam(a))}</strong><br><span class="soft">${esc(alertTime(a))}</span></span></a>`]);
+  const gone = (outages || []).map(o => [outWhen(o) * 1000, `<a class="alert" href="#${esc(o.camera)}" data-close><span class="pic">${icon(o.to ? "photo" : "off")}</span><span><strong>${esc(outTitle(o))}</strong><br><span class="soft">${esc(outText(o))}</span></span></a>`]);
+  sheet("Notifications", `<div id="news-fw"></div><div id="joining"></div>` + [...people, ...gone].sort((a, b) => b[0] - a[0]).map(x => x[1]).join("") + `<p id="no-news">Nothing new. You'll see people spotted by the cameras, cameras that stop sending pictures, new cameras and new firmware here.</p>`);
   drawJoining(); loadFirmware();
 }
 $("#btn-alerts").onclick = notifications;
@@ -712,7 +726,7 @@ addEventListener("hashchange", route);
 let polling = false;
 async function poll() {
   if (polling || document.hidden) return; polling = true;
-  try { const r = await api("/api/v2/cameras"), first = !cams.length; cams = r.cameras; removed = r.removed || []; sys = r.system; failed = 0; loaded = true; if (first) route() } catch { failed++ }
+  try { const r = await api("/api/v2/cameras"), first = !cams.length; cams = r.cameras; removed = r.removed || []; sys = r.system; failed = 0; loaded = true; takeOutages(r.outages || []); if (first) route() } catch { failed++ }
   polling = false; drawGrid(); syncViewer();
 }
 document.addEventListener("visibilitychange", () => { drawGrid(); syncViewer(); poll() });

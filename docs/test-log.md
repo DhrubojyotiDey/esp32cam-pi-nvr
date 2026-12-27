@@ -692,4 +692,24 @@ So it would have reported none of them, and a lower limit would not help. The pi
 - About 100 pictures sent to `POST /detect`, up to 400 KB each, took the least free internal memory (`min_heap`) from 31,855 to 7,463 bytes: up to 64 KB per connection could be on the way. `s3-2.2` allows 16 KB. A wireless update receives the same way.
 - Person detection on the board, limit 0.70: a person standing still, 0.22 to 0.27 of the picture's height, got 0.58 to 0.68 (`det_best`), an empty scene 0.23 to 0.49. People close to the camera and cut off by its edge got 0.3 to 0.66 or nothing. Espressif's own code prepares the picture for the model in the same way (order of colours, squeezed to 224x224, no border), so this is what the model can do.
 
-`s3-2.2` is not finished: source only, compiled, not run. It also keeps the last dropped picture (`/capture?bad=1`) and counts those held back only for their size (`bad_size`).
+`s3-2.2` also keeps the last dropped picture and the good one before it (`/capture?bad=1`, `/capture?before=1`), and counts those held back only for their size (`bad_size`). Both files compile, and `fw_update.inspect()` reads the right board, version and chip; not run on a camera yet.
+
+### 2026-12-27 evening: damaged pictures under three conditions, bell notice, clean-up list
+**S3 on `s3-2.1`, `tools/broken_by_setting.py`,** three turns of about 65 s per condition, in the dark, RSSI -40 to -42, no restart:
+
+| Condition | Damaged |
+|---|---|
+| normal | 76 of 4798 = 1.6 % |
+| quiet: person detection nearly off, gain read about 6 times instead of once a second | 65 of 4881 = 1.3 % |
+| bus | 68 of 4888 = 1.4 % |
+
+Single turns range from 1.1 to 1.7 % in every condition, so none of them is the cause.
+
+**Bell notice when a camera stops (`pi/outages.py`), installed on the Pi at 19:21 IST.** With a pretend camera: the notice came 122 s after the camera stopped, once, and changed to "is back" 26 s after its return. On the Pi, where the MaixDuino has been off since 15:58:
+```
+19:22:05 outages: []
+19:24:20 one entry: maixduino-gc0328, from 19:22:01, "to": null; still exactly one at 19:25:44
+```
+The recorders were not restarted. Pi idle 39 % before and 40 % after.
+
+**Nightly clean-up, `merge_all.sh --list 2026-12-26` on the Pi, nothing changed:** all three cameras answered "has more than one picture size, keeping its segments unmerged", and there was no "would delete" line. The oldest recording and snapshot are from 10 December, so the first snapshots would go on 11 January (older than 30 full days) and the first unmerged recordings on 10 February (60). The `merge_daily.sh` on the Pi is the version of 10 December without the check for picture sizes: it would have joined 26 December into a file that does not play properly and deleted the segments. So the unit must not be repaired by hand; use `install_cleanup.sh`, which also brings the current scripts.

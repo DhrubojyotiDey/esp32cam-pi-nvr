@@ -13,7 +13,7 @@ port() { grep '^STREAM_PORT=' "$CONF/$1.env" | cut -d= -f2 | tr -d '\r'; }
 online() { curl -s -m 10 "http://127.0.0.1:$(port "$1")/health" | python3 -c 'import json,sys
 a=json.load(sys.stdin).get("last_frame_age_s"); sys.exit(not (a is not None and a<10))' 2>/dev/null; }
 
-PAGE="webapp.py wifi_networks.py camera_address.py fw_update.py fw_build.py setup_camera.py web firmware source"      # what the page needs besides the recorder's files
+PAGE="webapp.py outages.py wifi_networks.py camera_address.py fw_update.py fw_build.py setup_camera.py web firmware source"      # what the page needs besides the recorder's files
 
 # Puts the recorder, the settings files and the page back. A backup from before the first install has no page: then the page is switched off.
 undo() {
@@ -58,7 +58,7 @@ echo "online before: ${was[*]:-none}"
 restart=0
 cmp -s "$HERE/cam_nvr.py" "$OPT/cam_nvr.py" && cmp -s "$HERE/view.py" "$OPT/view.py" && cmp -s "$HERE/person_check.py" "$OPT/person_check.py" || restart=1
 
-install -m 644 "$HERE/view.py" "$HERE/fw_update.py" "$HERE/fw_build.py" "$HERE/webapp.py" "$HERE/wifi_networks.py" "$HERE/camera_address.py" "$HERE/person_check.py" "$HERE/cam_nvr.py" "$OPT/"
+install -m 644 "$HERE/view.py" "$HERE/fw_update.py" "$HERE/fw_build.py" "$HERE/webapp.py" "$HERE/outages.py" "$HERE/wifi_networks.py" "$HERE/camera_address.py" "$HERE/person_check.py" "$HERE/cam_nvr.py" "$OPT/"
 [ ! -f "$HERE/setup_camera.py" ] || install -m 644 "$HERE/setup_camera.py" "$OPT/"
 if ls "$HERE"/firmware/*.bin >/dev/null 2>&1; then install -d "$OPT/firmware"; install -m 644 "$HERE"/firmware/*.bin "$OPT/firmware/"; fi
 # The source of the camera firmware, from which the Pi builds (the tools for it: install_builder.sh).

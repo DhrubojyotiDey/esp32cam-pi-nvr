@@ -24,6 +24,7 @@ from pathlib import Path
 
 import fw_update
 import wifi_networks
+from outages import Outages
 try:
     import setup_camera                        # the "Set up a new camera" wizard
 except ImportError:
@@ -407,6 +408,17 @@ def system_json():
 
 
 SYSTEM = {}
+OUTAGES = Outages(STATE_FILE.with_name("outages.json"))
+
+
+def look_for_outages():
+    seen = {}
+    for cid in workers():
+        if not is_removed(cid):
+            h = HEALTH.get(cid, {})
+            seen[cid] = (h.get("last_frame_age_s"), bool(h.get("paused") or fw_update.updating(cid)))
+    for e in OUTAGES.look(seen):
+        log(e["camera"], "sends pictures again" if e["to"] else "sends no pictures")
 
 
 def health_loop():
@@ -415,6 +427,7 @@ def health_loop():
         try:
             with ThreadPoolExecutor(4) as ex:
                 list(ex.map(poll_health, workers().items()))
+            look_for_outages()
             SYSTEM.update(system_json())
         except Exception as e:
             log("status loop:", e)
@@ -497,7 +510,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "removed": [{"id": c, "name": STORE.cam(c).get("name") or w["name"],
                                                  "online": is_online(h), "recording": bool(h.get("recording"))}
                                                 for c, w in workers().items() if is_removed(c) for h in [HEALTH.get(c, {})]],
-                                    "system": SYSTEM})
+                                    "outages": OUTAGES.recent({c for c in workers() if not is_removed(c)}), "system": SYSTEM})
         if m := WIFI.match(p):
             cam = fw_update.cameras().get(m[1])
             return self.reply(200, wifi_networks.view(m[1], cam)) if cam else self.reply(404, {"error": "camera not found"})

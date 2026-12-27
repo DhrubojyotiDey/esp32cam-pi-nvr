@@ -67,7 +67,11 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 ESP-IDF v6.0. `s3-1.6` (on the board since 2026-12-27) has the same `/settings`, `/info` and `/ai` as the ESP32-CAM, night mode, a frame rate limit (`fps`), wiring detection for two S3 boards (the one that worked is remembered),
 and works with modules without JPEG (YUV, compressed on the board, at most VGA). `/set` and `/status` still work; `sat`, `con` and `ae_level` there are the base picture, `/settings` works on top of it.
 
-`s3-2.1` (not yet on a camera) also has everything of `s3-2.0` and adds:
+`s3-2.2` (not yet on a camera) is `s3-2.1` with small changes:
+- Receives at most 16 KB ahead per connection instead of 64 KB. Sending files to the board had taken its free internal memory down to 7 KB.
+- `/capture?bad=1` gives the last picture that was dropped as damaged, `/capture?before=1` the good one before it. `bad_size` in `/status` counts those held back only because they were suddenly larger. `tools/compare_broken_jpeg.py` uses them.
+
+`s3-2.1` (on the board since 2026-12-27, 15:08 IST) also has everything of `s3-2.0` and adds:
 - **Damaged pictures are dropped** instead of sent. The OV3660 delivered 12 damaged pictures out of 406: mostly its compression changes half-way, sometimes two pictures arrive as one. Pictures of an unusual size, and every 30th, are read through before they are sent (`firmware/common/jpeg_check.h`). `/status`: `bad` dropped, `checked`, `check_ms`. What sets it off in the camera is not known yet.
 - **Watchdog of the chip:** if the main loop or the timers hang, also while starting or restarting, the board is reset after 90 to 150 s. `/set?try_watchdog=1&save=0` (paired Pi only) tries it: the main loop stops for 5 minutes, and the board must reset within 3.
 - **History of starts** in `/status`, kept without power: `starts`, and `last_starts` with the newest first, as reset reason, why the firmware restarted, and how long the run before had lasted (`?` after a power cut).
