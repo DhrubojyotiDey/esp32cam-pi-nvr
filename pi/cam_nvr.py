@@ -60,6 +60,9 @@ ENCODER = _env("ENCODER", "libx264")  # or h264_v4l2m2m (Pi 4 hardware encoder)
 PRESET = _env("X264_PRESET", "veryfast")
 CRF = _env("X264_CRF", 27, int)
 HW_BITRATE = _env("HW_BITRATE", "2M")
+# OpenCV threads per recorder. Its waiting threads cost processor time too, so all four cores are more expensive than two.
+CV_THREADS = _env("CV_THREADS", 2, int)
+cv2.setNumThreads(CV_THREADS)
 TIMESTAMP = _env("TIMESTAMP", 1, int)
 
 STREAM_PORT = _env("STREAM_PORT", 8081, int)
@@ -702,16 +705,19 @@ class Recorder:
     def __init__(self):
         self.proc = None
         self.shape = None
+        self.yuv = False
         self.closed = False
         self.lock = threading.Lock()
 
     def _start(self, w, h):
         seg = STORAGE / "segments"
         seg.mkdir(parents=True, exist_ok=True)
+        # The encoder needs yuv420p. OpenCV converts to it cheaper than ffmpeg does, and half as much goes through the pipe.
+        self.yuv = w % 2 == 0 and h % 2 == 0
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning",
                # Frames are timed as they arrive, so only new pictures are encoded, not repeats.
                "-use_wallclock_as_timestamps", "1",
-               "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}",
+               "-f", "rawvideo", "-pix_fmt", "yuv420p" if self.yuv else "bgr24", "-s", f"{w}x{h}",
                "-framerate", str(RECORD_FPS), "-i", "-", "-an", "-fps_mode", "vfr"]
         if ENCODER == "libx264":
             cmd += ["-c:v", "libx264", "-preset", PRESET, "-crf", str(CRF)]
@@ -747,7 +753,7 @@ class Recorder:
                 h, w = frame.shape[:2]
                 self._start(w, h)
             try:
-                self.proc.stdin.write(frame.tobytes())
+                self.proc.stdin.write((cv2.cvtColor(frame, cv2.COLOR_BGR2YUV_I420) if self.yuv else frame).tobytes())
             except (BrokenPipeError, OSError):
                 log("ffmpeg pipe broke, restarting recorder")
                 self._stop()

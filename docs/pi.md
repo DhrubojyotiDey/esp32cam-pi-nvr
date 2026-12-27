@@ -20,6 +20,7 @@ Options: `X264_PRESET=ultrafast`, `ENCODER=h264_v4l2m2m` (hardware encoder, bitr
 | `STORAGE_DIR`, `REQUIRE_MOUNT` | `/mnt/hdd/cam`, `/mnt/hdd` | Output folder, and mount that must exist (empty disables) |
 | `RECORD_FPS`, `SEGMENT_SECONDS` | 8, 600 | Recording rate and segment length |
 | `ENCODER`, `X264_PRESET`, `X264_CRF`, `HW_BITRATE` | libx264, veryfast, 27, 2M | Encoder settings |
+| `CV_THREADS` | 2 | OpenCV threads per recorder; more threads cost more processor time in total |
 | `TIMESTAMP` | 1 | Burn a timestamp into the recording |
 | `STREAM_PORT`, `STREAM_FPS`, `STREAM_QUALITY` | 8081, 8, 70 | Live view |
 | `STREAM_USER`, `STREAM_PASS` | empty | Optional login for the live view |
