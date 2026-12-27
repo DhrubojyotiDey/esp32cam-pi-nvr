@@ -672,3 +672,10 @@ time on this PC: 617 us per picture (35 KB)
 OK
 ```
 `s3-2.1`: both files compile, and `fw_update.inspect()` reads the right board, version and chip. **The watchdog has not been seen working yet:** the QEMU emulator does not have it (a small program with the same `watchdog.c` and a limit of 6 s hung in the emulator without a reset). It is set up with the same calls as ESP-IDF's own in `esp_restart()`. To be tried on the camera with `/set?try_watchdog=1&save=0`. The check of the pictures, `POST /detect` and the history of starts have not run on a camera either.
+
+### 2026-12-27 `s3-2.1` on the camera, and what `s3-2.2` changes
+- Installed from the page at 15:08 IST (81 s). In the first 47 s 27 of 1,204 pictures were dropped as damaged, later 232 of about 11,250 (2.1 %); the recorder logged one damaged picture since. 24 pictures/s sent.
+- About 100 pictures sent to `POST /detect`, up to 400 KB each, took the least free internal memory (`min_heap`) from 31,855 to 7,463 bytes: up to 64 KB per connection could be on the way. `s3-2.2` allows 16 KB. A wireless update receives the same way.
+- Person detection on the board, limit 0.70: a person standing still, 0.22 to 0.27 of the picture's height, got 0.58 to 0.68 (`det_best`), an empty scene 0.23 to 0.49. People close to the camera and cut off by its edge got 0.3 to 0.66 or nothing. Espressif's own code prepares the picture for the model in the same way (order of colours, squeezed to 224x224, no border), so this is what the model can do.
+
+`s3-2.2` is not finished: source only, compiled, not run. It also keeps the last dropped picture (`/capture?bad=1`) and counts those held back only for their size (`bad_size`).

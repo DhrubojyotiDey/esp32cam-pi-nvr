@@ -222,6 +222,7 @@ struct PictureFilter {
   JpegCheck jpeg;
   uint32_t usual = 0;                           // size of the good pictures lately, in bytes
   uint32_t checked = 0, bad = 0;                // bad: held back
+  uint32_t large = 0;                           // of these, whole but suddenly larger
   int since = 0, row = 0;
   bool larger = false;                          // the last one was held back because of its size
   bool off = false;                             // this camera's pictures can't be judged this way
@@ -239,7 +240,7 @@ struct PictureFilter {
     row = 0;
     if (usual && n > usual + usual / 4) {
       larger = !larger;
-      if (larger) { bad++; return false; }
+      if (larger) { bad++; large++; return false; }
       usual = n;                                // twice in a row: the view has changed
     } else larger = false;
     usual = usual ? (usual * 3 + n) / 4 : n;

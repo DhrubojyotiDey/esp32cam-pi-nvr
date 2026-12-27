@@ -53,7 +53,7 @@ extern "C" {                              // these two lack it
 #else
 #define FW_BOARD   "esp32s3cam-n16r8"   // wireless updates are accepted only for the same board type
 #endif
-#define FW_VERSION "s3-2.1"
+#define FW_VERSION "s3-2.2"
 #ifndef BUILD_DETECT
 #define BUILD_DETECT 1                   // 0 = without face and person detection, for boards with little memory
 #endif
@@ -327,6 +327,9 @@ extern "C" void IRAM_ATTR __wrap_ll_cam_send_event(void *cam, int event, BaseTyp
     __real_ll_cam_send_event(cam, event, woken);
 }
 
+static uint8_t *g_bad = nullptr;              // in g_mux
+static size_t g_bad_len = 0, g_bad_cap = 0;
+
 static bool picture_good(const uint8_t *data, size_t len)
 {
     if (!g_filter) {
@@ -338,7 +341,18 @@ static bool picture_good(const uint8_t *data, size_t len)
     const int64_t t = esp_timer_get_time();
     const bool good = g_filter->good(data, len);
     if (g_filter->checked != before) g_check_ms = (esp_timer_get_time() - t) / 1000.0f;
-    if (!good) printf("BAD picture dropped, %u bytes\n", (unsigned)len);
+    if (!good) {                                 // keep the last one for /capture?bad=1
+        printf("BAD picture dropped, %u bytes\n", (unsigned)len);
+        xSemaphoreTake(g_mux, portMAX_DELAY);
+        if (len > g_bad_cap) {
+            heap_caps_free(g_bad);
+            g_bad = (uint8_t *)heap_caps_malloc(len + 16 * 1024, MALLOC_CAP_SPIRAM);
+            g_bad_cap = g_bad ? len + 16 * 1024 : 0;
+        }
+        g_bad_len = g_bad ? len : 0;
+        if (g_bad) memcpy(g_bad, data, len);
+        xSemaphoreGive(g_mux);
+    }
     return good;
 }
 
@@ -689,10 +703,24 @@ static esp_err_t stream_handler(httpd_req_t *req)
     return ESP_FAIL;                                   // tells the server to close this connection
 }
 
+static esp_err_t send_json(httpd_req_t *req, const char *text, const char *status = "200 OK")
+{
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, text);
+}
+
 static esp_err_t capture_handler(httpd_req_t *req)
 {
     uint8_t *buf = nullptr; size_t cap = 0; uint32_t seq = 0;
     size_t n = 0;
+    char q[24], v[4];
+    if (httpd_req_get_url_query_str(req, q, sizeof q) == ESP_OK && httpd_query_key_value(q, "bad", v, sizeof v) == ESP_OK) {
+        xSemaphoreTake(g_mux, portMAX_DELAY);    // the last picture that was dropped as damaged
+        if (g_bad_len && (buf = (uint8_t *)heap_caps_malloc(g_bad_len, MALLOC_CAP_SPIRAM))) memcpy(buf, g_bad, n = g_bad_len);
+        xSemaphoreGive(g_mux);
+        if (!n) return send_json(req, "{\"ok\":false,\"error\":\"none dropped so far\"}", "404 Not Found");
+    }
     for (int i = 0; i < 400 && !n; i++) { n = take_frame(&seq, &buf, &cap, nullptr, nullptr); if (!n) vTaskDelay(pdMS_TO_TICKS(5)); }
     if (!n) { httpd_resp_send_500(req); return ESP_FAIL; }
     httpd_resp_set_type(req, "image/jpeg");
@@ -757,7 +785,7 @@ static esp_err_t status_handler(httpd_req_t *req)
         "\"reset_reason\":%d,\"restart_why\":\"%s\",\"starts\":%lu,\"last_starts\":\"%s\",\"min_heap\":%u,\"max_block\":%u,"
         "\"size\":\"%s\",\"w\":%u,\"h\":%u,\"q\":%d,\"xclk\":%d,\"fb\":%d,\"cap_fps\":%.2f,\"sent_fps\":%.2f,"
         "\"frames\":%lu,\"sent\":%lu,\"cap_fail\":%lu,\"bytes\":%lu,\"clients\":%d,"
-        "\"bad\":%lu,\"checked\":%lu,\"check_ms\":%.1f,\"vsync\":%lu,\"pieces\":%lu,"
+        "\"bad\":%lu,\"bad_size\":%lu,\"checked\":%lu,\"check_ms\":%.1f,\"vsync\":%lu,\"pieces\":%lu,"
         "\"det\":%d,\"every\":%d,\"dscale\":%d,\"bgr\":%d,\"det_runs\":%lu,\"det_hits\":%lu,\"det_err\":%lu,"
         "\"det_fps\":%.2f,\"decode_ms\":%.1f,\"det_ms\":%.1f,\"det_score\":%d,\"det_best\":%.2f,\"boxes\":%s,"
         "\"sat\":%d,\"con\":%d,\"bri\":%d,\"sharp\":%d,\"awb\":%d,\"awb_gain\":%d,\"wbmode\":%d,\"aec\":%d,"
@@ -772,6 +800,7 @@ static esp_err_t status_handler(httpd_req_t *req)
         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
         fs_name(g_fs), w, h, g_q, g_xclk_mhz, g_fb, fc, fsent, (unsigned long)c_cap, (unsigned long)c_sent,
         (unsigned long)c_cap_fail, (unsigned long)c_last_bytes, g_clients, (unsigned long)(g_filter ? g_filter->bad : 0),
+        (unsigned long)(g_filter ? g_filter->large : 0),
         (unsigned long)(g_filter ? g_filter->checked : 0), g_check_ms, (unsigned long)c_vsync, (unsigned long)c_pieces, g_det, g_every, g_dscale, g_bgr,
         (unsigned long)c_det_runs, (unsigned long)c_det_hits, (unsigned long)c_det_err, fd, last_decode_ms,
         last_det_ms, g_score, det_best(), det,
@@ -857,12 +886,6 @@ static esp_err_t set_handler(httpd_req_t *req)
 }
 
 // ---- the names the Pi page uses, as on the ESP32-CAM ----
-static esp_err_t send_json(httpd_req_t *req, const char *text, const char *status = "200 OK")
-{
-    httpd_resp_set_status(req, status);
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, text);
-}
 static esp_err_t forbidden(httpd_req_t *req)
 {
     return send_json(req, "{\"ok\":false,\"error\":\"only the paired Pi may do this\"}", "403 Forbidden");
