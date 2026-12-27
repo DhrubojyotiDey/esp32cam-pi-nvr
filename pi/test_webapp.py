@@ -54,6 +54,24 @@ def test_board_does_what_it_can():
     assert board["contrast"] == -2 and board["night"] == 1 and pi["contrast"] == 0 and pi["warmth"] == 30 and pi["night"] == 0
 
 
+def test_night_picture_of_the_board_is_not_tinted():
+    w = {"port": 1, "push": False}
+    for night, now, warm in (("on", True, 0), ("auto", True, 0), ("auto", False, 50), ("off", False, 50)):
+        board, view, real = {"night": webapp.NIGHT_TO_CAM[night], "night_on": now}, {}, webapp.call
+
+        def call(url, body=None, timeout=4):
+            target = view if url.endswith("/view") else board
+            target.update(body or {})
+            return 200, dict(target)
+        webapp.STORE.cam("cam-n").update(values={"night": night, "warmth": 50}, adopted=True, board_keys={"night": True, "night_on": True})
+        webapp.call = call
+        try:
+            assert not webapp.sync("cam-n", w), webapp.ERRORS
+        finally:
+            webapp.call = real
+        assert view["warmth"] == warm, (night, now, view)
+
+
 for name, fn in list(globals().items()):
     if name.startswith("test_"):
         fn()

@@ -258,6 +258,9 @@ def sync(cid, w):
                             errors[k] = str(obj.get("error") or f"the camera answered {status}")[:200]
                 except Unreachable as e:
                     errors["camera"] = str(e)[:200]
+        # The board's black and white night picture must stay grey: colour changes on the Pi would tint it.
+        if want.get("night") == NIGHT_TO_CAM["on"] or want.get("night") == NIGHT_TO_CAM["auto"] and (board or BOARD.get(cid, {})).get("night_on"):
+            pi.update(warmth=0, tint=0, saturation=0)
         try:
             status, now = call(worker(w, "/view"))
             if status != 200:
