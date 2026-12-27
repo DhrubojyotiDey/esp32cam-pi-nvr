@@ -66,7 +66,7 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 ESP-IDF v6.0. `s3-1.6` (on the board since 2026-12-27) has the same `/settings`, `/info` and `/ai` as the ESP32-CAM, night mode, a frame rate limit (`fps`), wiring detection for two S3 boards (the one that worked is remembered),
 and works with modules without JPEG (YUV, compressed on the board, at most VGA). `/set` and `/status` still work; `sat`, `con` and `ae_level` there are the base picture, `/settings` works on top of it.
 
-`s3-1.8` (not yet on a camera) comes back by itself. Up to `s3-1.7` nothing helped if connecting again failed or if a connection carried nothing:
+`s3-1.8` (on the board since 2026-12-27, 12:26 IST; its restart was only tried in the emulator) comes back by itself. Up to `s3-1.7` nothing helped if connecting again failed or if a connection carried nothing:
 - **Restart after 60 s without Wi-Fi**, as on the ESP32-CAM, with a new attempt to connect every 20 s before that. Also after 60 s in which the router did not answer pings and no picture data got out. Not during an update. A router that never answers pings is not counted.
 - **`/status`** has `reset_reason` (1 power on, 3 restart by the firmware, 4 crash, 9 supply voltage too low; the others are in ESP-IDF's `esp_reset_reason_t`) and `restart_why` (`no Wi-Fi` or `connection stuck`; empty after any other start). `send_wait` includes a send that is still waiting, and stays within 0 to 100.
 - **`/settings?video=1`** sends the stream in Wi-Fi's video class, which should get air time sooner. Off at first and to be compared; nothing is measured yet.

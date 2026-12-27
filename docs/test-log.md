@@ -598,6 +598,8 @@ The parts of `main.cpp` for the stream and for coming back, in a small test prog
 | Nothing gets through for 40 s | no restart; the same stream program works again after 8 s |
 | `video` switched on and off during a stream | the packets change from TOS 0x00 to 0x80 and back |
 
+On the S3 since 12:26 IST: sent over Wi-Fi in 73 s and confirmed 8 s later. About 26 pictures/s reach the Pi. `/status` at 12:34: `uptime_s` 420, `rssi` -39, `wifi_down` 0, `reset_reason` 3, `restart_why` empty, `free_heap` 47899, `min_heap` 32043, `max_block` 31744, `det_err` 3 of 1062 runs. It has not lost its connection there yet, so the restart itself is not proven on the board.
+
 ### 2026-12-27 OV2640: brightness and contrast without effect (`motion-10`)
 On the camera, brightness and contrast at both ends changed nothing: average brightness 66, spread 33 each time. Night mode made the picture brighter (68 to 97).
 
