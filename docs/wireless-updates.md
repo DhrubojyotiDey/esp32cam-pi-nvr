@@ -18,6 +18,15 @@ The page tells about a newer version in the notifications (the bell), with an "U
 
 New versions come with the web app, from "Add a .bin file", or from GitHub: every 6 hours (`FIRMWARE_SEARCH_EVERY`) the Pi looks for finished files newer than what it has, for boards that were set up on the page. It only fetches them; somebody has to press the button.
 
+## Versions of each camera
+A camera's Details show the version it runs and "Check for updates". That button asks the camera for its version and then looks on GitHub at once, also for boards that were not set up on the page and for a version whose file somebody deleted here.
+
+Only a version newer than the camera's own is offered, there and in the notifications. The number in the name decides (`motion-10` is newer than `motion-9`), not the date of the file, so raise `FW_VERSION` with every change. The same version from another build and older versions are only in the list of stored versions, from where they can still be installed on purpose.
+
+`/var/lib/esp32cam-nvr/firmware/` is the place for all of it:
+- the `.bin` files with their list `files.json`
+- `versions.json`: per camera the version it runs, since when, and its last 30 changes; per board type the last successful look on GitHub. When the file does not exist yet, it is filled from `camera-setup.log`.
+
 Cameras are updated one after the other. The first failure stops the rest. The camera is offline for roughly a minute and keeps its Wi-Fi, pairing and settings.
 
 Each update is logged in `/var/lib/esp32cam-nvr/camera-setup.log`, see new-cameras.md, "When it fails".
@@ -36,11 +45,17 @@ Each update is logged in `/var/lib/esp32cam-nvr/camera-setup.log`, see new-camer
 |---|---|---|
 | `GET /api/v1/firmware` | | `cameras`, `files` (newest first), `job` |
 | `POST .../check` | `{}` | asks all cameras now, returns the same as GET |
+| `POST .../check` | `{"camera": id}` | asks this camera and GitHub, can take half a minute. Returns the same as GET plus `github` (false = GitHub did not answer). Errors: 404 unknown, 503 offline, 409 while an update runs, 400 when it can't be updated over Wi-Fi |
 | `POST .../files` | the .bin, raw | `Content-Type: application/octet-stream` |
 | `POST .../files/delete` | `{"file": id}` | |
-| `POST .../update` | `{"file": id, "cameras": ["id"] or "all"}` | answers 202 |
+| `POST .../update` | `{"file": id, "cameras": ["id"] or "all"}` | answers 202. "all" = the cameras this file is offered to |
 
-- camera: `id, name, online, version, board, build, last, can_update, note, update` (`update` = `{file, version, newer}` or null; `newer` = worth a notification)
+- camera: `id, name, online, version, board, build, last, can_update, note, update, since, history, checked, stored`
+  - `update` = `{file, version, newer}` or null. It is always newer than the camera's version, so `newer` is always true
+  - `version` and `board` are the last known ones while the camera is offline; `since` = when it got this version, or null
+  - `history` = `[{version, at, how, text}]`, newest first. `how`: `update`, `setup`, `failed`, or `seen` (it already ran this version when the Pi noticed, for example after a USB upload)
+  - `checked` = last successful look on GitHub for this board type, or null
+  - `stored` = `[{file, version, added, running}]`, all files on the Pi for this board type, highest version first
 - file: `id, board, version, build, size, chip, sha256, added, made_for` (`made_for` = the hardware, empty for ready-made files). Files stay until somebody deletes them.
 - `update.file` can be `build:<board>`: the camera runs firmware made for it and the Pi can build a newer version. `POST .../update` takes it like a file id.
 - job: `state` running/done/failed, `file`, `started`, `finished`, `cameras: {id: {state, text, percent}}` with state waiting/searching/building/pausing/sending/restarting/checking/resuming/done/failed/skipped
