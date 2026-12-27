@@ -14,7 +14,8 @@ Run it on the Pi:  python3 tools/broken_by_setting.py <camera address> [conditio
 Out and clock conditions are for the OV3660 at 20 MHz only; the camera is started afresh behind them (about a second).
 Without conditions: normal, frozen and bars. (normal, quiet and bus made no difference on 2026-12-27: 1.6, 1.3 and 1.4 %.)
 Person detection is as good as off during quiet, bus and bars. Nothing is saved on the camera and no picture is fetched:
-from s3-2.1 on the camera counts the damaged pictures it drops (`bad` in /status).
+from s3-2.1 on the camera counts the damaged pictures it drops (`bad` in /status). After 12 in a row it sends them all, and
+then they can't be counted: a line says so instead of giving a number. Up to s3-2.2 that lasts until the camera restarts.
 """
 import http.client, json, sys, time
 
@@ -80,11 +81,18 @@ def main():
                     sys.exit("the camera restarted meanwhile")
                 bad = s["bad"] - a["bad"]
                 n = s["frames"] - a["frames"] + bad          # "frames" are the good ones
+                if s.get("gave_up", 0) > a.get("gave_up", 0) or s["checked"] == a["checked"]:
+                    print(f"{turn + 1} {name:7} no number: so many damaged that the camera stopped sorting them out", flush=True)
+                    if "gave_up" not in s:
+                        sys.exit("it does so until it restarts, so nothing can be counted any more")
+                    total.setdefault(name, [0, 0])[1] = None
+                    continue
                 print(f"{turn + 1} {name:7} {bad:3} of {n} damaged = {100 * bad / max(n, 1):.1f} %, {fail} failed; every {s['every']}, "
                       f"fps_camera {s['fps_camera']}, light {s['light']}, gain {s['gain']}, picture {s['jpeg_kb']} KB, rssi {s['rssi']}", flush=True)
                 sums = total.setdefault(name, [0, 0])
-                sums[0] += bad
-                sums[1] += n
+                if sums[1] is not None:
+                    sums[0] += bad
+                    sums[1] += n
     finally:
         for _ in range(10):
             try:
@@ -102,7 +110,7 @@ def main():
         else:
             print("NOT PUT BACK: open", BACK, "on the camera, or restart it")
     for name, (bad, n) in total.items():
-        print(f"{name}: {bad} of {n} = {100 * bad / max(n, 1):.1f} %")
+        print(f"{name}: " + ("too many" if n is None else f"{bad} of {n} = {100 * bad / max(n, 1):.1f} %"))
 
 
 if __name__ == "__main__":

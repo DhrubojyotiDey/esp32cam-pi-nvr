@@ -53,7 +53,7 @@ extern "C" {                              // these two lack it
 #else
 #define FW_BOARD   "esp32s3cam-n16r8"   // wireless updates are accepted only for the same board type
 #endif
-#define FW_VERSION "s3-2.2"
+#define FW_VERSION "s3-2.3"
 #ifndef BUILD_DETECT
 #define BUILD_DETECT 1                   // 0 = without face and person detection, for boards with little memory
 #endif
@@ -401,6 +401,7 @@ static void cap_task(void *)
             }
             g_cam_ok = cam_start();
             g_reinit = false;
+            if (g_filter) g_filter->restart();
             if (!g_cam_ok) { vTaskDelay(pdMS_TO_TICKS(1000)); continue; }
         }
         camera_fb_t *fb = esp_camera_fb_get();
@@ -798,7 +799,7 @@ static esp_err_t status_handler(httpd_req_t *req)
         "\"reset_reason\":%d,\"restart_why\":\"%s\",\"starts\":%lu,\"last_starts\":\"%s\",\"min_heap\":%u,\"max_block\":%u,"
         "\"size\":\"%s\",\"w\":%u,\"h\":%u,\"q\":%d,\"xclk\":%d,\"fb\":%d,\"cap_fps\":%.2f,\"sent_fps\":%.2f,"
         "\"frames\":%lu,\"sent\":%lu,\"cap_fail\":%lu,\"bytes\":%lu,\"clients\":%d,"
-        "\"bad\":%lu,\"bad_size\":%lu,\"checked\":%lu,\"check_ms\":%.1f,\"vsync\":%lu,\"pieces\":%lu,"
+        "\"bad\":%lu,\"bad_size\":%lu,\"filter\":%d,\"gave_up\":%lu,\"checked\":%lu,\"check_ms\":%.1f,\"vsync\":%lu,\"pieces\":%lu,"
         "\"det\":%d,\"every\":%d,\"dscale\":%d,\"bgr\":%d,\"det_runs\":%lu,\"det_hits\":%lu,\"det_err\":%lu,"
         "\"det_fps\":%.2f,\"decode_ms\":%.1f,\"det_ms\":%.1f,\"det_score\":%d,\"det_best\":%.2f,\"boxes\":%s,"
         "\"sat\":%d,\"con\":%d,\"bri\":%d,\"sharp\":%d,\"awb\":%d,\"awb_gain\":%d,\"wbmode\":%d,\"aec\":%d,"
@@ -814,6 +815,7 @@ static esp_err_t status_handler(httpd_req_t *req)
         fs_name(g_fs), w, h, g_q, g_xclk_mhz, g_fb, fc, fsent, (unsigned long)c_cap, (unsigned long)c_sent,
         (unsigned long)c_cap_fail, (unsigned long)c_last_bytes, g_clients, (unsigned long)(g_filter ? g_filter->bad : 0),
         (unsigned long)(g_filter ? g_filter->large : 0),
+        g_filter && !g_filter->off, (unsigned long)(g_filter ? g_filter->gave_up : 0),
         (unsigned long)(g_filter ? g_filter->checked : 0), g_check_ms, (unsigned long)c_vsync, (unsigned long)c_pieces, g_det, g_every, g_dscale, g_bgr,
         (unsigned long)c_det_runs, (unsigned long)c_det_hits, (unsigned long)c_det_err, fd, last_decode_ms,
         last_det_ms, g_score, det_best(), det,

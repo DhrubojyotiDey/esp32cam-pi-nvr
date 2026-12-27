@@ -217,6 +217,8 @@ struct JpegCheck {
 // The OV3660 sometimes changes to a finer compression in the middle of a picture (seen on 2026-12-27: half as large again,
 // with wrong colours from there on). Such a picture can be whole for the check above. So one that is suddenly larger by
 // more than a quarter is held back as well, unless the next one is just as large: then the view has changed.
+// After 12 damaged ones in a row everything is sent, because a bad picture is better than none. Every 30th is still
+// looked at, and the first good one among them ends that.
 struct PictureFilter {
   static constexpr int EVERY = 30, GIVE_UP = 12;
   JpegCheck jpeg;
@@ -225,16 +227,25 @@ struct PictureFilter {
   uint32_t large = 0;                           // of these, whole but suddenly larger
   int since = 0, row = 0;
   bool larger = false;                          // the last one was held back because of its size
-  bool off = false;                             // this camera's pictures can't be judged this way
+  bool off = false;                             // everything is sent at the moment
+  uint32_t gave_up = 0;                         // how often that began
+
+  void restart() { usual = 0; since = row = 0; larger = off = false; }     // the camera was started again
 
   bool good(const uint8_t *d, size_t n) {
-    if (off) return true;
+    if (off) {
+      if (++since < EVERY) return true;
+      since = 0;
+      checked++;
+      if (jpeg.check(d, n) != JPEG_DAMAGED) { restart(); usual = n; }
+      return true;
+    }
     if (usual && n < usual + usual / 8 && n > usual - usual / 8 && ++since < EVERY) { larger = false; return true; }
     since = 0;
     checked++;
     if (jpeg.check(d, n) == JPEG_DAMAGED) {
       bad++;
-      if (++row >= GIVE_UP) off = true;         // never hold back every picture
+      if (++row >= GIVE_UP) { off = true; gave_up++; }
       return false;
     }
     row = 0;
