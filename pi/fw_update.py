@@ -558,12 +558,13 @@ def _low_voltage(cid, st):
 def _result(cid, cam, info, sent):
     """Waits until the camera has decided. It needs our requests for that, see wu_poll() in wireless_update.h.
     sent = when the file went out; an answer from a camera that has been up longer than that is from before its restart."""
-    end, st, before = time.time() + RESULT_WAIT, None, ""
+    wait = RESULT_WAIT * 2 if cam.get("push") else RESULT_WAIT    # the MaixDuino's K210 also takes its program and restarts
+    end, st, before = time.time() + wait, None, ""
     while time.time() < end:
         time.sleep(POLL_EVERY)
         with _BOARD_LOCK:
             st = look(cid, cam, scan=False)
-            if st is None and time.time() > end - RESULT_WAIT + 60:
+            if st is None and time.time() > end - wait + 60:
                 st = look(cid, cam)
             _STATE[cid] = {"seen": time.time(), "st": st}
         now = "no answer" if not st or "nonce" not in st else f"answers with {st['version']}, on trial: {st['trial']}, last update: {st.get('last')}"
@@ -578,6 +579,9 @@ def _result(cid, cam, info, sent):
             _step(cid, "checking", "The new version is running and being tested")
         elif st["uptime_s"] < time.time() - sent:
             back = "the starter" if st["board"] in STARTERS else st["version"]
+            if cam.get("push") and not _low_voltage(cid, st):       # the MaixDuino: its K210 decides as well
+                raise Problem(f"The new firmware arrived, but the camera program on the board's main chip did not start in time, "
+                              f"so it went back to {back}")
             if _low_voltage(cid, st):
                 raise Problem(f"The board's supply voltage dropped too low while the new firmware was starting, so it went back to {back}. "
                               "Use a 5 V, 2 A supply and a short cable, then try again")

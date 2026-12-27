@@ -380,6 +380,18 @@ class Test(unittest.TestCase):
         self.assertEqual(self.one("maixduino-gc0328")["note"], "Offline")
         self.assertEqual(call("POST", "/check", {"camera": "maixduino-gc0328"})[0], 503)
 
+    def test_maixduino_failure_names_its_camera_program_not_the_power(self):
+        m, addr = self.maixduino()
+        addr.put("maixduino-gc0328", "127.0.0.6")
+        fw.refresh()
+        m.behaviour = "bad"                                                  # back to the old version at once
+        fid = call("POST", "/files", raw=image("maixduino", "maixlink-3"))[1]["file"]["id"]
+        call("POST", "/update", {"file": fid, "cameras": ["maixduino-gc0328"]})
+        c = self.finish()["cameras"]["maixduino-gc0328"]
+        self.assertEqual(c["state"], "failed", c)
+        self.assertIn("camera program", c["text"])
+        self.assertNotIn("power", c["text"])
+
     def test_maixduino_is_never_looked_up_by_name(self):
         """A push camera is asked only at the addresses the Pi knows, never at its env host or <id>.local."""
         m, addr = self.maixduino()
