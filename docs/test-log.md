@@ -617,3 +617,14 @@ So brightness and contrast were never switched on, and brightness was also overw
 
 ### 2026-12-27 S3 with a better signal (`s3-1.7`)
 After the owner moved the camera: -43 dBm, 21.2 of 23.2 pictures/s sent, 1056 kB/s, `send_wait` 76, ping 13 ms on average and 90 at most, with 32 packets. At -60 dBm it had been 7 to 14 pictures/s and 131 ms.
+
+`/settings?packets=` compared there, one minute each, -41 to -43 dBm, no ping lost, 68 KB of internal memory free throughout:
+
+| `packets` | `fps_camera` | `fps_sent` | `send_kBps` | `send_wait` | Ping average / most, ms |
+|---|---|---|---|---|---|
+| 32 | 23.2 | 21.2 | 1056 | 76 | 13 / 90 |
+| 44 | 25.3 | 22.3 | 1100 | 58 | 14 / 124 |
+| 16 | 26.8 | 18.4 | 910 | 91 | 9 / 59 |
+| 32 again | 26.6 | 23.5 | 1156 | 81 | 12 / 82 |
+
+16 is slower, and 44 lies between the two runs with 32. So 32 stays the default. One minute each with a good signal; nothing is known about 44 with a weak one.
