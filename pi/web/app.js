@@ -1,0 +1,541 @@
+"use strict";
+const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const store = { get(k, d) { try { return JSON.parse(localStorage["cam." + k]) } catch { return d } }, set(k, v) { try { localStorage["cam." + k] = JSON.stringify(v) } catch {} } };
+const ICONS = {
+  bell: "M6 9a6 6 0 0 1 12 0c0 6 2 7 2 8H4c0-1 2-2 2-8M10 20a2 2 0 0 0 4 0", moon: "M20 14A8 8 0 1 1 10 4a6.5 6.5 0 0 0 10 10z",
+  sun: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19",
+  gear: "M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4", back: "M19 12H5M11 6l-6 6 6 6", expand: "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5",
+  plus: "M12 5v14M5 12h14", close: "M6 6l12 12M18 6L6 18", photo: "M4 8h3l2-3h6l2 3h3v11H4zM12 10a3 3 0 1 0 0 6 3 3 0 0 0 0-6", mirror: "M12 3v18M9 7L3 17h6zM15 7l6 10h-6z",
+  rotate: "M20 12a8 8 0 1 1-3-6.2M20 3v4h-4", rotateccw: "M4 12a8 8 0 1 0 3-6.2M4 3v4h4", film: "M4 5h16v14H4zM8 5v14M16 5v14M4 12h16", left: "M15 5l-7 7 7 7", right: "M9 5l7 7-7 7", box: "M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4M9 9h6v6H9z" };
+const turnButtons = () => `<div class="field"><div class="lab">Rotate</div><div class="turns">${[[-90, "rotateccw", "Rotate counterclockwise"], [90, "rotate", "Rotate clockwise"]].map(([d, i, t]) => `<button class="btn" data-turn="${d}" aria-label="${t}" title="${t}">${icon(i)}</button>`).join("")}</div></div>`;
+// Mirror and flip apply after the rotation. With one of them on, the picture turns the other way round, so reverse the step.
+const turned = (from, by, one) => (from + (one ? -by : +by) + 360) % 360;
+const icon = n => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[n]}"/></svg>`;
+const drawIcons = r => $$("i[data-i]", r).forEach(e => e.innerHTML = icon(e.dataset.i));
+const NAMES = { brightness: "Brightness", contrast: "Contrast", saturation: "Saturation", warmth: "Warmth", tint: "Color", sharpness: "Sharpness", denoise: "Noise reduction" };
+const PRESETS = [["Normal", {}], ["Dark", { brightness: -50, contrast: 50 }], ["Light", { brightness: 50 }], ["Vivid", { saturation: 50, contrast: 50 }], ["Warm", { warmth: 50 }], ["Cold", { warmth: -50 }],
+  ["Cinematic", { contrast: 50, saturation: -50, warmth: 50 }], ["Mono", { saturation: -100 }]];
+const LOOK = ["brightness", "contrast", "saturation", "warmth", "tint"];
+
+let loaded = false, removed = [], cams = [], sys = {}, open = null, tab = "picture", failed = 0, dev = store.get("dev", false);
+const pending = {};            // values just moved by the user, so a status poll can't pull a slider back
+
+async function api(url, body) {
+  const r = await fetch(url, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : { cache: "no-store" });
+  const x = await r.json().catch(() => ({}));
+  if (!r.ok) throw Error(x.error || `the Pi answered ${r.status}`);
+  return x;
+}
+function toast(text, click) {
+  const e = document.createElement("button"); e.className = "toast"; e.textContent = text;
+  e.onclick = () => { e.remove(); click?.() }; $("#toasts").append(e); setTimeout(() => e.remove(), 6000);
+}
+const cam = id => cams.find(c => c.id === id);
+const val = (c, k) => pending[c.id]?.[k] !== undefined ? pending[c.id][k] : c.values[k];
+const src = (id, what, q) => `/cam/${id}/${what}?${new URLSearchParams(q)}`;
+
+// ---------- live pictures. A stream is closed when its picture is not on screen, to spare the Pi. ----------
+function play(img, url) {
+  if (img.dataset.url === url) return;
+  img.dataset.url = url;
+  if (url) { img.src = url; img.onerror = () => setTimeout(() => { if (img.isConnected && img.dataset.url === url) img.src = url + "&t=" + Date.now() }, 3000) }
+  else { img.onerror = null; img.removeAttribute("src") }
+}
+
+// ---------- home ----------
+const ago = s => s == null ? "No picture yet" : s < 90 ? `Last picture ${Math.round(s)} s ago` : s < 5400 ? `Last picture ${Math.round(s / 60)} min ago` : `Last picture ${Math.round(s / 3600)} h ago`;
+const label = c => c.sensor && !c.name.includes(c.sensor) ? c.sensor : c.board || (c.sensor ? "" : "Not identified yet");
+// The button switches between On and Off, so that "off" always brings the colour back. Auto is chosen in the Position tab.
+function toggleNight(c) {
+  const was = val(c, "night");
+  if (was !== "on") store.set("auto." + c.id, was === "auto");
+  else if (store.get("auto." + c.id, false)) toast("Night mode is off. You can choose Auto again under Position.");
+  return set(c.id, { night: was === "on" ? "off" : "on" });
+}
+const nightText = c => val(c, "night") !== "auto" ? "Night" : c.night_now ? "Night auto, on" : "Night auto";
+
+function drawGrid() {
+  const g = $("#grid");
+  for (const e of $$(".card", g)) if (!cam(e.dataset.id)) e.remove();
+  cams.forEach((c, i) => {
+    let e = $(`.card[data-id="${c.id}"]`, g);
+    if (!e) {
+      e = document.createElement("article"); e.className = "card"; e.dataset.id = c.id;
+      e.innerHTML = `<img alt=""><div class="dead" hidden><strong>Camera is offline</strong><span></span></div><div class="fade"></div><button class="open"></button><div class="tags"></div>
+        <div class="meta"><div><h2></h2><p></p></div><button class="pill"><i data-i="moon"></i><span>Night</span></button></div>`;
+      drawIcons(e); g.insertBefore(e, $("#btn-add"));
+      $(".open", e).onclick = () => location.hash = c.id;
+      $(".pill", e).onclick = () => toggleNight(cam(c.id));
+    }
+    const img = $("img", e), show = c.online && !open && !document.hidden;
+    // A browser keeps at most six connections to one address: past four cameras, use stills.
+    if (i < 4) play(img, show ? src(c.id, "stream", { w: 640, fps: 6 }) : "");
+    else if (show && Date.now() - (img.last || 0) > 1500) { img.last = Date.now(); img.src = src(c.id, "preview.jpg", { w: 640, t: img.last }) }
+    img.hidden = !c.online; $(".dead", e).hidden = c.online; $(".dead span", e).textContent = ago(c.frame_age_s);
+    $("h2", e).textContent = c.name; $(".meta p", e).textContent = [label(c), c.online && `${Math.round(c.fps)} fps`].filter(Boolean).join(" · ");
+    $(".open", e).setAttribute("aria-label", `Open ${c.name}`);
+    const n = $(".pill", e); n.setAttribute("aria-pressed", val(c, "night") === "on"); $("span", n).textContent = nightText(c);
+    $(".tags", e).innerHTML = (c.online ? `<span class="tag live">Live</span>` : `<span class="tag">Offline</span>`) + (c.recording ? `<span class="tag recording">Rec</span>` : "") + (c.online && c.motion ? `<span class="tag move">Motion</span>` : "");
+  });
+  $("#btn-add").hidden = !loaded; $("#welcome").hidden = !loaded || cams.length > 0; drawBell(); g.classList.toggle("empty", !cams.length);
+  const on = cams.filter(c => c.online).length;
+  $("#summary").textContent = failed > 1 ? "The Pi is not answering. Trying again…" : !loaded ? "Connecting…" : !cams.length ? "No cameras yet" :
+    `${on} of ${cams.length} live` + (sys.disk_free_gb ? ` · ${sys.disk_free_gb >= 1000 ? (sys.disk_free_gb / 1000).toFixed(1) + " TB" : sys.disk_free_gb + " GB"} free` : "");
+}
+
+// ---------- settings ----------
+const timers = {};
+function set(id, patch, delay = 0) {
+  const p = pending[id] ??= {}; Object.assign(p, patch); syncViewer(); drawGrid();
+  clearTimeout(timers[id]);
+  return new Promise(done => timers[id] = setTimeout(async () => {
+    const sent = { ...p };
+    try {
+      const r = await api(`/api/v2/cameras/${id}/settings`, sent);
+      cams = cams.map(c => c.id === id ? r.camera : c);
+      const e = Object.values(r.errors); if (e.length) toast(e[0]);
+    } catch (e) { toast("Not saved: " + e.message) }
+    for (const k in sent) if (p[k] === sent[k]) delete p[k];
+    syncViewer(); drawGrid(); done();
+  }, delay));
+}
+
+// ---------- enlarged view ----------
+function openCam(id) {
+  const c = cam(id); if (!c) return;
+  open = id; zoom.reset(); document.body.classList.add("locked");
+  const v = $("#viewer"); v.hidden = false; v.scrollTop = 0;
+  v.innerHTML = `<div class="vbar"><button class="round" data-a="back" aria-label="Back to all cameras"><i data-i="back"></i></button><div class="name"><h2></h2><p></p></div>
+      <button class="round" data-a="prev" aria-label="Previous camera"><i data-i="left"></i></button><button class="round" data-a="next" aria-label="Next camera"><i data-i="right"></i></button></div>
+    <div class="vbody"><aside class="panel"><div class="tabs" role="tablist"></div><div id="tab"></div></aside>
+    <div class="stagecol"><div class="stage"><img alt="Live picture"><div class="dead" hidden><strong>Camera is offline</strong><span></span></div><span class="tag zoomed" hidden></span><button class="round exit" data-a="full" aria-label="Leave full screen"><i data-i="close"></i></button></div>
+    <div class="quick">${[["night", "moon", "Night"], ["mirror", "mirror", "Mirror"], ["rotate", "rotate", "Rotate"], ["photo", "photo", "Photo"], ["rec", "film", "Recordings"], ["full", "expand", "Full screen"]]
+      .map(([a, i, t]) => `<button data-a="${a}"><span class="round"><i data-i="${i}"></i></span><span>${t}</span></button>`).join("")}</div><div class="presets" aria-label="Picture presets"></div></div></div>`;
+  drawIcons(v); $$('[data-a=prev],[data-a=next]', v).forEach(b => b.hidden = cams.length < 2);
+  zoom.bind($(".stage", v)); drawPresets(c); drawTab(); syncViewer(); drawGrid();
+  $("[data-a=back]", v).focus({ preventScroll: true });
+}
+function closeCam() {
+  if (!open) return; const last = open; open = null; clearInterval(devTimer);
+  play($(".stage img"), ""); $("#viewer").hidden = true; $("#viewer").innerHTML = ""; document.body.classList.remove("locked"); drawGrid();
+  $(`.card[data-id="${last}"] .open`)?.focus({ preventScroll: true });
+}
+function step(d) { const i = cams.findIndex(c => c.id === open); location.replace("#" + cams[(i + d + cams.length) % cams.length].id) }
+
+const matchPreset = c => PRESETS.find(([, p]) => LOOK.every(k => (val(c, k) ?? 0) === (p[k] || 0)))?.[0];
+function drawPresets(c) {
+  const box = $(".presets"), url = c.online ? src(c.id, "preview.jpg", { w: 200, raw: 1, t: Date.now() }) : "";
+  $("#filters").innerHTML = PRESETS.map(([n, p]) => `<filter id="p-${n}" color-interpolation-filters="sRGB"><feColorMatrix values="${matrix(p)}"/></filter>`).join("");
+  box.innerHTML = PRESETS.map(([n]) => `<button data-preset="${n}">${url ? `<span class="ph"><img alt="" src="${url}" style="filter:url(#p-${n})"></span>` : `<span class="ph"></span>`}${n}</button>`).join("");
+}
+// Same colour maths as view.py on the Pi, so a thumbnail shows what the preset will do.
+function matrix(p) {
+  const [b, c, s, w, t] = LOOK.map(k => (p[k] || 0) / 100), L = [.299, .587, .114], g = 1 + .5 * c;
+  return [1 + .25 * w + .07 * t, 1 - .2 * t, 1 - .25 * w + .07 * t].map((k, i) => [...L.map((l, j) => (g * k * ((i === j ? 1 + s : 0) - s * l)).toFixed(4)), 0, ((128 * (1 - g) + 60 * b) / 255).toFixed(4)].join(" ")).join(" ") + " 0 0 0 1 0";
+}
+
+const TABS = [["picture", "Picture"], ["view", "Position"], ["detect", "Detection"], ["info", "Details"]];
+function drawTab() {
+  const c = cam(open); if (!c) return;
+  clearInterval(devTimer);
+  $(".tabs").innerHTML = TABS.map(([k, t]) => `<button role="tab" data-tab="${k}" aria-selected="${k === tab}">${t}</button>`).join("");
+  const t = $("#tab"), k = c.controls;
+  if (tab === "picture") {
+    t.innerHTML = Object.keys(NAMES).filter(n => k[n]).map(n => `<div class="field"><label class="lab" for="s-${n}">${NAMES[n]}<output></output></label><input type="range" id="s-${n}" data-k="${n}" min="${k[n].min}" max="${k[n].max}" step="${k[n].step}"><p class="err" hidden></p></div>`).join("")
+      + `<div class="btns"><button class="btn" data-a="reset">Reset picture</button></div><p class="hint">Changes also apply to recordings.</p>`;
+  } else if (tab === "view") {
+    t.innerHTML = `${turnButtons()}
+      <button class="sw" role="switch" data-sw="mirror"><span>Mirror<small>Swap left and right</small></span></button><button class="sw" role="switch" data-sw="flip"><span>Flip<small>Swap top and bottom</small></span></button>
+      <p class="hint">Applies to the live view, photos and recordings. On a sideways camera, the camera's own person detection may miss more people.</p>
+      <div class="field" style="margin-top:22px"><div class="lab">Night mode</div><div class="seg" data-seg="night">${["off", ...(k.night.auto ? ["auto"] : []), "on"].map(d => `<button data-v="${d}">${d[0].toUpperCase() + d.slice(1)}</button>`).join("")}</div>
+      <p class="hint">${k.night.by === "camera" ? "Black and white, with more light from the sensor." : "Black and white, brightened by the Pi. This board can't raise its own light sensitivity from here yet."} In full darkness the room also needs an infrared lamp.</p></div>`;
+  } else if (tab === "detect") {
+    t.innerHTML = `<p class="soft">Loading…</p>`; drawDetect(c.id);
+  } else {
+    t.innerHTML = `<div class="field"><label class="lab" for="cam-name">Name</label><input type="text" id="cam-name" maxlength="40" value="${esc(c.name)}"></div>`
+      + (k.framesize ? `<div class="field"><label class="lab" for="f-size">Resolution</label><select id="f-size" data-sel="framesize">${k.framesize.options.map(o => `<option>${o}</option>`).join("")}</select><p class="hint">The camera restarts, which takes about 10 seconds.</p><p class="err" hidden></p></div>` : "")
+      + (k.quality ? `<div class="field"><label class="lab" for="f-q">Picture detail</label><select id="f-q" data-sel="quality"><option value="10">Best</option><option value="15">High</option><option value="25">Medium</option><option value="40">Low, smoothest on weak Wi-Fi</option></select></div>` : "")
+      + (k.fps ? `<div class="field"><label class="lab" for="s-fps">Frame rate limit<output></output></label><input type="range" id="s-fps" data-k="fps" min="1" max="${k.fps.max}" step="1"></div>` : "")
+      + `<div id="dev"></div><dl class="kv" id="kv"></dl><div class="btns" style="margin-top:20px"><button class="btn danger" data-a="remove">Remove from page</button></div>`;
+    if (dev) startDev(c.id);
+  }
+  syncViewer();
+}
+function syncViewer() {
+  if (!open) return; const c = cam(open), v = $("#viewer"); if (!c || v.hidden) return;
+  $(".vbar h2", v).textContent = c.name;
+  $(".vbar p", v).textContent = [label(c), c.online ? `${Number(c.fps).toFixed(1)} fps` : "Offline", c.recording && "Recording", c.motion && "Motion"].filter(Boolean).join(" · ");
+  const img = $(".stage img", v); play(img, c.online && !document.hidden ? src(c.id, "stream", { full: 1 }) : ""); img.hidden = !c.online;
+  if (c.width) $(".stage", v).style.setProperty("--ar", `${c.width}/${c.height}`);
+  $(".stage .dead", v).hidden = c.online; $(".stage .dead span", v).textContent = ago(c.frame_age_s);
+  $("[data-a=night]", v).setAttribute("aria-pressed", val(c, "night") === "on"); $("[data-a=night] > span:last-child", v).textContent = nightText(c); $("[data-a=mirror]", v).setAttribute("aria-pressed", !!val(c, "mirror")); $("[data-a=photo]", v).disabled = !c.online;
+  const p = matchPreset(c); $$("[data-preset]", v).forEach(b => b.setAttribute("aria-pressed", b.dataset.preset === p));
+  $$("[data-k]", v).forEach(e => { const x = val(c, e.dataset.k) ?? 0; if (document.activeElement !== e || pending[c.id]?.[e.dataset.k] === undefined) e.value = x;
+    const o = $("output", e.closest(".field")); if (o) o.textContent = e.dataset.k === "fps" ? x : x > 0 ? "+" + x : x; });
+  $$("[data-seg]", v).forEach(s => $$("button", s).forEach(b => b.setAttribute("aria-pressed", b.dataset.v === String(val(c, s.dataset.seg)))));
+  $$("[data-sw]", v).forEach(b => b.setAttribute("aria-checked", !!val(c, b.dataset.sw)));
+  $$("[data-sel]", v).forEach(s => { if (document.activeElement === s) return; const x = val(c, s.dataset.sel); s.value = x; if (s.dataset.sel === "quality") s.value = [10, 15, 25, 40].reduce((a, b) => Math.abs(b - x) < Math.abs(a - x) ? b : a) });
+  $$(".err", v).forEach(e => { const f = e.closest(".field").querySelector("[data-k],[data-sel]"), m = f && c.errors[f.dataset.k || f.dataset.sel]; e.hidden = !m; e.textContent = m || "" });
+  const kv = $("#kv", v);
+  if (kv) kv.innerHTML = [["Camera ID", c.id], ["Sensor", c.sensor || "Unknown"], ["Picture", c.width ? `${c.width} × ${c.height}` : "–"], ["Settings in step", c.errors.camera || c.errors.pi || (Object.keys(c.errors).length ? "Not all" : "Yes")],
+    ...(dev ? [["Picture work on Pi", c.view_ms != null ? c.view_ms + " ms per frame" : "–"], ["Pi object check", c.pi_inference_ms ? Math.round(c.pi_inference_ms) + " ms" : "–"], ["Viewers", c.viewers ?? "–"], ["Pi processor", sys.cpu_pct != null ? sys.cpu_pct + " %" : "–"], ["Pi load", sys.load != null ? `${sys.load} on ${sys.cores} cores` : "–"], ["Pi temperature", sys.temp_c ? sys.temp_c + " °C" : "–"], ...boardRows] : [])]
+    .map(([a, b]) => `<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join("");
+}
+
+// ---------- detection (kept by the hub on port 8080) ----------
+const ENGINES = { esp32: ["On the camera", "Runs on the ESP32 board"], k210: ["On the MaixDuino", "20 kinds of object"], pi: ["On the Pi", "80 kinds of object, uses a lot of the Pi's power"] };
+async function drawDetect(id) {
+  let h; try { h = (await api("/api/v1/cameras")).cameras.find(x => x.id === id) } catch (e) { h = null }
+  if (open !== id || tab !== "detect") return; const c = cam(id), t = $("#tab");
+  if (!h) { t.innerHTML = `<p>Detection settings are not available right now, because the camera hub on the Pi didn't answer.</p><div class="btns" style="margin-top:14px"><button class="btn" data-tab="detect">Try again</button></div>`; return }
+  const list = Object.keys(ENGINES).filter(k => k === "pi" || (k === "k210") === c.push);
+  t.innerHTML = list.map(k => { const e = h.engines[k]; return `<div class="field" data-e="${k}"><button class="sw" role="switch" data-ai="enabled" aria-checked="${!!e.enabled}"><span>${ENGINES[k][0]}<small>${ENGINES[k][1]}</small></span></button>
+    <button class="sw" role="switch" data-ai="overlay" aria-checked="${e.overlay !== false}"><span>Draw boxes on the picture</span></button>
+    <label class="lab" for="c-${k}">How sure it must be<output>${Math.round(e.confidence * 100)} %</output></label><input type="range" id="c-${k}" data-ai="confidence" min="10" max="95" step="5" value="${Math.round(e.confidence * 100)}"></div>` }).join("");
+  const save = async () => {
+    const engines = { ...h.engines };
+    for (const f of $$("[data-e]", t)) engines[f.dataset.e] = { ...pick(h.engines[f.dataset.e]), enabled: $("[data-ai=enabled]", f).getAttribute("aria-checked") === "true", overlay: $("[data-ai=overlay]", f).getAttribute("aria-checked") === "true", confidence: $("[data-ai=confidence]", f).value / 100 };
+    for (const k in engines) engines[k] = pick(engines[k]);
+    try { await api(`/api/v1/cameras/${id}/ai`, { engines }) } catch (e) { toast("Not saved: " + e.message); drawDetect(id) }
+  };
+  const pick = e => ({ enabled: !!e.enabled, overlay: e.overlay !== false, confidence: e.confidence, classes: e.classes || [] });
+  $$("button[data-ai]", t).forEach(b => b.onclick = () => { b.setAttribute("aria-checked", b.getAttribute("aria-checked") !== "true"); save() });
+  $$("input[data-ai]", t).forEach(i => { i.oninput = () => $("output", i.closest(".field")).textContent = i.value + " %"; i.onchange = save });
+}
+
+// ---------- developer mode ----------
+let devTimer, boardRows = [];
+function startDev(id) {
+  boardRows = [];
+  $("#dev").innerHTML = `<canvas class="hist" width="640" height="260" role="img" aria-label="Histogram of the current picture"></canvas><div class="legend"><span style="--c:var(--soft)">Brightness</span><span style="--c:#e5484d">Red</span><span style="--c:#30a46c">Green</span><span style="--c:#3e8bff">Blue</span></div>`;
+  const small = document.createElement("canvas"); small.width = 160; small.height = 120; const cx = small.getContext("2d", { willReadFrequently: true });
+  let busy = false, n = 0;
+  const tick = async () => {
+    if (busy || document.hidden || !cam(id)?.online) return; busy = true;
+    try {
+      const im = await createImageBitmap(await (await fetch(src(id, "preview.jpg", { w: 160, clean: 1 }), { cache: "no-store" })).blob());
+      cx.drawImage(im, 0, 0, 160, 120); drawHist(cx.getImageData(0, 0, 160, 120).data);
+      if (n++ % 4 === 0) { const b = cam(id).push ? {} : await api(`/cam/${id}/board-status`).catch(() => ({})); 
+        const L = { fw: "Firmware", rssi: "Wi-Fi signal", fps_camera: "Sensor frame rate", fps_sent: "Sent frame rate", jpeg_kb: "Picture size", gain: "Sensor gain", light: "Light level", free_heap: "Free memory", uptime_s: "Running for", dropped: "Dropped pictures", board: "Board", chip: "Chip" };
+        const U = { rssi: " dBm", jpeg_kb: " KB", uptime_s: " s", free_heap: " bytes" };
+        boardRows = Object.keys(L).filter(k => b[k] !== undefined).map(k => [L[k], b[k] + (U[k] || "")]) }
+    } catch {} finally { busy = false }
+  };
+  tick(); devTimer = setInterval(tick, 700);
+}
+function drawHist(d) {
+  const cv = $("canvas.hist"); if (!cv) return; const g = cv.getContext("2d"), H = [0, 1, 2, 3].map(() => new Float32Array(64));
+  for (let i = 0; i < d.length; i += 4) { H[0][(d[i] * .299 + d[i + 1] * .587 + d[i + 2] * .114) >> 2]++; for (let j = 0; j < 3; j++) H[j + 1][d[i + j] >> 2]++ }
+  const top = Math.max(...H.flatMap(h => [...h].slice(1, 63)), 1), css = getComputedStyle(document.documentElement);
+  g.clearRect(0, 0, 640, 260);
+  H.forEach((h, i) => { g.beginPath(); g.moveTo(0, 260); h.forEach((v, x) => g.lineTo(x * 640 / 63, 256 - Math.min(1, v / top) * 236)); g.lineTo(640, 260);
+    g.strokeStyle = g.fillStyle = i ? ["#e5484d", "#30a46c", "#3e8bff"][i - 1] : css.getPropertyValue("--soft"); g.globalAlpha = i ? .12 : .3; g.fill(); g.globalAlpha = 1; g.lineWidth = 3; if (i) g.stroke() });
+}
+
+// ---------- zoom and swipe on the enlarged picture ----------
+const zoom = {
+  s: 1, x: 0, y: 0, pts: new Map(),
+  reset() { this.s = 1; this.x = this.y = 0; this.pts.clear() },
+  show(el) { const r = el.getBoundingClientRect(); this.x = Math.min(0, Math.max(r.width * (1 - this.s), this.x)); this.y = Math.min(0, Math.max(r.height * (1 - this.s), this.y));
+    $("img", el).style.transform = this.s > 1 ? `translate(${this.x}px,${this.y}px) scale(${this.s})` : ""; const t = $(".zoomed", el); t.hidden = this.s <= 1; t.textContent = this.s.toFixed(1) + "×"; el.style.touchAction = this.s > 1 ? "none" : "" },
+  at(el, cx, cy, s) { const r = el.getBoundingClientRect(), px = cx - r.left, py = cy - r.top; s = Math.min(8, Math.max(1, s)); this.x = px - (px - this.x) * s / this.s; this.y = py - (py - this.y) * s / this.s; this.s = s; this.show(el) },
+  bind(el) {
+    el.addEventListener("wheel", e => { e.preventDefault(); this.at(el, e.clientX, e.clientY, this.s * Math.exp(-e.deltaY / 400)) }, { passive: false });
+    el.addEventListener("dblclick", e => { if (!e.target.closest("button")) this.at(el, e.clientX, e.clientY, this.s > 1 ? 1 : 2.5) });
+    let start;
+    el.addEventListener("pointerdown", e => { if (e.target.closest("button")) return; el.setPointerCapture(e.pointerId); this.pts.set(e.pointerId, [e.clientX, e.clientY]); start = [e.clientX, e.clientY, this.pts.size, e.pointerType] });
+    el.addEventListener("pointermove", e => {
+      const o = this.pts.get(e.pointerId); if (!o) return; const n = [e.clientX, e.clientY], other = [...this.pts].find(([i]) => i !== e.pointerId)?.[1];
+      if (other) { const d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]) || 1; this.at(el, (n[0] + other[0]) / 2, (n[1] + other[1]) / 2, this.s * d(n, other) / d(o, other)) }
+      else if (this.s > 1) { this.x += n[0] - o[0]; this.y += n[1] - o[1]; this.show(el) }
+      this.pts.set(e.pointerId, n);
+    });
+    const up = e => { if (!this.pts.delete(e.pointerId)) return; if (e.type === "pointerup" && start?.[2] === 1 && start[3] === "touch" && this.s === 1 && cams.length > 1) { const dx = e.clientX - start[0]; if (Math.abs(dx) > 70 && Math.abs(dx) > 2 * Math.abs(e.clientY - start[1])) step(dx < 0 ? 1 : -1) } };
+    el.addEventListener("pointerup", up); el.addEventListener("pointercancel", up);
+  } };
+function fullscreen() {
+  const s = $(".stage"); zoom.reset(); zoom.show(s);
+  if (document.fullscreenElement) return document.exitFullscreen();
+  if (s.classList.toggle("fill") && s.requestFullscreen) s.requestFullscreen().catch(() => {});      // iPhones have no real full screen: .fill covers the page
+}
+document.addEventListener("fullscreenchange", () => { if (!document.fullscreenElement) $(".stage")?.classList.remove("fill") });
+
+// ---------- sheets ----------
+function sheet(title, html) { const d = $("#sheet"); d.innerHTML = `<header><h2>${title}</h2><button class="round" data-close aria-label="Close"><i data-i="close"></i></button></header>${html}`; drawIcons(d); if (!d.open) d.showModal(); return d }
+$("#sheet").onclick = e => { if (e.target === e.currentTarget || e.target.closest("[data-close]")) e.currentTarget.close() };
+async function recordings(c) {
+  const d = sheet("Recordings", `<p class="soft">Loading…</p>`);
+  try {
+    const l = await api(`/cam/${c.id}/recordings`);
+    d.lastElementChild.outerHTML = l.length ? `<div>${l.map(r => `<a class="rec" download href="/cam/${c.id}${esc(r.url)}"><span>${esc(new Date(r.modified).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }))}</span><span class="soft">${(r.size / 1e6).toFixed(0)} MB</span></a>`).join("")}</div>` : `<p>No recordings yet.</p>`;
+  } catch (e) { d.lastElementChild.textContent = "Recordings could not be loaded: " + e.message }
+}
+function setTheme(t) { document.documentElement.dataset.theme = t; try { localStorage.theme = t } catch {} paintTheme() }
+function paintTheme() { const dark = document.documentElement.dataset.theme === "dark"; $("#btn-theme i").innerHTML = icon(dark ? "sun" : "moon"); $("meta[name=theme-color]").content = dark ? "#20242c" : "#e9ecf2" }
+$("#btn-theme").onclick = () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+$("#btn-settings").onclick = () => {
+  sheet("Page settings", `<button class="sw" role="switch" id="sw-dark"><span>Dark mode<small>Turn off for the light look</small></span></button>
+    <button class="sw" role="switch" id="sw-dev"><span>Developer mode<small>Adds a histogram and technical readings under Details</small></span></button>
+    <button class="sw" role="switch" id="sw-snd"><span>Sound for new alerts</span></button><div class="btns" style="margin-top:14px"><button class="btn" id="btn-fw">Camera firmware</button></div><p class="hint" id="pi-line"></p>`);
+  $("#btn-fw").onclick = firmwareSheet;
+  const paint = () => { $("#sw-dark").setAttribute("aria-checked", document.documentElement.dataset.theme === "dark"); $("#sw-dev").setAttribute("aria-checked", dev); $("#sw-snd").setAttribute("aria-checked", store.get("sound", true)) };
+  $("#sw-dark").onclick = () => { $("#btn-theme").onclick(); paint() };
+  $("#sw-dev").onclick = () => { dev = !dev; store.set("dev", dev); paint(); if (open && tab === "info") drawTab() };
+  $("#sw-snd").onclick = () => { store.set("sound", !store.get("sound", true)); paint() };
+  if (sys.load != null) $("#pi-line").textContent = `Raspberry Pi: ${[sys.cpu_pct != null && `processor ${sys.cpu_pct} %`, sys.temp_c && `${sys.temp_c} °C`, sys.disk_total_gb && `${sys.disk_free_gb} of ${sys.disk_total_gb} GB free`].filter(Boolean).join(", ")}`;
+  paint();
+};
+
+// ---------- camera firmware (fw_update.py on the Pi) ----------
+let fw = null, fwTimer, fwBusy = "";
+const STATES = { waiting: "Waiting", searching: "Looking for a finished firmware", building: "Building the firmware", sending: "Sending", restarting: "Restarting", checking: "Testing the new version", done: "Updated", failed: "Failed", skipped: "Not updated" };
+const stateText = j => [STATES[j.state] + (j.percent != null && ["building", "sending"].includes(j.state) ? ` ${j.percent} %` : ""), j.text].filter(Boolean).join(". ");
+const fwOpen = () => $("#sheet").open && $("#fw");
+function firmwareSheet() { sheet("Camera firmware", `<div id="fw"><p class="soft">Loading…</p></div>`); clearTimeout(fwTimer); loadFirmware() }
+async function loadFirmware() {
+  let error; try { fw = await api("/api/v1/firmware") } catch (e) { error = e.message }
+  if (!fwOpen()) return;
+  if (error && !fw) $("#fw").innerHTML = `<p>Firmware information could not be loaded: ${esc(error)}</p>`; else drawFirmware();
+  clearTimeout(fwTimer); fwTimer = setTimeout(() => fwOpen() && loadFirmware(), fw?.job?.state === "running" ? 1000 : 8000);
+}
+function drawFirmware() {
+  const box = $("#fw"), run = fw.job?.state === "running", lock = run || fwBusy ? "disabled" : "";
+  const newest = [...new Map([...fw.files].reverse().map(f => [f.board, f])).values()].filter(f => fw.cameras.filter(c => c.update?.file === f.id && c.online).length > 1);
+  box.innerHTML = fw.cameras.map(c => {
+    const j = fw.job?.cameras[c.id], show = j && (run || Date.now() / 1000 - fw.job.finished < 3600);
+    return `<div class="fwcam"><div><strong>${esc(cam(c.id)?.name || c.name)}</strong><span class="soft">${esc([c.version && "Version " + c.version, c.note].filter(Boolean).join(" · ") || "Version unknown")}</span>
+      ${show ? `<span class="${j.state === "failed" ? "err" : "soft"}">${esc(stateText(j))}</span>${j.state === "sending" || j.state === "building" ? `<progress max="100" value="${j.percent || 0}"></progress>` : ""}` : ""}</div>
+      ${c.can_update && c.update ? `<button class="btn main" data-up="${esc(c.id)}" data-file="${esc(c.update.file)}" ${lock}>Install ${esc(c.update.version)}</button>` : ""}</div>` }).join("")
+    + newest.map(f => `<div class="btns" style="margin:14px 0"><button class="btn main" data-up="all" data-file="${esc(f.id)}" ${lock}>Update all ${esc(f.board)} cameras to ${esc(f.version)}</button></div>`).join("")
+    + `<h3>Firmware files</h3>${fw.files.map(f => `<div class="fwcam"><div><strong>${esc(f.version)}</strong><span class="soft">${f.made_for ? `Made for ${esc(f.made_for)}` : esc(f.board)} · ${(f.size / 1e6).toFixed(1)} MB · ${esc(new Date(f.added * 1000).toLocaleDateString([], { dateStyle: "medium" }))}</span></div><button class="btn" data-del="${esc(f.id)}" aria-label="Delete ${esc(f.version)}" ${lock}>Delete</button></div>`).join("") || `<p class="soft">None yet.</p>`}`
+    + `<div class="btns" style="margin-top:14px"><label class="btn main">${esc(fwBusy || "Add a .bin file")}<input type="file" id="fw-file" accept=".bin" class="hidden-file" ${lock}></label></div>`
+    + `<p class="hint">Cameras update one at a time and are offline for about a minute. If a new version doesn't work, the camera goes back to its old one. Firmware files stay on the Pi until you delete them.</p>`;
+}
+async function fwPost(path, body, raw, base = "/api/v1/firmware") {
+  const r = await fetch(base + path, { method: "POST", headers: { "Content-Type": raw ? "application/octet-stream" : "application/json" }, body: raw ? body : JSON.stringify(body) });
+  const x = await r.json().catch(() => ({}));
+  if (!r.ok) throw Error(x.error || `the Pi answered ${r.status}`);
+  return x;
+}
+$("#sheet").addEventListener("change", async e => {
+  const f = e.target.id === "fw-file" && e.target.files[0]; if (!f) return;
+  fwBusy = "Uploading…"; drawFirmware();
+  try { const r = await fwPost("/files", f, true); toast(`Added ${r.file.version} for ${r.file.board}`) } catch (x) { toast("Not added: " + x.message) }
+  fwBusy = ""; loadFirmware();
+});
+$("#sheet").addEventListener("click", async e => {
+  const b = e.target.closest("[data-up],[data-del]"); if (!b) return;
+  if (b.dataset.del && !b.dataset.sure) { b.dataset.sure = 1; b.textContent = "Tap again to delete"; return }
+  b.disabled = true;
+  try { await (b.dataset.del ? fwPost("/files/delete", { file: b.dataset.del }) : fwPost("/update", { file: b.dataset.file, cameras: b.dataset.up === "all" ? "all" : [b.dataset.up] })) } catch (x) { toast(x.message) }
+  loadFirmware();
+});
+
+// ---------- set up a new camera (setup_camera.py on the Pi) ----------
+// The board runs a small starter firmware and tells what hardware it has. Steps: 0 find, 1 hardware, 2 name and picture, 3 check and install.
+let su = null, suTested = true, suStep = 0, suId = "", suPick = {}, suBusy = "", suError = "", suTimer;
+const suOpen = () => $("#sheet").open && $("#su"), suBoard = () => su?.boards.find(b => b.id === suId);
+const suPost = (path, body) => fwPost(path, body, false, "/api/v1/setup");
+const options = (list, value) => list.map(o => `<option value="${esc(o.value)}" ${String(o.value) === String(value) ? "selected" : ""}>${esc(o.label)}${o.tried === false ? " (not tested yet)" : ""}</option>`).join("");
+const seg = (k, list) => `<div class="seg">${list.map(([v, t]) => `<button data-su="${k}" data-v="${v}" aria-pressed="${String(suPick[k]) === String(v)}">${t}</button>`).join("")}</div>`;
+const DETAIL = [{ value: 10, label: "Best" }, { value: 15, label: "High" }, { value: 25, label: "Medium" }, { value: 40, label: "Low, smoothest on weak Wi-Fi" }];
+async function setupSheet() {
+  suStep = 0; suId = suError = ""; sheet("Add camera assets", `<div id="su"></div>`); drawSetup();
+  let job; try { ({ job } = await api("/api/v1/setup")) } catch {}
+  if (!suOpen() || suStep) return;
+  if (job?.state !== "running") return findBoards();
+  // A build takes minutes and goes on when the page is closed, so show it again.
+  const ids = Object.keys(job.cameras); suId = ids.find(i => !["done", "failed", "skipped", "waiting"].includes(job.cameras[i].state)) || ids[0];
+  suPick = { name: job.cameras[suId]?.name || cam(suId)?.name || "" }; su = { boards: [], job }; suStep = 4; drawSetup(); watchSetup();
+}
+const pinList = b => { const p = b.wiring.pins || []; return Array.isArray(p) ? p : Object.entries(p).map(([name, value]) => ({ name, value })) };
+function badPins(b) {
+  const max = /S3/.test(b.facts[0]?.value) ? 48 : 39, used = {};
+  for (const { name, label } of pinList(b)) {
+    const v = suPick.pins[name], n = label || name.toUpperCase();
+    if (!Number.isInteger(v) || v < -1 || v > max) return `${n}: enter a pin number from 0 to ${max}, or -1 if it is not connected`;
+    if (v >= 0 && used[v]) return `${n} and ${used[v]} have the same pin number`;
+    used[v] = n;
+  }
+}
+const testWiring = body => suRun("Taking a test picture with this wiring. This can take 20 seconds.", async () => {
+  const r = await suPost(`/${suId}/test`, body), n = r.board || r; su.boards = su.boards.map(x => x.id === suId ? n : x); suTested = true;
+  // What fits can change with the test. Keep the person's own choice, else take what the Pi now recommends.
+  if (!suPick.chose || !n.firmware.choices.some(o => o.value === suPick.firmware)) suPick.firmware = n.firmware.value;
+});
+async function suRun(text, job) {
+  suBusy = text; suError = ""; drawSetup();
+  try { await job() } catch (e) { suError = e.message }
+  suBusy = ""; if (suOpen()) drawSetup();
+}
+const findBoards = () => suRun("Looking for new boards. This takes about 10 seconds.", async () => { su = await suPost("/scan", {}) });
+function pickBoard(id) {
+  suId = id; const b = suBoard(); suStep = 1; suError = ""; suTested = true;
+  suPick = { pins: Object.fromEntries(pinList(b).map(p => [p.name, p.value])), wiring: b.wiring.value, firmware: b.firmware.value, name: cam(id)?.name || "", rotate: 0, mirror: false, flip: false, night: "auto", framesize: "XGA", quality: 10 };
+}
+const suImage = b => /^(\/|data:image\/)/.test(b.camera.picture || "") ? `<div class="su-pic"><img alt="Test picture from the new camera" src="${esc(b.camera.picture)}" style="transform:${suStep > 1 ? `scale(${suPick.mirror ? -1 : 1},${suPick.flip ? -1 : 1}) rotate(${suPick.rotate}deg)${suPick.rotate % 180 ? " scale(.75)" : ""}` : "none"}"></div>` : "";
+function drawSetup() {
+  const box = $("#su"); if (!box) return; const b = suBoard(), wait = suBusy ? "disabled" : "";
+  const note = (suBusy ? `<p class="soft busy" role="status"><i class="spin" aria-hidden="true"></i>${esc(suBusy)}</p>` : "") + (suError ? `<p class="err" role="alert">${esc(suError)}</p>` : "");
+  const nav = (next, ok = true) => `<div class="btns su-nav"><button class="btn" data-su-go="${suStep - 1}" ${wait}>Back</button><button class="btn main" data-su-go="${suStep + 1}" ${wait || (ok ? "" : "disabled")}>${next}</button></div>`;
+  const head = suStep ? `<p class="su-step">Step ${suStep} of 3</p>` : "";
+  if (suStep === 4) return drawSetupJob(box);
+  if (!suStep || !b) {
+    suStep = 0;
+    const last = su?.job?.state !== "running" && Date.now() / 1000 - su?.job?.finished < 3600 ? Object.entries(su.job.cameras).filter(([, j]) => j.state === "failed") : [];
+    box.innerHTML = `${note}${last.map(([id, j]) => `<p class="err">${esc(cam(id)?.name || j.name || id)}: ${esc(stateText(j))}</p>`).join("")}${su?.boards.map(x => `<button class="fwcam su-board" data-board="${esc(x.id)}" ${wait}><div><strong>${esc(cam(x.id)?.name || x.id)}</strong><span class="soft">${esc([x.facts[0]?.value, x.camera.sensor, x.address].filter(Boolean).join(" · "))}</span></div><i>${icon("right")}</i></button>`).join("") || ""}
+      ${su && !su.boards.length && !suBusy ? `<p>No new board found.</p>` : ""}
+      ${removed.length ? `<h3>Removed from this page</h3>${removed.map(x => `<div class="fwcam"><div><strong>${esc(x.name)}</strong><span class="soft">Still recording on the Pi</span></div><button class="btn" data-restore="${esc(x.id)}">Put back</button></div>`).join("")}` : ""}
+      <h3>Your camera is not listed?</h3><ol class="su-list"><li>Put the starter firmware on it once by USB.</li><li>Join its Wi-Fi network <strong>ESP32CAM-Setup</strong> with your phone and choose your home Wi-Fi. It then shows you its own address.</li><li>Come back here and search again.</li></ol>
+      <div class="btns"><button class="btn" data-su-scan ${wait}>Search again</button></div>`;
+  } else if (suStep === 1) {
+    const own = suPick.wiring === "custom", f = b.firmware.choices.find(o => o.value === suPick.firmware);
+    box.innerHTML = `${head}<h3>Check the hardware</h3>${suImage(b)}${b.camera.problem ? `<p class="err">${esc(b.camera.problem)}</p>` : ""}${b.problem ? `<p class="err">${esc(b.problem)}</p>` : ""}
+      <dl class="kv">${b.address ? `<dt>Address</dt><dd><a href="http://${esc(b.address)}/" target="_blank" rel="noopener">${esc(b.address)}</a></dd>` : ""}${b.facts.map(f => `<dt>${esc(f.label)}</dt><dd>${esc(f.value)}</dd>`).join("")}</dl>
+      <div class="field"><label class="lab" for="su-w">Board wiring</label><select id="su-w" data-su-sel="wiring" ${wait}>${options(b.wiring.choices, suPick.wiring)}</select><p class="hint">${own ? "You find the numbers in the pin table of your board's maker. Enter -1 for a pin that is not connected." : "Choosing another one takes a new test picture."}</p></div>
+      ${own ? `<div class="su-pins">${pinList(b).map(p => `<label>${esc(p.label || p.name.toUpperCase())}<input type="number" inputmode="text" min="-1" max="48" data-pin="${esc(p.name)}" value="${esc(suPick.pins[p.name] ?? "")}" ${wait}></label>`).join("")}</div><div class="btns" style="margin:12px 0 20px"><button class="btn" data-su-pins ${wait}>Take a test picture</button></div>` : ""}
+      <div class="field"><label class="lab" for="su-f">Firmware</label><select id="su-f" data-su-sel="firmware" ${wait}>${options(b.firmware.choices, suPick.firmware)}</select>${f?.note ? `<p class="hint">${esc(f.note)}</p>` : ""}</div>${note}${nav("Next", b.ready && suTested)}`;
+  } else if (suStep === 2) {
+    box.innerHTML = `${head}<h3>Name and picture</h3>${suImage(b)}
+      <div class="field"><label class="lab" for="su-n">Camera name</label><input type="text" id="su-n" maxlength="40" value="${esc(suPick.name)}" placeholder="For example Front door"></div>
+      ${turnButtons()}
+      <button class="sw" role="switch" data-su="mirror" aria-checked="${suPick.mirror}"><span>Mirror<small>Swap left and right</small></span></button><button class="sw" role="switch" data-su="flip" aria-checked="${suPick.flip}"><span>Flip<small>Swap top and bottom</small></span></button>
+      <div class="field"><div class="lab">Night mode</div>${seg("night", [["off", "Off"], ["auto", "Auto"], ["on", "On"]])}</div>
+      <div class="field"><label class="lab" for="su-r">Resolution</label><select id="su-r" data-su-sel="framesize">${options([["VGA", "640 × 480"], ["SVGA", "800 × 600"], ["XGA", "1024 × 768 (recommended)"], ["HD", "1280 × 720"], ["SXGA", "1280 × 1024"], ["UXGA", "1600 × 1200"]].map(([value, label]) => ({ value, label })), suPick.framesize)}</select></div>
+      <div class="field"><label class="lab" for="su-q">Picture detail</label><select id="su-q" data-su-sel="quality">${options(DETAIL, suPick.quality)}</select><p class="hint">You can change all of this later.</p></div>${note}${nav("Next")}`;
+  } else {
+    const of = (l, v) => l.find(o => String(o.value) === String(v))?.label || "–";
+    box.innerHTML = `${head}<h3>Install the firmware</h3><dl class="kv">${[["Name", suPick.name.trim() || b.id], ["Board wiring", of(b.wiring.choices, suPick.wiring)], ["Camera module", b.camera.sensor || "Unknown"], ["Firmware", of(b.firmware.choices, suPick.firmware)],
+        ["Position", [{ 90: "Turned right", 180: "Upside down", 270: "Turned left" }[turned(0, suPick.rotate, suPick.mirror !== suPick.flip)], suPick.mirror && "mirrored", suPick.flip && "flipped"].filter(Boolean).join(", ") || "As it is"], ["Night mode", suPick.night[0].toUpperCase() + suPick.night.slice(1)], ["Picture", `${suPick.framesize}, ${of(DETAIL, suPick.quality).split(",")[0].toLowerCase()} detail`]].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
+      <p class="hint">${suPick.firmware === "build" ? "Keep the board powered. If the Pi has to build the firmware first, it can take up to 20 minutes. You can close this page and come back." : "Keep the board powered. It takes about a minute and restarts by itself."}</p>${note}${nav("Update firmware")}`;
+  }
+}
+function drawSetupJob(box) {
+  const j = su?.job?.cameras[suId], run = su?.job?.state === "running";
+  const lost = !j && su && su.job !== undefined && !run, moving = !j || ["searching", "restarting", "checking"].includes(j.state) || (j.state === "building" && j.percent == null);
+  const text = j ? stateText(j) : lost ? "This setup is not running any more. The Pi may have restarted. Search again to repeat it." : "Starting";
+  box.innerHTML = `<h3>${esc(suPick.name.trim() || suId)}</h3><p role="status" class="${j?.state === "failed" ? "err" : ""}">${esc(text)}</p><progress max="100" ${moving ? "" : `value="${j.state === "done" ? 100 : j.percent || 0}"`} ${j?.state === "failed" || lost ? "hidden" : ""}></progress>
+    ${j?.state === "searching" || j?.state === "building" ? `<p class="hint">You can close this page. The Pi carries on, and "Add camera assets" shows the progress again.</p>` : ""}
+    ${j?.state === "done" ? `<p>The camera is ready. It appears on the home page within about 3 minutes.</p>` : ""}${suError ? `<p class="err">${esc(suError)}</p>` : ""}
+    ${!run && (j || lost) ? `<div class="btns su-nav">${j?.state === "done" ? `<button class="btn main" data-close>Done</button>` : `<button class="btn" data-su-scan>Search again</button>`}</div>` : ""}`;
+}
+async function watchSetup() {
+  clearTimeout(suTimer); if (!suOpen() || suStep !== 4) return;
+  try { su = await api("/api/v1/setup"); suError = "" } catch (e) { suError = e.message }
+  drawSetup(); if (su?.job?.state === "running" || suError) suTimer = setTimeout(watchSetup, 1000);
+}
+async function suGo(n) {
+  if (n < 4) { suStep = n; suError = ""; drawSetup(); $("#sheet").scrollTop = 0; return }
+  let ok = false;
+  await suRun("Starting…", async () => {
+    const { wiring, pins, firmware, name, chose, ...settings } = suPick;
+    await suPost(`/${suId}/install`, { wiring, ...(wiring === "custom" ? { pins } : {}), firmware, name: name.trim(), settings }); ok = true;
+  });
+  if (ok) { suStep = 4; su.job = undefined; drawSetup(); watchSetup() }
+}
+$("#btn-add").onclick = setupSheet;
+$("#sheet").addEventListener("click", async e => {
+  const b = e.target.closest("[data-remove],[data-restore]"); if (!b) return; b.disabled = true;
+  try { await api(`/api/v2/cameras/${b.dataset.remove || b.dataset.restore}/removed`, { removed: !!b.dataset.remove }); $("#sheet").close(); if (b.dataset.remove) location.hash = ""; await poll() } catch (x) { toast("Not changed: " + x.message); b.disabled = false }
+});
+$("#sheet").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b || !$("#su")) return; const d = b.dataset;
+  if (d.board) { pickBoard(d.board); drawSetup() }
+  else if (d.suScan !== undefined) { suStep = 0; findBoards() }
+  else if (d.suGo) suGo(+d.suGo);
+  else if (d.suPins !== undefined) { suError = badPins(suBoard()) || ""; if (suError) drawSetup(); else testWiring({ wiring: "custom", pins: suPick.pins }) }
+  else if (d.turn) { suPick.rotate = turned(suPick.rotate, d.turn, suPick.mirror !== suPick.flip); const top = $("#sheet").scrollTop; drawSetup(); $("#sheet").scrollTop = top; $(`#su [data-turn="${d.turn}"]`).focus({ preventScroll: true }) }
+  else if (d.su) { suPick[d.su] = d.v === undefined ? !suPick[d.su] : d.v; const top = $("#sheet").scrollTop; drawSetup(); $("#sheet").scrollTop = top; $(`[data-su="${d.su}"]${d.v === undefined ? "" : `[data-v="${d.v}"]`}`).focus({ preventScroll: true }) }
+});
+$("#sheet").addEventListener("input", e => { if (e.target.id === "su-n") suPick.name = e.target.value;
+  const pin = e.target.dataset.pin; if (!pin) return;
+  suPick.pins[pin] = e.target.value === "" ? null : +e.target.value; suTested = false; $('#su [data-su-go="2"]').disabled = true;      // a changed pin needs a new test picture
+});
+$("#sheet").addEventListener("change", e => {
+  const k = e.target.dataset.suSel; if (!k) return;
+  const list = k === "wiring" || k === "firmware" ? suBoard()[k].choices : null, v = list ? list.find(o => String(o.value) === e.target.value).value : k === "quality" ? +e.target.value : e.target.value;
+  suPick[k] = v;
+  if (k === "firmware") { suPick.chose = true; drawSetup() }
+  if (k !== "wiring") return;
+  if (v === "custom") { suTested = false; suError = ""; drawSetup() } else testWiring({ wiring: v });
+});
+
+// ---------- alerts and new cameras (from the hub) ----------
+let alerts = [], lastAlert = null;
+const alertCam = a => cam(a.camera)?.name || a.camera;
+const alertTime = a => new Date(a.t).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+let pairAt = 0, joining = null;      // cameras that wait for "Allow"; null: not asked yet
+function drawBell() {
+  const n = alerts.filter(a => a.t > store.get("seen", "")).length + (joining?.length || 0), b = $("#alert-count");
+  b.hidden = !n; b.textContent = n > 9 ? "9+" : n; $("#btn-alerts").setAttribute("aria-label", n ? `Notifications, ${n} new` : "Notifications");
+  $("#btn-alerts").hidden = loaded && !cams.length && !joining?.length;
+}
+async function pollHub() {
+  if (document.hidden) return;
+  try {
+    const r = await api("/api/v1/doorbell/alerts"); alerts = (r.alerts || r || []).slice(-50).reverse();
+    const newest = alerts[0]?.t || "";
+    if (lastAlert !== null && newest > lastAlert) { const a = alerts[0]; toast(`Person seen: ${alertCam(a)}`, () => location.hash = a.camera); if (store.get("sound", true)) beep() }
+    lastAlert = newest; drawBell();
+  } catch {}
+  if (Date.now() - pairAt < 20000) return;   // the hub reads these from its database, so ask rarely
+  pairAt = Date.now();
+  try {
+    const before = joining || []; joining = (await api("/api/v1/pair-requests")).filter(x => x.status === "pending"); drawBell();
+    const fresh = joining.filter(x => !before.some(y => y.camera === x.camera)); if (fresh.length) toast(`${fresh[0].camera} wants to join. Tap to answer.`, notifications);
+    if ($("#sheet").open && $("#joining")) drawJoining();
+  } catch {}
+}
+function drawJoining() {
+  $("#joining").innerHTML = (joining || []).map(x => `<div class="join"><strong>New camera wants to join</strong><span class="soft">${esc(x.camera)} at ${esc(x.ip)}</span><div class="btns"><button class="btn main" data-pair="${esc(x.camera)}" data-d="approved">Allow</button><button class="btn" data-pair="${esc(x.camera)}" data-d="rejected">Refuse</button></div></div>`).join("");
+  $("#no-news").hidden = !!(joining?.length || alerts.length);
+}
+function notifications() {
+  if (alerts[0]) store.set("seen", alerts[0].t); drawBell();
+  sheet("Notifications", `<div id="joining"></div>` + alerts.map(a => `<a class="alert" href="${a.photo ? `/api/v1/doorbell/photo/${esc(a.camera)}/${esc(a.photo)}` : "#" + esc(a.camera)}" ${a.photo ? 'target="_blank"' : "data-close"}>${a.photo ? `<img alt="" loading="lazy" src="/api/v1/doorbell/photo/${esc(a.camera)}/${esc(a.photo)}">` : "<span></span>"}<span><strong>Person at ${esc(alertCam(a))}</strong><br><span class="soft">${esc(alertTime(a))}</span></span></a>`).join("") + `<p id="no-news">Nothing new. You'll see people spotted by the cameras and new cameras here.</p>`);
+  drawJoining();
+}
+$("#btn-alerts").onclick = notifications;
+$("#sheet").addEventListener("click", async e => {
+  const b = e.target.closest("[data-pair]"); if (!b) return; $$(`[data-pair="${b.dataset.pair}"]`).forEach(x => x.disabled = true);
+  try { await api("/api/v1/pair-requests/" + b.dataset.pair, { status: b.dataset.d }); joining = joining.filter(x => x.camera !== b.dataset.pair); drawBell(); toast(b.dataset.d === "approved" ? `${b.dataset.pair} is allowed` : `${b.dataset.pair} is refused`) } catch (x) { toast("Not changed: " + x.message) }
+  if ($("#joining")) drawJoining();
+});
+let audio; addEventListener("pointerdown", () => audio ??= window.AudioContext && new AudioContext(), { once: true });
+function beep() { if (!audio) return; const o = audio.createOscillator(), g = audio.createGain(); o.connect(g).connect(audio.destination); o.frequency.value = 880; g.gain.setValueAtTime(.15, audio.currentTime); g.gain.exponentialRampToValueAtTime(.001, audio.currentTime + .5); o.start(); o.stop(audio.currentTime + .5) }
+
+// ---------- events ----------
+const v = $("#viewer");
+v.addEventListener("click", async e => {
+  const b = e.target.closest("button"), c = cam(open); if (!b || !c) return; const d = b.dataset;
+  if (d.tab) { tab = d.tab; drawTab() }
+  else if (d.preset) set(c.id, { ...Object.fromEntries(LOOK.map(k => [k, 0])), ...PRESETS.find(p => p[0] === d.preset)[1] });
+  else if (d.sw) set(c.id, { [d.sw]: !val(c, d.sw) });
+  else if (d.v !== undefined) { const k = b.parentElement.dataset.seg; set(c.id, { [k]: d.v }) }
+  else if (d.turn) set(c.id, { rotate: turned(val(c, "rotate"), d.turn, !!val(c, "mirror") !== !!val(c, "flip")) });
+  else if (d.a === "back") location.hash = "";
+  else if (d.a === "prev") step(-1); else if (d.a === "next") step(1); else if (d.a === "full") fullscreen();
+  else if (d.a === "night") toggleNight(c); else if (d.a === "mirror") set(c.id, { mirror: !val(c, "mirror") }); else if (d.a === "rotate") set(c.id, { rotate: turned(val(c, "rotate"), 90, !!val(c, "mirror") !== !!val(c, "flip")) });
+  else if (d.a === "reset") set(c.id, Object.fromEntries(Object.keys(NAMES).filter(k => c.controls[k]).map(k => [k, 0])));
+  else if (d.a === "remove") sheet(`Remove ${esc(c.name)}?`, `<p>It disappears from this page. The Pi keeps recording it, and nothing is deleted. You can add it again with “Add camera assets”.</p><div class="btns su-nav"><button class="btn" data-close>Cancel</button><button class="btn danger" data-remove="${esc(c.id)}">Remove</button></div>`);
+  else if (d.a === "rec") recordings(c);
+  else if (d.a === "photo") { const a = document.createElement("a"); a.href = `/cam/${c.id}/snapshot.jpg`; a.download = `${c.id}-${new Date().toISOString().slice(0, 19).replace(/:/g, "-")}.jpg`; a.click() }
+});
+v.addEventListener("input", e => { const k = e.target.dataset.k; if (k) set(open, { [k]: +e.target.value }, 180) });
+v.addEventListener("change", async e => {
+  const s = e.target.dataset.sel; if (s) set(open, { [s]: s === "quality" ? +e.target.value : e.target.value });
+  if (e.target.id === "cam-name") try { const r = await api(`/api/v2/cameras/${open}/name`, { name: e.target.value }); cams = cams.map(c => c.id === r.camera.id ? r.camera : c); syncViewer(); drawGrid() } catch (x) { toast("Not saved: " + x.message) }
+});
+addEventListener("keydown", e => { if (!open || $("#sheet").open || e.target.matches("input,select")) return; if (e.key === "Escape" && !document.fullscreenElement) $(".stage.fill") ? fullscreen() : location.hash = ""; if (e.key === "ArrowLeft") step(-1); if (e.key === "ArrowRight") step(1); if (e.key === "f") fullscreen() });
+function route() { const id = decodeURIComponent(location.hash.slice(1)); if (cam(id)) { if (open !== id) openCam(id) } else closeCam() }
+addEventListener("hashchange", route);
+
+let polling = false;
+async function poll() {
+  if (polling || document.hidden) return; polling = true;
+  try { const r = await api("/api/v2/cameras"), first = !cams.length; cams = r.cameras; removed = r.removed || []; sys = r.system; failed = 0; loaded = true; if (first) route() } catch { failed++ }
+  polling = false; drawGrid(); syncViewer();
+}
+document.addEventListener("visibilitychange", () => { drawGrid(); syncViewer(); poll() });
+drawIcons(document); paintTheme(); poll(); pollHub(); setInterval(poll, 2000); setInterval(pollHub, 4000);

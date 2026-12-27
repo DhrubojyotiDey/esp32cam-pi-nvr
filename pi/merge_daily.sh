@@ -30,17 +30,24 @@ elif [ -e "$OUT" ] && [ "${FORCE:-0}" != "1" ]; then
   echo "$OUT already exists (FORCE=1 to redo)"
 else
   # Only merge segments ffprobe can read; park unreadable ones in segments/bad (never deleted here)
-  GOOD=(); SUM=0
+  GOOD=(); SUM=0; SIZES=""
   for f in "${FILES[@]}"; do
     d=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$f" 2>/dev/null | cut -d. -f1 || true)
     if [ "${d:-0}" -gt 0 ] 2>/dev/null; then
       GOOD+=("$f"); SUM=$((SUM + d))
+      SIZES+="$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$f" | head -1)"$'\n'
     else
       mkdir -p "$SEG_DIR/bad"; mv "$f" "$SEG_DIR/bad/"
       echo "unreadable segment moved to $SEG_DIR/bad/: $(basename "$f")" >&2
     fi
   done
   if [ "${#GOOD[@]}" -eq 0 ]; then echo "no readable segments for $DAY" >&2; exit 1; fi
+
+  # Turning the camera or changing its resolution mid-day changes the picture size. Pieces of
+  # different sizes joined without re-encoding do not play, so such a day stays in segments.
+  if [ "$(printf '%s' "$SIZES" | sort -u | wc -l)" -gt 1 ]; then
+    echo "$DAY has more than one picture size, keeping its segments unmerged"; exit 0
+  fi
 
   LIST=$(mktemp); TMP="$OUT_DIR/.$DAY.part.mkv"
   trap 'rm -f "$LIST" "$TMP"' EXIT

@@ -38,3 +38,12 @@ Discovery (`cam_discover.py`) variables: `STORAGE_ROOT`, `RUN_USER`, `FIRST_PORT
 - Port refused after adding cameras: ports are assigned in order; check the `STREAM_PORT` in the camera's env file.
 - Nothing recorded and no error: `REQUIRE_MOUNT` points at an unmounted disk (by design).
 - Only edit a camera env file by hand if you also restart its unit; discovery never overwrites an existing file.
+
+## Camera web app (port 8092)
+
+`http://<pi-ip>:8092/` is the phone and desktop page. It runs beside the hub and does not replace it.
+
+- `pi/webapp.py` serves `pi/web/` and keeps one set of wanted settings per camera in `/var/lib/esp32cam-nvr/webapp.json`. A setting goes to the board when the board's `GET /settings` lists it, and to the recorder's `POST /view` otherwise. It is sent again when a camera returns after a restart or upload.
+- `pi/view.py` does the Pi's share: mirror, rotate, colour, sharpness and night. Recordings, motion and detection boxes all use the changed picture.
+- Install or update: `sudo ./install_webapp.sh`. It makes a backup, checks that the cameras come back and undoes itself if they don't.
+- A day with more than one picture size (a camera was turned) is not merged into one daily file.

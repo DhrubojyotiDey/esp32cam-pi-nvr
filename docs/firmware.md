@@ -30,3 +30,36 @@ The HTTP servers are single-task. While the Pi holds the stream, extra requests 
 - If the ESP32 menu has no upload speed option, use *ESP32 Wrover Module* at 115200; with esptool, `--before no_reset` works with manual boot mode.
 - Camera init error `0x106 not supported`: re-seat the ribbon. Camera init OK but no frames: the diagnostic prints pin activity;
   `VSYNC=0` with PCLK and HREF active means a bad VSYNC connection (the ribbon contact). Re-seating fixed it on the author's board.
+
+## Motion firmware (`firmware/esp32cam_motion/esp32cam_motion.ino`)
+A replacement sketch that works with whichever camera module is fitted. `motion-1` ran on the owner's board on 2026-12-25
+(OV3660, 1024x768, 25 fps at the camera, 7-10 fps at the Pi: sending was limited to about 380 KB/s).
+`motion-2` ran there the same evening: 11-12 fps at the Pi (about 530 KB/s), 5 minutes without a restart. The automatic night switch is not tested yet. It adds:
+- More packets in flight on the stream connection (`/settings?packets=4..14`, default 12; the Arduino core's fixed limit is 4) and one block per picture.
+- Night mode (`/settings?night=0|1|2` = automatic, on, off): black and white, longer exposure, higher gain limit. Full darkness needs an 850 nm lamp.
+- OV3660 colour values from the S3 board (saturation 2, contrast +1, exposure level -2).
+
+- OV2640/OV3660/OV5640: camera JPEG, default XGA. Modules without JPEG (GC2145 and others): YUV capture, JPEG made on both cores, default VGA, at most SVGA.
+- Motion detection on a 40x30 grid, about 5 checks/s. Reports go to `POST /api/v1/detections` on the paired Pi (`engine: esp32`, `label: motion`).
+- `motion-10` (compiled, rule tested on a PC, NOT yet on the board): colour comes back after night mode. Changing from `night=1` to `night=0` (automatic) starts with colour at once, and
+  automatic night ends when the night picture needs no more gain than the day limit (248) for 10 s. Before, it had to fall below a quarter of that (62). On 2026-12-26 the camera stood at 157 in night mode with a bright picture (light 145) and stayed black and white; with more light it was at 34 and colour came back after 10-15 s.
+  `/settings` also reports `night_on`: whether night mode is active now. The S3 has the same from `s3-1.6`.
+- `motion-9`: adds `build_config.h` for firmware built by the Pi for one board, see [firmware-builds.md](firmware-builds.md).
+- `motion-8` (on the board since 2026-12-26 21:29 IST, installed by the Pi's setup wizard): finds the board wiring by itself (AI-Thinker first, then WROVER-KIT, M5Stack, ESP-EYE; the one that worked is remembered), adds
+  `saturation` and `denoise` to `/settings`, and leaves out settings the camera module can't do, so that the Pi does them. Fixes the automatic night switch, which could act at once instead of after 10 s.
+  Shared with the S3: [camera_module.h](../firmware/common/camera_module.h), test in `firmware/test_camera_module`.
+- `motion-7` (compiled; update code tested in the QEMU emulator, NOT yet on the board): updates over Wi-Fi from the Pi, see [wireless-updates.md](wireless-updates.md). Needs the "Minimal SPIFFS" partition scheme, so one more USB upload.
+- `motion-6c` (compiled, clean start checked in the QEMU emulator, setup page in a browser; zoom NOT yet tried on a camera):
+  - Setup page: no tick. Nothing is selected at first; the touched row is highlighted and Continue becomes available.
+  - Experimental zoom, OV3660 only: `/settings?zoom=200&zoom_x=50&zoom_y=50` (percent) or `z` in the Serial Monitor. It reads a smaller part of the 2048x1536 sensor, so it adds real detail. Limit: 2x at XGA, 3.2x at VGA, because the sensor only scales down. Calculated sensor limit at XGA: 17 fps at 1.25x, 20 at 1.5x, 27 at 2x. Not saved, and two missed pictures return it to the full view.
+- `motion-5` (flashed by the owner on 2026-12-26):
+  - The first start after every upload erases the saved Wi-Fi, pairing and settings. The sketch leaves a note at the end of the `otadata` flash area, which each upload overwrites; restarts and power cuts keep everything.
+  - New setup page (dark card, network list, password screen). Joining runs in the background: `POST /save` starts it, `/state` reports `trying`, `ok` with the address, or `failed` with the reason. Nothing is saved unless the join works.
+- Since `motion-4`: when Wi-Fi drops, waits 3, 5, 8, 13, then 20 s between retries, but gives a joined network 10 s to hand out an address. The restart after 60 s offline is unchanged.
+- Same `/info`, `/pair`, `/snap`, `:81/stream`, plus `/settings` and `/ai` (used by the hub) and `/status` (fps, encode time, memory, Wi-Fi level).
+- After pairing, only the Pi can change `/settings` and `/ai`. A new resolution restarts the board.
+- Serial: `i` status, `f` forget Wi-Fi and pairing, `d` default picture settings.
+
+## ESP32-S3 camera (`firmware/s3-ov3660-bench`)
+ESP-IDF v6.0. `s3-1.6` (compiled, NOT yet on the board) has the same `/settings`, `/info` and `/ai` as the ESP32-CAM, night mode, a frame rate limit (`fps`), wiring detection for two S3 boards (the one that worked is remembered),
+and works with modules without JPEG (YUV, compressed on the board, at most VGA). `/set` and `/status` still work; `sat`, `con` and `ae_level` there are the base picture, `/settings` works on top of it.

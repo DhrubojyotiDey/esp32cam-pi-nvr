@@ -1,0 +1,8 @@
+[Unit]
+Description=Starts the camera firmware builder when there is a request
+
+[Path]
+PathExists=/var/lib/esp32cam-nvr/build/request.json
+
+[Install]
+WantedBy=multi-user.target

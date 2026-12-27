@@ -19,7 +19,7 @@ import KPU as kpu
 import ramdisk
 
 PI_HOST = '192.168.0.196'
-PI_PORT = 8081
+PI_PORT = 8080
 SMALL_PATH = '/small.jpg?w=320&h=240&q=60'
 LABEL_PATH = '/labels'
 CAM_ID = 'esp32cam-643200'
@@ -30,7 +30,8 @@ IW, IH = 320, 240
 CLASSES = ['aeroplane', 'bicycle', 'bird', 'boat', 'bottle', 'bus', 'car', 'cat', 'chair', 'cow',
            'diningtable', 'dog', 'horse', 'motorbike', 'person', 'pottedplant', 'sheep', 'sofa',
            'train', 'tvmonitor']
-ANCHOR = (1.889, 2.5245, 2.9465, 3.94056, 3.99987, 5.3658, 5.155437, 6.92275, 6.718375, 9.01025)
+# Sipeed MaixPy-v1 YOLOv2 20-class model at 0x500000 uses these anchors.
+ANCHOR = (1.08, 1.19, 3.42, 4.41, 6.63, 11.38, 9.42, 5.11, 16.62, 10.52)
 
 # YOLOv2 confidence threshold. Measured on real camera frames: an empty garden
 # scene produced a false "person" at 0.429 while a true full-body person scored
@@ -39,18 +40,121 @@ CONF_THR = 0.6
 NMS_THR = 0.3
 
 _task = None
+_task_from_flash = False
+USE_FLASH_KPU = True
+_UI_LOGS = []
+_UI_IP = 'connecting'
 
 
 # --------------------------------------------------------------- wifi
-def wifi_up(timeout=20):
-    """Connect using the credentials already saved in /flash/wifi.cfg.
+_WIFI_STARTUP_WAITED = False
+_WIFI_LCD_READY = False
 
-    The config file is read but never printed or returned, so credentials
-    cannot leak into logs.
+def ui_init():
+    """Initialize the onboard LCD once; Wi-Fi reset shares its SPI setup."""
+    global _WIFI_LCD_READY
+    if _WIFI_LCD_READY:
+        return True
+    try:
+        import lcd
+        lcd.init(freq=15000000)
+        _WIFI_LCD_READY = True
+        return True
+    except Exception as e:
+        print('lcd init error:', e)
+        return False
+
+
+def ui_log(*parts):
+    """Write a short serial log line and retain it for the LCD terminal strip."""
+    msg = ' '.join([str(x) for x in parts]).replace('\r', ' ').replace('\n', ' ')
+    print(msg)
+    _UI_LOGS.append(msg[:48])
+    if len(_UI_LOGS) > 8:
+        del _UI_LOGS[0]
+
+
+def native_heap_free():
+    """Return MaixPy's C-level heap bytes for image, LCD, and AI allocations."""
+    try:
+        import Maix
+        return Maix.utils.heap_free()
+    except Exception:
+        return -1
+
+
+def ui_terminal(title='MAIX K210 STARTUP'):
+    """Show recent board log lines before a camera frame is available."""
+    try:
+        if not ui_init():
+            return
+        import lcd
+        screen = image.Image()
+        screen.draw_rectangle(0, 0, IW, IH, color=(8, 12, 20), fill=True)
+        screen.draw_rectangle(0, 0, IW, 23, color=(0, 75, 125), fill=True)
+        screen.draw_string(5, 4, title[:38], color=(255, 255, 255), scale=1)
+        y = 30
+        for line in _UI_LOGS[-11:]:
+            screen.draw_string(5, y, line[:38], color=(210, 235, 245), scale=1)
+            y += 18
+            if y > 226:
+                break
+        lcd.display(screen)
+    except Exception as e:
+        print('lcd terminal error:', e)
+
+
+def ui_show(frame, detections=None, status=''):
+    """Display a camera frame with K210 boxes and a compact rolling log panel."""
+    try:
+        import lcd
+        if detections:
+            for d in detections:
+                x = max(0, int(d.get('x', 0)))
+                y = max(0, int(d.get('y', 0)))
+                w = max(1, min(IW - x, int(d.get('w', 1))))
+                h = max(1, min(IH - y, int(d.get('h', 1))))
+                frame.draw_rectangle(x, y, w, h, color=(0, 255, 64), thickness=2)
+                text = '%s %.2f' % (d.get('label', 'object'), d.get('conf', 0))
+                tag_y = max(18, y - 13)
+                tag_w = min(IW - x, max(48, len(text) * 7 + 4))
+                frame.draw_rectangle(x, tag_y, tag_w, 13, color=(0, 90, 35), fill=True)
+                frame.draw_string(x + 2, tag_y + 1, text[:42], color=(255, 255, 255), scale=1)
+        frame.draw_rectangle(0, 0, IW, 18, color=(0, 0, 0), fill=True)
+        frame.draw_string(3, 2, 'MAIX GC0328 LIVE | WIFI ' + _UI_IP[:18],
+                          color=(100, 255, 150), scale=1)
+        frame.draw_rectangle(0, 184, IW, 56, color=(0, 0, 0), fill=True)
+        lines = _UI_LOGS[-2:]
+        if status:
+            lines = lines + [str(status)]
+        for i, line in enumerate(lines[-3:]):
+            frame.draw_string(3, 187 + i * 16, str(line)[:44],
+                              color=(235, 240, 245), scale=1)
+        lcd.display(frame)
+    except Exception as e:
+        print('lcd preview error:', e)
+
+def wifi_up(timeout=20):
+    """Connect with the saved credentials, retrying the MaixDuino ESP32 SPI reset.
+
+    The first hard-SPI `wifi.reset()` can report "Get version fail" even when
+    the coprocessor recovers on a subsequent reset. Never log the saved SSID
+    or password.
     """
+    global _WIFI_STARTUP_WAITED, _UI_IP
     from network_esp32 import wifi
-    if wifi.isconnected():
-        return wifi.ifconfig()[0]
+    if not _WIFI_STARTUP_WAITED:
+        time.sleep(3)
+        _WIFI_STARTUP_WAITED = True
+    ui_init()
+    try:
+        if wifi.isconnected():
+            ip = wifi.ifconfig()[0]
+            if ip and ip != '0.0.0.0':
+                _UI_IP = ip
+                return ip
+    except Exception:
+        pass
     try:
         f = open('/flash/wifi.cfg')
         cfg = ujson.loads(f.read())
@@ -58,31 +162,51 @@ def wifi_up(timeout=20):
     except Exception as e:
         print('wifi cfg unreadable:', e)
         return None
-    try:
-        # On the MaixDuino the ESP32 Wi-Fi coprocessor shares the SPI bus with
-        # the LCD; without lcd.init() first, wifi.reset() fails with
-        # "Get version fail" and every socket raises "no available NIC".
-        import lcd
-        lcd.init(freq=15000000)
-    except Exception as e:
-        print('lcd init skipped:', e)
-    try:
-        wifi.reset()
-    except Exception as e:
-        print('wifi reset error:', e)
-        return None
-    t0 = time.ticks_ms()
-    try:
-        wifi.connect(cfg['ssid'], cfg['pw'])
-    except Exception as e:
-        print('wifi connect error:', e)
-        return None
+
+    started = time.ticks_ms()
+    attempt = 0
+    while time.ticks_diff(time.ticks_ms(), started) < timeout * 1000:
+        attempt += 1
+        hard_spi = (attempt % 2) == 1
+        try:
+            ui_log('Wi-Fi reset mode', 'hard' if hard_spi else 'soft', attempt)
+            ready = wifi.reset(force=True, reply=5, is_hard=hard_spi)
+            if not ready:
+                ui_log('Wi-Fi coprocessor reset failed', attempt)
+                ui_terminal('WIFI RESET RETRY')
+                time.sleep(0.75)
+                continue
+            ui_log('Wi-Fi coprocessor ready', attempt)
+            wifi.connect(cfg['ssid'], cfg['pw'])
+        except Exception as e:
+            ui_log('Wi-Fi reset/connect error:', e)
+            ui_terminal('WIFI CONNECT ERROR')
+            time.sleep(0.5)
+            continue
+
+        join_started = time.ticks_ms()
+        while (time.ticks_diff(time.ticks_ms(), started) < timeout * 1000 and
+               time.ticks_diff(time.ticks_ms(), join_started) < 4000):
+            try:
+                if wifi.isconnected():
+                    ip = wifi.ifconfig()[0]
+                    if ip and ip != '0.0.0.0':
+                        del cfg
+                        gc.collect()
+                        _UI_IP = ip
+                        ui_log('Wi-Fi connected', ip)
+                        ui_terminal('WIFI CONNECTED')
+                        return ip
+            except Exception as e:
+                ui_log('Wi-Fi status error:', e)
+                break
+            time.sleep(0.5)
+        ui_log('Wi-Fi join timeout; reset retry')
+        ui_terminal('WIFI JOIN RETRY')
+        time.sleep(0.5)
+
     del cfg
     gc.collect()
-    while time.ticks_diff(time.ticks_ms(), t0) < timeout * 1000:
-        if wifi.isconnected():
-            return wifi.ifconfig()[0]
-        time.sleep(0.5)
     return None
 
 
@@ -168,12 +292,134 @@ def post_labels(items, host=PI_HOST, port=PI_PORT, timeout_ms=4000):
         s.close()
 
 
+def fetch_next_frame(path_out=TMP, limit_ms=7000):
+    """Ask the Pi fair scheduler for the next selected 320x240 JPEG."""
+    s=socket.socket();fh=None
+    try:
+        try:s.settimeout(3)
+        except Exception:pass
+        s.connect((PI_HOST,PI_PORT))
+        s.send(("GET /api/v1/k210/next-frame HTTP/1.0\r\nHost: "+PI_HOST+"\r\n\r\n").encode())
+        buf=b"";head=None;need=0;got=0;t0=time.ticks_ms();meta={}
+        while time.ticks_diff(time.ticks_ms(),t0)<limit_ms:
+            part=s.recv(1024)
+            if not part:break
+            if head is None:
+                buf+=part;i=buf.find(b"\r\n\r\n")
+                if i<0:continue
+                lines=buf[:i].split(b"\r\n");status=lines[0].split(b" ")
+                if len(status)<2 or status[1]!=b"200":return None
+                h={}
+                for line in lines[1:]:
+                    j=line.find(b":")
+                    if j>0:h[line[:j].strip().lower()]=line[j+1:].strip()
+                need=int(h.get(b"content-length",b"0"))
+                if need<=0 or need>65536:return None
+                meta={"camera":h.get(b"x-camera-id",b"").decode(),
+                      "token":h.get(b"x-frame-token",b"").decode(),
+                      "queue_wait_ms":int(h.get(b"x-queue-wait-ms",b"0"))}
+                fh=open(path_out,"wb");body=buf[i+4:];buf=b"";head=True
+                if body:fh.write(body);got=len(body)
+            else:
+                fh.write(part);got+=len(part)
+            if head and got>=need:break
+        if head and got==need:
+            return {"camera":meta["camera"],"token":meta["token"],"queue_wait_ms":meta["queue_wait_ms"],"bytes":got}
+        return None
+    except Exception as e:
+        print("K210 frame fetch:",e);return None
+    finally:
+        if fh is not None:fh.close()
+        s.close()
+
+def post_detections(camera,token,items,inference_ms,queue_wait_ms=0,host=PI_HOST,port=PI_PORT):
+    """Return this inference result to the central NVR."""
+    body=ujson.dumps({"camera":camera,"engine":"k210","token":token,"iw":IW,"ih":IH,
+                      "inference_ms":inference_ms,"queue_wait_ms":queue_wait_ms,"detections":items})
+    req=("POST /api/v1/detections HTTP/1.0\r\nHost: "+host+
+         "\r\nContent-Type: application/json\r\nContent-Length: "+str(len(body))+
+         "\r\n\r\n"+body)
+    s=socket.socket()
+    try:
+        try:s.settimeout(4)
+        except Exception:pass
+        s.connect((host,port));s.send(req.encode());resp=s.recv(256)
+        first=resp.split(b"\r\n")[0].split(b" ")
+        return int(first[1]) if len(first)>1 else -1
+    except Exception:return -1
+    finally:s.close()
+
+_LOCAL_K210_CONFIG = {"enabled": True, "confidence": CONF_THR, "classes": [], "overlay": True}
+_LOCAL_K210_CONFIG_AT = None
+
+def local_k210_settings(force=False):
+    """Read the local camera K210 toggle and filters from the Pi hub."""
+    global _LOCAL_K210_CONFIG, _LOCAL_K210_CONFIG_AT
+    now = time.ticks_ms()
+    if (_LOCAL_K210_CONFIG_AT is not None and not force and
+            time.ticks_diff(now, _LOCAL_K210_CONFIG_AT) < 5000):
+        return dict(_LOCAL_K210_CONFIG)
+    sock = socket.socket()
+    try:
+        try: sock.settimeout(1)
+        except Exception: pass
+        sock.connect((PI_HOST, PI_PORT))
+        sock.send(("GET /api/v1/cameras/maixduino-gc0328/ai HTTP/1.0\r\nHost: " +
+                   PI_HOST + "\r\n\r\n").encode())
+        data = b""
+        started = time.ticks_ms()
+        while time.ticks_diff(time.ticks_ms(), started) < 1500 and len(data) < 4096:
+            part = sock.recv(512)
+            if not part: break
+            data += part
+            sep = data.find(b"\r\n\r\n")
+            if sep >= 0:
+                headers = data[:sep].lower()
+                body = data[sep+4:]
+                key = b"content-length:"
+                pos = headers.find(key)
+                if pos >= 0:
+                    need = int(headers[pos+len(key):].split(b"\r\n",1)[0].strip())
+                    if len(body) >= need: break
+        sep = data.find(b"\r\n\r\n")
+        if sep < 0 or b" 200 " not in data[:sep]:
+            raise OSError("hub AI settings unavailable")
+        cfg = ujson.loads(data[sep+4:])
+        _LOCAL_K210_CONFIG = {
+            "enabled": bool(cfg.get("enabled", False)),
+            "confidence": max(0, min(1, float(cfg.get("confidence", CONF_THR)))),
+            "classes": cfg.get("classes") or [],
+            "overlay": bool(cfg.get("overlay", True))
+        }
+    except Exception as e:
+        print("local K210 settings:", e)
+    finally:
+        _LOCAL_K210_CONFIG_AT = now
+        sock.close()
+    return dict(_LOCAL_K210_CONFIG)
+
 # --------------------------------------------------------------- detector
 def _load_task():
-    global _task
+    global _task, _task_from_flash, USE_FLASH_KPU
     if _task is None:
-        _task = kpu.load(0x500000)
-        kpu.init_yolo2(_task, CONF_THR, NMS_THR, 5, ANCHOR)
+        if USE_FLASH_KPU:
+            try:
+                _task = kpu.load_flash(0x500000, 0, 0, 40000000)
+                _task_from_flash = True
+                kpu.init_yolo2(_task, CONF_THR, NMS_THR, 5, ANCHOR)
+                print("KPU model loaded from flash, single-buffer mode")
+            except Exception as flash_error:
+                print("KPU load_flash unavailable; falling back to kpu.load:", flash_error)
+                if _task is not None:
+                    try: kpu.deinit(_task)
+                    except Exception: pass
+                    _task = None
+                _task_from_flash = False
+                USE_FLASH_KPU = False
+        if _task is None:
+            _task = kpu.load(0x500000)
+            _task_from_flash = False
+            kpu.init_yolo2(_task, CONF_THR, NMS_THR, 5, ANCHOR)
     return _task
 
 
@@ -184,13 +430,14 @@ def free_task():
     NOT free the KPU allocation, so leaking it makes the next kpu.load fail
     with 'load error:2006, ERR_NO_MEM: memory not enough' until a hard reset.
     """
-    global _task
+    global _task, _task_from_flash
     if _task is not None:
         try:
             kpu.deinit(_task)
         except Exception as e:
             print('kpu deinit error:', e)
         _task = None
+        _task_from_flash = False
 
 
 def _dets(code):

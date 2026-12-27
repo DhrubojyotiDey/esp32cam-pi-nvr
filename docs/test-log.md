@@ -503,3 +503,31 @@ dims (240, 320, 3)
 4503 bytes at exactly 320x240 — within the ~9 KB compressed-size ceiling the K210 JPEG decoder
 imposes, and the right dimensions for the model.
 
+
+## 2026-12-25 ESP32-S3 (esp32cam-580978) with the new OV3660 module
+
+- Original flash backed up: `C:\Users\mohar\Documents\Arduino\s3-backup\s3_full_16MB_{1,2}.bin` (16 MB, two reads,
+  SHA-256 836ca664...879d both). Restore: `esptool --chip esp32s3 -p COM18 write_flash 0 s3_full_16MB_1.bin`.
+- New firmware `firmware/s3-ov3660-bench` (ESP-IDF v6.0): JPEG from the OV3660, MJPEG on :81/stream, settings saved
+  in NVS "s3bench". Defaults: 1024x768 q12, xclk 20 MHz, saturation +2, contrast +1, exposure -2, person detection
+  every 3rd frame.
+- Pi fps sweep (30 s each, q12, xclk 20): QVGA 27, VGA 27, SVGA 18-22, XGA 27, HD 17, SXGA 10, UXGA 6, QXGA 2-4.
+  24 MHz xclk: larger frames, SXGA/UXGA failed.
+- Detection while streaming XGA: face (MSR+MNP) 40 ms, 4-5/s; person (pico) 140 ms, 3/s; Pi stayed 25-27 fps.
+  Owner in view 1 min each: person 166/193 runs (86%), scores 0.71-0.94; face 3/286 (1%): faces at 1-2 m are too
+  small after the model's 160x120 resize.
+- Pi worker `/etc/esp32cam-nvr.d/esp32cam-580978.env` (backup `.bak-20261225-8fps`): RECORD_FPS 8->25,
+  STREAM_FPS 12->25, X264_PRESET veryfast->ultrafast. With veryfast the encoder could not keep up (Pi received 8-17 fps);
+  with ultrafast the Pi received 27.2 fps over 2 min, and segment cam_2026-12-25_17-45-08.ts is 1024x768, 25 fps,
+  7300 frames in 292 s, 52 MB (about 0.6 GB/h). Pi CPU 44% idle afterwards, 60 C, no throttling.
+
+### 2026-12-25 S3 person detections as Pi doorbell alerts
+- Board posts each person detection to `http://<paired hub>/api/v1/detections` (engine "esp32").
+- Pi hub: `pi/hub_patch_esp32_doorbell.py` applied to `/opt/esp32cam-nvr/nvr_hub.py` (backup
+  `nvr_hub.py.bak-20261225-s3alerts`); new `/etc/esp32cam-nvr.d/doorbell.env` with
+  `DOORBELL_CAMERAS=maixduino-gc0328,esp32cam-580978`. Same rule: 3 person frames in 3 s, 60 s cooldown.
+- After the hub restart both camera snapshots returned 200 and the dashboard loaded.
+- First real alert: 18:02:14, esp32cam-580978, confidence 0.82, photo
+  `/storage/cam/esp32cam-580978/doorbell/person_2026-12-25_18-02-14.jpg` (1024x768, box drawn).
+  89 posts OK, 0 failed. Stream afterwards: board 28.4 fps, Pi 24.9 fps over 60 s.
+- Undo: restore the hub backup and delete doorbell.env, restart esp32cam-nvr-hub.

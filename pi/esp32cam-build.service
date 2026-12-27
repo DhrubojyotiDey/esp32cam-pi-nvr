@@ -1,0 +1,18 @@
+# Builds camera firmware (fw_build.py). Started by esp32cam-build.path when the web app asks for a build.
+[Unit]
+Description=Camera firmware builder
+
+[Service]
+Type=oneshot
+User=pi
+Environment=BUILD_ROOT=/storage/esp-build
+Environment=BUILD_QUEUE=/var/lib/esp32cam-nvr/build
+ExecStart=/usr/bin/python3 -u /opt/esp32cam-nvr/fw_build.py
+TimeoutStartSec=4h
+# Only what the recorders leave over. If the memory gets short, the build ends first, never a recorder.
+Nice=19
+CPUSchedulingPolicy=idle
+CPUWeight=idle
+IOSchedulingClass=idle
+IOWeight=1
+OOMScoreAdjust=1000
