@@ -64,7 +64,7 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 ESP-IDF v6.0. `s3-1.6` (on the board since 2026-12-27) has the same `/settings`, `/info` and `/ai` as the ESP32-CAM, night mode, a frame rate limit (`fps`), wiring detection for two S3 boards (the one that worked is remembered),
 and works with modules without JPEG (YUV, compressed on the board, at most VGA). `/set` and `/status` still work; `sat`, `con` and `ae_level` there are the base picture, `/settings` works on top of it.
 
-`s3-1.7` (compiled, sending tested in the QEMU emulator, NOT yet on the board) is meant for the times when the camera takes 27 pictures/s but sends only 1 to 8. That these changes cure it is not proven:
+`s3-1.7` (on the board since 2026-12-27, 11:42 IST) is meant for the times when the camera takes 27 pictures/s but sends only 1 to 8. Free internal memory is no longer short with it (68 KB instead of about 20). It sent 7 to 14 pictures/s in the first minutes, still held back by Wi-Fi, see [test-log.md](test-log.md):
 - **Wi-Fi memory.** Wi-Fi can send only from internal memory. ESP-IDF's guide says that with PSRAM in use its send buffers must be "static", reserved at the start. Ours were taken when needed, and during a slow time only 18-27 KB of internal memory was left. Now 16 are reserved, and the network's copies of what is sent go to PSRAM.
 - **Less under way.** At most 32 packets (46,720 bytes) instead of 65,534 bytes, so that pictures are less old when Wi-Fi is slow. `/settings?packets=8..44` changes it at once.
 - **One block per picture**, as on the ESP32-CAM, instead of six small pieces.
@@ -74,8 +74,8 @@ and works with modules without JPEG (YUV, compressed on the board, at most VGA).
 |---|---|
 | `wifi`, `channel` | what the router agreed to, for example `n 40 MHz`, and its channel |
 | `send_kBps` | how fast the pictures leave |
-| `send_wait` | percent of the time that sending waited for Wi-Fi. Near 100 with few pictures: the connection is the limit, not the camera |
+| `send_wait` | percent of the time that sending waited for Wi-Fi. Near 100 with few pictures: the connection is the limit, not the camera. A send that is still waiting is counted when it ends, so one reading can go over 100 |
 | `min_heap`, `max_block` | lowest free internal memory since the start, and the largest free piece now |
-| `wifi_down`, `wifi_reason` | lost connections since the start, and ESP-IDF's number for the last reason |
+| `wifi_down`, `wifi_reason` | lost connections and failed attempts to connect since the start, and ESP-IDF's number for the last reason |
 
 The present link rate is not in there: ESP-IDF v6.0 has no function that tells it for ordinary traffic.

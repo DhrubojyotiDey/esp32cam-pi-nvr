@@ -560,4 +560,27 @@ packets sent that were not full: old 7.6 %, new 4.4 %
 ```
 
 Changing `packets` during a stream (32, 8, 44, 20, 43, 9, 32): each time the connection's allowance was exactly that many packets 0.8 s later.
-The number of pictures per second in the emulator says nothing about the camera. `s3-1.7` has not run on a camera.
+The number of pictures per second in the emulator says nothing about the camera.
+
+### 2026-12-27 `motion-10` and `s3-1.7` on the cameras
+
+`/info` of both, about 11:38 IST, before the S3's update (address left out):
+
+```
+{"type":"esp32cam","id":"esp32cam-643200","ip":"<cam-ip>","stream_port":81,"board":"AI-Thinker ESP32-CAM","sensor":"OV2640","fw":"motion-10"}
+{"type":"esp32cam","id":"esp32cam-580978","stream_port":81,"board":"ESP32-S3 camera board","sensor":"OV3660","fw":"s3-1.6"}
+```
+
+The S3 got `s3-1.7` over Wi-Fi from the Pi at 11:42 IST, 70 s in all, and confirmed it. From its `/status`, 1024x768:
+
+| Time | `fps_camera` | `fps_sent` | `send_kBps` | `send_wait` | `free_heap` | `min_heap` | `max_block` | `rssi` | `wifi`, `channel` |
+|---|---|---|---|---|---|---|---|---|---|
+| 11:41:10, `s3-1.6`, up 6764 s | 26.8 | 2.3 | | | | | | -58 | |
+| 11:42:49, `s3-1.7`, up 18 s | 21.2 | 12.4 | 534 | 86 | 68679 | 32043 | 31744 | -60 | `n 20 MHz`, 11 |
+| a little later | | 6.8 | 292 | 94 | 68679 | | | | |
+
+Over 60 s the Pi received 10.4 pictures/s; `fps_sent` was 7.7 to 14.4 and `fps_camera` 19.7 to 25.0. Ping 8/131/901 ms, nothing lost.
+
+- Memory is not short any more. Sending still waits for Wi-Fi about 90 % of the time, so the radio connection is the limit now.
+- How much came from `s3-1.7` and how much from the restart is not known: the camera was not restarted with `s3-1.6` for comparison.
+- `fps_camera` was lower than before (20-25 instead of 27). Whether `s3-1.7` causes that is open.
