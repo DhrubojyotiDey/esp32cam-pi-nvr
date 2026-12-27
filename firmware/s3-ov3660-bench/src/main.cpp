@@ -45,6 +45,7 @@ extern "C" {                              // these two lack it
 #include "ping/ping_sock.h"
 #include "wireless_update.h"
 #include "camera_module.h"
+#include "jpeg_check.h"
 #include "wifi_networks.h"
 
 #ifdef BUILD_BOARD                       // built by the Pi for one board, see camera_module.h
@@ -52,7 +53,7 @@ extern "C" {                              // these two lack it
 #else
 #define FW_BOARD   "esp32s3cam-n16r8"   // wireless updates are accepted only for the same board type
 #endif
-#define FW_VERSION "s3-2.0"
+#define FW_VERSION "s3-2.1"
 #ifndef BUILD_DETECT
 #define BUILD_DETECT 1                   // 0 = without face and person detection, for boards with little memory
 #endif
@@ -310,6 +311,35 @@ static void night_check(int light)
     apply_look();
 }
 
+// ---- damaged pictures ----
+// Now and then the camera driver writes two pictures into one. Such a picture is dropped, see jpeg_check.h.
+static PictureFilter *g_filter = nullptr;    // in PSRAM: internal memory is short
+static float g_check_ms = 0;                 // how long the last check took
+
+// What the camera's interrupts report, before the driver works on it: ends of a picture, and pieces of 1 KB.
+static volatile uint32_t c_vsync = 0, c_pieces = 0;
+extern "C" void __real_ll_cam_send_event(void *cam, int event, BaseType_t *woken);
+extern "C" void IRAM_ATTR __wrap_ll_cam_send_event(void *cam, int event, BaseType_t *woken)
+{
+    if (event) c_vsync = c_vsync + 1; else c_pieces = c_pieces + 1;    // CAM_VSYNC_EVENT = 1, CAM_IN_SUC_EOF_EVENT = 0
+    __real_ll_cam_send_event(cam, event, woken);
+}
+
+static bool picture_good(const uint8_t *data, size_t len)
+{
+    if (!g_filter) {
+        void *p = heap_caps_malloc(sizeof(PictureFilter), MALLOC_CAP_SPIRAM);
+        if (!p) return true;
+        g_filter = new (p) PictureFilter();
+    }
+    const uint32_t before = g_filter->checked;
+    const int64_t t = esp_timer_get_time();
+    const bool good = g_filter->good(data, len);
+    if (g_filter->checked != before) g_check_ms = (esp_timer_get_time() - t) / 1000.0f;
+    if (!good) printf("BAD picture dropped, %u bytes\n", (unsigned)len);
+    return good;
+}
+
 // ---- capture task (core 0): newest frame into g_jpg ----
 static void store_frame(const uint8_t *data, size_t len, int w, int h)
 {
@@ -353,7 +383,9 @@ static void cap_task(void *)
         }
         camera_fb_t *fb = esp_camera_fb_get();
         if (!fb) { c_cap_fail++; continue; }
-        if (!g_raw) store_frame(fb->buf, fb->len, fb->width, fb->height);
+        if (!g_raw) {
+            if (picture_good(fb->buf, fb->len)) store_frame(fb->buf, fb->len, fb->width, fb->height);
+        }
         else {
             int n = 0;
             if (jpeg_enc_process(g_enc, fb->buf, fb->len, g_enc_buf, g_enc_cap, &n) == JPEG_ERR_OK && n > 0)
@@ -661,6 +693,7 @@ static esp_err_t status_handler(httpd_req_t *req)
         "\"reset_reason\":%d,\"restart_why\":\"%s\",\"min_heap\":%u,\"max_block\":%u,"
         "\"size\":\"%s\",\"w\":%u,\"h\":%u,\"q\":%d,\"xclk\":%d,\"fb\":%d,\"cap_fps\":%.2f,\"sent_fps\":%.2f,"
         "\"frames\":%lu,\"sent\":%lu,\"cap_fail\":%lu,\"bytes\":%lu,\"clients\":%d,"
+        "\"bad\":%lu,\"checked\":%lu,\"check_ms\":%.1f,\"vsync\":%lu,\"pieces\":%lu,"
         "\"det\":%d,\"every\":%d,\"dscale\":%d,\"bgr\":%d,\"det_runs\":%lu,\"det_hits\":%lu,\"det_err\":%lu,"
         "\"det_fps\":%.2f,\"decode_ms\":%.1f,\"det_ms\":%.1f,\"boxes\":%s,"
         "\"sat\":%d,\"con\":%d,\"bri\":%d,\"sharp\":%d,\"awb\":%d,\"awb_gain\":%d,\"wbmode\":%d,\"aec\":%d,"
@@ -674,7 +707,8 @@ static esp_err_t status_handler(httpd_req_t *req)
         (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
         fs_name(g_fs), w, h, g_q, g_xclk_mhz, g_fb, fc, fsent, (unsigned long)c_cap, (unsigned long)c_sent,
-        (unsigned long)c_cap_fail, (unsigned long)c_last_bytes, g_clients, g_det, g_every, g_dscale, g_bgr,
+        (unsigned long)c_cap_fail, (unsigned long)c_last_bytes, g_clients, (unsigned long)(g_filter ? g_filter->bad : 0),
+        (unsigned long)(g_filter ? g_filter->checked : 0), g_check_ms, (unsigned long)c_vsync, (unsigned long)c_pieces, g_det, g_every, g_dscale, g_bgr,
         (unsigned long)c_det_runs, (unsigned long)c_det_hits, (unsigned long)c_det_err, fd, last_decode_ms,
         last_det_ms, det,
         s ? s->status.saturation : 0, s ? s->status.contrast : 0, s ? s->status.brightness : 0,
