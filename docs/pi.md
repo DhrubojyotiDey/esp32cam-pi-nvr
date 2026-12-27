@@ -20,10 +20,11 @@ Options: `X264_PRESET=ultrafast`, `ENCODER=h264_v4l2m2m` (hardware encoder, bitr
 | `STORAGE_DIR`, `REQUIRE_MOUNT` | `/mnt/hdd/cam`, `/mnt/hdd` | Output folder, and mount that must exist (empty disables) |
 | `RECORD_FPS`, `SEGMENT_SECONDS` | 8, 600 | Recording rate and segment length |
 | `ENCODER`, `X264_PRESET`, `X264_CRF`, `HW_BITRATE` | libx264, veryfast, 27, 2M | Encoder settings |
-| `CV_THREADS` | 2 | OpenCV threads per recorder; more threads cost more processor time in total |
+| `CV_THREADS` | 1 | OpenCV threads per recorder; more threads cost more processor time in total |
 | `TIMESTAMP` | 1 | Burn a timestamp into the recording |
 | `STREAM_PORT`, `STREAM_FPS`, `STREAM_QUALITY` | 8081, 8, 70 | Live view |
 | `STREAM_USER`, `STREAM_PASS` | empty | Optional login for the live view |
+| `MOTION_FPS` | 8 | Pictures per second searched for motion, so the frame rate of the video does not depend on it |
 | `DETECT_WIDTH`, `MOTION_SENS`, `MOTION_MIN_AREA_PCT`, `MOTION_HOLD`, `SNAPSHOT_EVERY` | 320, 32, 0.15, 3, 30 | Motion detection |
 | `WATCHDOG_SECONDS` | 90 | Restart a stalled stream |
 | `RETENTION_DAYS`, `SNAPSHOT_RETENTION_DAYS`, `MIN_FREE_GB` | 60, 30, 50 | Cleanup |

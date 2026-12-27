@@ -60,8 +60,8 @@ ENCODER = _env("ENCODER", "libx264")  # or h264_v4l2m2m (Pi 4 hardware encoder)
 PRESET = _env("X264_PRESET", "veryfast")
 CRF = _env("X264_CRF", 27, int)
 HW_BITRATE = _env("HW_BITRATE", "2M")
-# OpenCV threads per recorder. Its waiting threads cost processor time too, so all four cores are more expensive than two.
-CV_THREADS = _env("CV_THREADS", 2, int)
+# OpenCV threads per recorder. More threads cost more processor time in total and, on the busy Pi, save no time.
+CV_THREADS = _env("CV_THREADS", 1, int)
 cv2.setNumThreads(CV_THREADS)
 TIMESTAMP = _env("TIMESTAMP", 1, int)
 
@@ -79,6 +79,7 @@ MOTION_SENS = _env("MOTION_SENS", 32, int)            # MOG2 varThreshold, lower
 # CPU cost and the boxes being burned into the live view.
 MOTION_ENABLED = _env("MOTION_ENABLED", 1, int) == 1
 MOTION_MIN_AREA_PCT = _env("MOTION_MIN_AREA_PCT", 0.15, float)  # % of frame area
+MOTION_FPS = _env("MOTION_FPS", 8.0, float)           # pictures per second searched for motion; the others keep the last boxes
 MOTION_HOLD = _env("MOTION_HOLD", 3.0, float)         # seconds without motion before event ends
 SNAPSHOT_EVERY = _env("SNAPSHOT_EVERY", 30.0, float)  # while motion continues
 
@@ -264,10 +265,19 @@ class Motion:
         self.k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         self.warm = 30
         self.view = VIEW
+        self.boxes, self.due = [], 0.0
 
     def detect(self, frame):
         if self.view is not VIEW:      # a turned or recoloured picture is not motion: learn it again
             self.__init__()
+        now = time.monotonic()
+        if now < self.due:
+            return self.boxes
+        self.due = max(self.due + 1 / MOTION_FPS, now) if MOTION_FPS > 0 else now
+        self.boxes = self._search(frame)
+        return self.boxes
+
+    def _search(self, frame):
         h, w = frame.shape[:2]
         dw = DETECT_WIDTH
         dh = max(1, int(h * dw / w))

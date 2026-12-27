@@ -59,6 +59,11 @@ class View:
         self.values = clean(values or {})
         v = self.values
         self.matrix = colour_matrix(v)
+        self.colour_lut = None
+        if self.matrix is not None and not v["saturation"]:
+            # Without saturation no colour depends on another one, so a table gives the same result much faster.
+            y = np.rint(np.arange(256)[:, None] * np.diag(self.matrix[:, :3]) + self.matrix[:, 3])
+            self.colour_lut = np.clip(y, 0, 255).astype(np.uint8).reshape(1, 256, 3)
         self.night_lut = None
         if v["night"]:
             x = np.arange(256) / 255.0
@@ -79,6 +84,8 @@ class View:
             frame = cv2.rotate(frame, _ROT[v["rotate"]])
         if self.night_lut is not None:
             frame = cv2.cvtColor(cv2.LUT(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), self.night_lut), cv2.COLOR_GRAY2BGR)
+        elif self.colour_lut is not None:
+            frame = cv2.LUT(frame, self.colour_lut)
         elif self.matrix is not None:
             frame = cv2.transform(frame, self.matrix)
         s = v["sharpness"] / 100.0
