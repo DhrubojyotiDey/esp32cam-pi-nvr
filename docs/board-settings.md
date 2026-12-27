@@ -10,14 +10,14 @@ What to set for a USB upload, board by board, and which version is the newest. L
 
 The two camera boards use the same folder. The **starter** goes on once by USB; the Pi then installs the camera firmware ("Add camera assets", see [new-cameras.md](new-cameras.md)). You need USB again only to start a board from scratch.
 
-**Uploading the starter by USB erases the camera's Wi-Fi, its pairing with the Pi and its settings.** Updates over Wi-Fi keep them. So does flashing the S3 camera firmware directly with ESP-IDF, see [wireless-updates.md](wireless-updates.md).
+**Uploading the starter by USB erases the camera's Wi-Fi, its pairing with the Pi and its settings.** Uploading the sketch `esp32cam_motion` by USB does the same. Updates over Wi-Fi keep them. So does flashing the S3 camera firmware directly with ESP-IDF, see [wireless-updates.md](wireless-updates.md).
 
 ## Newest versions
 
 | Board | Camera firmware | Installed by |
 |---|---|---|
 | Generic ESP32-CAM | `motion-10` | Pi page: Page settings > Camera firmware |
-| ESP32-S3 camera | `s3-1.6` | Pi page: Page settings > Camera firmware |
+| ESP32-S3 camera | `s3-1.7` (not on a camera yet) | Pi page: Page settings > Camera firmware |
 | MaixDuino | K210: `maixpy_fastjpeg_v11`; ESP32: `maixlink` | USB, see [below](#maixduino) |
 | Both cameras, first upload by USB | the starter; its number is `FW_VERSION` in [starter.h](../firmware/camera_starter/starter.h) | Arduino IDE |
 
@@ -29,7 +29,9 @@ A camera that already runs its camera firmware does not need a newer starter: th
 3. Set the values below under **Tools** and leave everything else as it is. With the wrong kind of board, partition scheme, flash size or PSRAM the upload stops, and a red line says what to choose. It can't compare the choice with the chip on your board: an allowed value that is wrong for your S3 (for example 16MB on an N8R8) is uploaded anyway, see [If an upload fails](#if-an-upload-fails).
 
 ## Generic ESP32-CAM
-AI-Thinker layout, ESP32 with 4 MB flash and PSRAM. On 2026-12-26 our board got the starter by USB, and the Pi then installed `motion-8` over Wi-Fi. On 2026-12-27 its `/info` still reported `motion-8` with an OV3660 camera. `motion-10` has not run on a camera yet.
+AI-Thinker layout, ESP32 with 4 MB flash and PSRAM. On 2026-12-26 our board got the starter by USB, and the Pi then installed `motion-8` over Wi-Fi. It runs `motion-10` since 2026-12-27, installed over Wi-Fi.
+
+The frame rate depends on the camera module: above 800x600 an OV2640 takes at most 12.5 pictures/s, an OV3660 25. Over Wi-Fi 8 to 12 of them reached the Pi at 1024x768.
 
 | Tools menu | Value |
 |---|---|

@@ -34,6 +34,12 @@
 #include "esp_jpeg_enc.h"
 #include "esp_http_client.h"
 #include "lwip/sockets.h"
+#include "lwip/api.h"
+#include "lwip/tcp.h"
+extern "C" {                              // these two lack it
+#include "lwip/priv/sockets_priv.h"
+#include "lwip/priv/tcpip_priv.h"
+}
 #include "esp_mac.h"
 #include "wireless_update.h"
 #include "camera_module.h"
@@ -43,7 +49,7 @@
 #else
 #define FW_BOARD   "esp32s3cam-n16r8"   // wireless updates are accepted only for the same board type
 #endif
-#define FW_VERSION "s3-1.6"
+#define FW_VERSION "s3-1.7"
 #ifndef BUILD_DETECT
 #define BUILD_DETECT 1                   // 0 = without face and person detection, for boards with little memory
 #endif
@@ -66,6 +72,7 @@ static int g_sat = 2, g_con = 1, g_ae = -2;   // base picture, on top of which g
 static CamLook g_look = {};                   // brightness ... vflip from /settings
 static int g_night_mode = 0;                  // 0 automatic, 1 on, 2 off
 static int g_fps = 25;                        // upper limit of the stream
+static int g_packets = TCP_SND_BUF / TCP_MSS; // packets a stream may have under way, see set_send_packets
 // Pi hub address: the pairing entry the NVR firmware saved (NVS "pair": ip, port). Person detections are
 // POSTed to http://<ip>:<port>/api/v1/detections so the hub's doorbell alerts can use them.
 static char g_hub_ip[40] = "";
@@ -78,7 +85,7 @@ static uint32_t c_post_ok = 0, c_post_fail = 0;   // colour tuning chosen on 202
 struct Saved { const char *key; int *value; };
 static const Saved SAVED[] = {
     {"q", &g_q}, {"xclk", &g_xclk_mhz}, {"det", &g_det}, {"every", &g_every}, {"dscale", &g_dscale},
-    {"sat", &g_sat}, {"con", &g_con}, {"ae", &g_ae}, {"night", &g_night_mode}, {"fps", &g_fps},
+    {"sat", &g_sat}, {"con", &g_con}, {"ae", &g_ae}, {"night", &g_night_mode}, {"fps", &g_fps}, {"packets", &g_packets},
     {"l_bri", &g_look.brightness}, {"l_con", &g_look.contrast}, {"l_sat", &g_look.saturation},
     {"l_sharp", &g_look.sharpness}, {"l_noise", &g_look.denoise}, {"l_hm", &g_look.hmirror}, {"l_vf", &g_look.vflip},
 };
@@ -352,17 +359,18 @@ static void cap_task(void *)
 }
 
 // Copy the newest frame if it is newer than *seq. Returns its length, or 0.
-static size_t take_frame(uint32_t *seq, uint8_t **buf, size_t *cap, uint16_t *w, uint16_t *h)
+// room: bytes to leave free in front of the picture
+static size_t take_frame(uint32_t *seq, uint8_t **buf, size_t *cap, uint16_t *w, uint16_t *h, size_t room = 0)
 {
     size_t n = 0;
     xSemaphoreTake(g_mux, portMAX_DELAY);
     if (g_cur >= 0 && g_seq != *seq) {
         n = g_jpg_len[g_cur];
-        if (n > *cap) {
-            uint8_t *p = (uint8_t *)heap_caps_realloc(*buf, n + 64 * 1024, MALLOC_CAP_SPIRAM);
-            if (p) { *buf = p; *cap = n + 64 * 1024; } else n = 0;
+        if (room + n > *cap) {
+            uint8_t *p = (uint8_t *)heap_caps_realloc(*buf, room + n + 64 * 1024, MALLOC_CAP_SPIRAM);
+            if (p) { *buf = p; *cap = room + n + 64 * 1024; } else n = 0;
         }
-        if (n) { memcpy(*buf, g_jpg[g_cur], n); *seq = g_seq; if (w) *w = g_w; if (h) *h = g_h; }
+        if (n) { memcpy(*buf + room, g_jpg[g_cur], n); *seq = g_seq; if (w) *w = g_w; if (h) *h = g_h; }
     }
     xSemaphoreGive(g_mux);
     return n;
@@ -491,32 +499,83 @@ static void det_task(void *)
 
 // ---- HTTP ----
 #define BOUNDARY "123456789000000000000987654321"
+static uint32_t c_sent_bytes = 0, c_send_us = 0;   // sent to the streams, and the time spent waiting for the network
+
+// Changes how many packets a stream may have under way. More than Wi-Fi can queue (static plus cached TX buffers in
+// sdkconfig.defaults) only makes pictures older. `now` is the present allowance; returns the new one, which gets to a
+// lower number step by step, because only the part that is free at the moment can be taken away.
+struct SendPackets { tcpip_api_call_data call; int fd, change; };
+static err_t send_packets_cb(tcpip_api_call_data *c)          // runs where the connection may be touched
+{
+    SendPackets *p = (SendPackets *)c;
+    lwip_sock *sk = lwip_socket_dbg_get_socket(p->fd);
+    tcp_pcb *pcb = sk && sk->conn && NETCONNTYPE_GROUP(netconn_type(sk->conn)) == NETCONN_TCP ? sk->conn->pcb.tcp : nullptr;
+    const int unused = pcb ? pcb->snd_buf / TCP_MSS : 0;
+    if (!pcb) p->change = 0;
+    else if (p->change < -unused) p->change = -unused;
+    if (p->change) pcb->snd_buf += p->change * TCP_MSS;
+    return ERR_OK;
+}
+static int set_send_packets(int fd, int now, int want)
+{
+    SendPackets p = {};
+    p.fd = fd; p.change = want - now;
+    tcpip_api_call(send_packets_cb, &p.call);
+    return now + p.change;
+}
+
+static bool send_all(int fd, const uint8_t *p, size_t n)
+{
+    const int64_t t0 = esp_timer_get_time();
+    while (n) {
+        const int k = send(fd, p, n, 0);               // waits at most send_wait_timeout
+        if (k <= 0) break;
+        p += k; n -= k;
+        c_sent_bytes += k;
+    }
+    c_send_us += esp_timer_get_time() - t0;
+    return !n;
+}
+
 static esp_err_t stream_handler(httpd_req_t *req)
 {
-    httpd_resp_set_type(req, "multipart/x-mixed-replace;boundary=" BOUNDARY);
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    // Written straight to the connection, one block per picture: the server's chunked sending makes six small pieces of it.
+    static const char HEAD[] = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace;boundary=" BOUNDARY "\r\n"
+                               "Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+    const size_t ROOM = 128;
+    const int fd = httpd_req_to_sockfd(req);
     uint8_t *buf = nullptr; size_t cap = 0; uint32_t seq = 0;
-    char hdr[128];
-    esp_err_t e = ESP_OK;
+    char hdr[ROOM];
+    int packets = TCP_SND_BUF / TCP_MSS;
+    bool ok = send_all(fd, (const uint8_t *)HEAD, sizeof HEAD - 1);
     g_clients++;
     int64_t next = 0;
-    while (e == ESP_OK && !g_updating) {
+    while (ok && !g_updating) {
         const int64_t now = esp_timer_get_time();
         if (now < next) { vTaskDelay(pdMS_TO_TICKS(2)); continue; }
-        size_t n = take_frame(&seq, &buf, &cap, nullptr, nullptr);
+        size_t n = take_frame(&seq, &buf, &cap, nullptr, nullptr, ROOM);
         if (!n) { vTaskDelay(pdMS_TO_TICKS(2)); continue; }
         // The camera's rhythm and the limit never match exactly: a picture may be a third of a step early.
         const int64_t step = 1000000 / g_fps;
         next = (next && now - next < step ? next : now - step / 3) + step;
-        int hl = snprintf(hdr, sizeof hdr, "\r\n--" BOUNDARY "\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",
-                          (unsigned)n);
-        e = httpd_resp_send_chunk(req, hdr, hl);
-        if (e == ESP_OK) e = httpd_resp_send_chunk(req, (const char *)buf, n);
-        if (e == ESP_OK) c_sent++;
+        if (packets != g_packets) packets = set_send_packets(fd, packets, g_packets);
+        const int hl = snprintf(hdr, sizeof hdr, "\r\n--" BOUNDARY "\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",
+                                (unsigned)n);
+        uint8_t *p = buf + ROOM - hl;                  // the header goes directly in front of the picture
+        memcpy(p, hdr, hl);
+        const size_t all = hl + n, tail = all % TCP_MSS;
+        // Full packets for the body, then push out the rest at once.
+        int nodelay = 0;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof nodelay);
+        ok = send_all(fd, p, all - tail);
+        nodelay = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof nodelay);
+        if (ok && tail) ok = send_all(fd, p + all - tail, tail);
+        if (ok) c_sent++;
     }
     g_clients--;
     free(buf);
-    return ESP_FAIL;
+    return ESP_FAIL;                                   // tells the server to close this connection
 }
 
 static esp_err_t capture_handler(httpd_req_t *req)
@@ -531,7 +590,23 @@ static esp_err_t capture_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
-static uint32_t s_last_cap = 0, s_last_sent = 0, s_last_det = 0;
+static uint32_t c_wifi_down = 0;            // connections to the router lost since the start
+static int g_wifi_reason = 0;               // why the last one was lost (wifi_err_reason_t)
+static const char *wifi_mode(void)          // what was agreed with the router
+{
+    wifi_phy_mode_t m;
+    if (esp_wifi_sta_get_negotiated_phymode(&m) != ESP_OK) return "";
+    switch (m) {
+    case WIFI_PHY_MODE_LR:   return "LR";
+    case WIFI_PHY_MODE_11B:  return "b";
+    case WIFI_PHY_MODE_11G:  return "g";
+    case WIFI_PHY_MODE_HT20: return "n 20 MHz";
+    case WIFI_PHY_MODE_HT40: return "n 40 MHz";
+    default:                 return "?";
+    }
+}
+
+static uint32_t s_last_cap = 0, s_last_sent = 0, s_last_det = 0, s_last_bytes = 0, s_last_wait = 0;
 static int64_t s_last_t = 0;
 static esp_err_t status_handler(httpd_req_t *req)
 {
@@ -539,6 +614,10 @@ static esp_err_t status_handler(httpd_req_t *req)
     float dt = s_last_t ? (now - s_last_t) / 1e6f : 0;
     float fc = dt > 0 ? (c_cap - s_last_cap) / dt : 0, fsent = dt > 0 ? (c_sent - s_last_sent) / dt : 0;
     float fd = dt > 0 ? (c_det_runs - s_last_det) / dt : 0;
+    // send_kBps: how fast the pictures leave. send_wait: part of the time that sending waited for Wi-Fi, in percent;
+    // near 100 with few pictures sent means that the connection is the bottleneck, not the camera.
+    const float kbps = dt > 0 ? (c_sent_bytes - s_last_bytes) / dt / 1000 : 0, wait = dt > 0 ? (c_send_us - s_last_wait) / dt / 10000 : 0;
+    s_last_bytes = c_sent_bytes; s_last_wait = c_send_us;
     s_last_t = now; s_last_cap = c_cap; s_last_sent = c_sent; s_last_det = c_det_runs;
     sensor_t *s = g_cam_ok ? esp_camera_sensor_get() : nullptr;
     char det[512];
@@ -548,11 +627,16 @@ static esp_err_t status_handler(httpd_req_t *req)
     xSemaphoreGive(g_mux);
     int rssi = 0;
     esp_wifi_sta_get_rssi(&rssi);
-    char *out = (char *)malloc(2560);
+    uint8_t channel = 0; wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
+    esp_wifi_get_channel(&channel, &second);
+    const size_t max = 3072;                    // the Pi reads up to 4096
+    char *out = (char *)malloc(max);
     if (!out) { httpd_resp_send_500(req); return ESP_FAIL; }
-    int n = snprintf(out, 2560,
+    int n = snprintf(out, max,
         "{\"id\":\"%s\",\"fw\":\"" FW_VERSION "\",\"board\":\"%s\",\"chip\":\"ESP32-S3\",\"sensor\":\"%s\",\"rssi\":%d,"
         "\"fps_camera\":%.1f,\"fps_sent\":%.1f,\"jpeg_kb\":%.1f,\"night\":%s,\"gain\":%d,\"light\":%d,\"free_heap\":%u,\"uptime_s\":%lld,"
+        "\"wifi\":\"%s\",\"channel\":%u,\"wifi_down\":%lu,\"wifi_reason\":%d,\"send_kBps\":%.0f,\"send_wait\":%.0f,\"packets\":%d,"
+        "\"min_heap\":%u,\"max_block\":%u,"
         "\"size\":\"%s\",\"w\":%u,\"h\":%u,\"q\":%d,\"xclk\":%d,\"fb\":%d,\"cap_fps\":%.2f,\"sent_fps\":%.2f,"
         "\"frames\":%lu,\"sent\":%lu,\"cap_fail\":%lu,\"bytes\":%lu,\"clients\":%d,"
         "\"det\":%d,\"every\":%d,\"dscale\":%d,\"bgr\":%d,\"det_runs\":%lu,\"det_hits\":%lu,\"det_err\":%lu,"
@@ -563,6 +647,9 @@ static esp_err_t status_handler(httpd_req_t *req)
         "\"hub\":\"%s:%d\",\"post_ok\":%lu,\"post_fail\":%lu,\"heap\":%u,\"psram\":%u,\"up_s\":%lld}",
         g_id, g_board ? g_board->name : "", g_sensor, rssi, fc, fsent, c_last_bytes / 1024.0f, g_night.on ? "true" : "false",
         g_night.gain, g_light, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (long long)(now / 1000000),
+        wifi_mode(), channel, (unsigned long)c_wifi_down, g_wifi_reason, kbps, wait, g_packets,
+        (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
         fs_name(g_fs), w, h, g_q, g_xclk_mhz, g_fb, fc, fsent, (unsigned long)c_cap, (unsigned long)c_sent,
         (unsigned long)c_cap_fail, (unsigned long)c_last_bytes, g_clients, g_det, g_every, g_dscale, g_bgr,
         (unsigned long)c_det_runs, (unsigned long)c_det_hits, (unsigned long)c_det_err, fd, last_decode_ms,
@@ -694,6 +781,7 @@ static esp_err_t settings_handler(httpd_req_t *req)
         }
         restart |= query_int(q, "quality", 10, 63, &g_q);
         other |= query_int(q, "fps", 1, 30, &g_fps);
+        other |= query_int(q, "packets", 8, 44, &g_packets);
         if (g_module.look) {
             other |= query_int(q, "night", 0, 2, &g_night_mode);
             look |= query_int(q, "brightness", -2, 2, &g_look.brightness);
@@ -711,8 +799,8 @@ static esp_err_t settings_handler(httpd_req_t *req)
         else if (look) apply_look();
     }
     char out[512];
-    int n = snprintf(out, sizeof out, "{\"ok\":true,\"board\":\"%s\",\"sensor\":\"%s\",\"framesize\":\"%s\",\"quality\":%d,\"fps\":%d,\"hmirror\":%d,\"vflip\":%d",
-                     g_board ? g_board->name : "", g_sensor, fs_name(g_fs), g_q, g_fps, g_look.hmirror, g_look.vflip);
+    int n = snprintf(out, sizeof out, "{\"ok\":true,\"board\":\"%s\",\"sensor\":\"%s\",\"framesize\":\"%s\",\"quality\":%d,\"fps\":%d,\"packets\":%d,\"hmirror\":%d,\"vflip\":%d",
+                     g_board ? g_board->name : "", g_sensor, fs_name(g_fs), g_q, g_fps, g_packets, g_look.hmirror, g_look.vflip);
     // Only what this module can do: the Pi does the rest itself.
     if (g_module.look) n += snprintf(out + n, sizeof out - n, ",\"night\":%d,\"night_on\":%s,\"brightness\":%d,\"contrast\":%d,\"saturation\":%d",
                                      g_night_mode, g_night.on ? "true" : "false", g_look.brightness, g_look.contrast, g_look.saturation);
@@ -750,7 +838,11 @@ static void http_start(void)
 static void on_wifi(void *, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && (id == WIFI_EVENT_STA_START || id == WIFI_EVENT_STA_DISCONNECTED)) {
-        if (id == WIFI_EVENT_STA_DISCONNECTED) printf("WIFI_DOWN\n");
+        if (id == WIFI_EVENT_STA_DISCONNECTED) {
+            c_wifi_down++;
+            g_wifi_reason = ((wifi_event_sta_disconnected_t *)data)->reason;
+            printf("WIFI_DOWN %d\n", g_wifi_reason);
+        }
         esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
