@@ -362,6 +362,8 @@ def _download(link, oid, size, feed):
                     h.update(d)
                     off += len(d)
                     misses = 0
+                    if off % 16384 < len(d):
+                        log('downloaded', off, 'of', size)
                     continue
                 misses += 1
             if misses > 15:
@@ -398,6 +400,8 @@ def _unpack(feed):
                 out.write(d)
                 h.update(d)
                 left -= len(d)
+                if feed:                     # SPIFFS writes can stall for seconds; the watchdog is 8 s
+                    feed()
             out.close()
             if feed:
                 feed()
@@ -420,6 +424,8 @@ def take(link, oid, size, feed=None):
         log('could not take it:', e)
         _rm(DL)
         return
+    if feed:
+        feed()
     s['prev'], s['id'], s['files'], s['last'] = s['id'], oid, names, 'installing'
     _save(s)
     _finish_swap(names)

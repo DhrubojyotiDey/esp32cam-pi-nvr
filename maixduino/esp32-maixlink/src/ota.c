@@ -99,20 +99,64 @@ static void save_result(const char *slot, const char *res, const char *prev)
     nvs_close(h);
 }
 
+/* The trial's own record: the slot on trial and how often it has started. */
+static void trial_set(const char *slot, uint8_t boots)
+{
+    nvs_handle_t h;
+    if (nvs_open("update", NVS_READWRITE, &h) != ESP_OK) return;
+    if (slot) { nvs_set_str(h, "tslot", slot); nvs_set_u8(h, "tboots", boots); }
+    else { nvs_erase_key(h, "tslot"); nvs_erase_key(h, "tboots"); }
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static void go_back(const char *why)
+{
+    const esp_partition_t *other = esp_ota_get_next_update_partition(NULL);
+    printf("UPDATE %s, going back to the old version\n", why);
+    trial_set(NULL, 0);
+    trial = false;
+    if (other && esp_ota_set_boot_partition(other) == ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(200));
+        esp_restart();
+    }
+    printf("UPDATE nothing to go back to, keeping this version\n");
+}
+
 /* ---- called by the firmware ---- */
 void ota_begin(const ota_cfg_t *c)
 {
     cfg = *c;
     const esp_partition_t *run = esp_ota_get_running_partition();
     esp_ota_img_states_t st;
-    trial = esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY;
-    char slot[17] = ""; size_t n = sizeof slot;
+    char slot[17] = "", tslot[17] = ""; size_t n = sizeof slot;
+    uint8_t tboots = 0;
     nvs_handle_t h;
     if (nvs_open("update", NVS_READONLY, &h) == ESP_OK) {
         if (nvs_get_str(h, "slot", slot, &n) != ESP_OK) slot[0] = 0;
         n = sizeof last;     if (nvs_get_str(h, "last", last, &n) != ESP_OK) strlcpy(last, "none", sizeof last);
         n = sizeof previous; if (nvs_get_str(h, "previous", previous, &n) != ESP_OK) previous[0] = 0;
+        n = sizeof tslot;    if (nvs_get_str(h, "tslot", tslot, &n) != ESP_OK) tslot[0] = 0;
+        nvs_get_u8(h, "tboots", &tboots);
         nvs_close(h);
+    }
+    if (esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY) {
+        /* First start of a new version. It got this far, so the bootloader need not watch it any more:
+         * a restart by the K210 must not count as a failure. The trial goes on in our own record. */
+        esp_ota_mark_app_valid_cancel_rollback();
+        trial_set(run->label, 1);
+        trial = true;
+    } else if (tslot[0] && !strcmp(tslot, run->label)) {
+        trial = true;
+        if (++tboots > OTA_TRIAL_BOOTS) {
+            printf("FIRMWARE %s for %s, running from %s, started %u times without proof\n", cfg.version, cfg.board,
+                   run->label, tboots - 1);
+            go_back("too many starts on trial");
+        } else {
+            trial_set(run->label, tboots);
+        }
+    } else if (tslot[0]) {
+        trial_set(NULL, 0);
     }
     if (slot[0] && !trial) {                              /* an update was waiting for its result */
         strlcpy(last, strcmp(slot, run->label) ? "rolled_back" : "ok", sizeof last);
@@ -126,16 +170,13 @@ void ota_poll(void)
 {
     if (!trial || busy) return;
     if (pi_seen && cfg.healthy()) {
-        if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) return;
+        trial_set(NULL, 0);
         trial = false;
         strlcpy(last, "ok", sizeof last);
         save_result(NULL, "ok", NULL);
         printf("UPDATE version %s works, keeping it\n", cfg.version);
     } else if (esp_timer_get_time() / 1000 > OTA_TRIAL_MS) {
-        printf("UPDATE %s, going back to the old version\n",
-               pi_seen ? "no pictures or the K210 did not take the camera program" : "the Pi did not reach this board");
-        esp_ota_mark_app_invalid_rollback_and_reboot();   /* returns only when there is nothing to go back to */
-        trial = false;
+        go_back(pi_seen ? "no pictures or the K210 did not take the camera program" : "the Pi did not reach this board");
     }
 }
 

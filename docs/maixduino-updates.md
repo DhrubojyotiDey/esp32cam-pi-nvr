@@ -33,3 +33,7 @@ Way back: `esptool ... write_flash 0 esp32_before_0000.bin 0xF000 esp32_before_F
 
 ## Building
 `idf.py build` with ESP-IDF 5.2.1 (as used for the cloud build: `IDF_COMPONENT_MANAGER=0 idf.py -DEXTRA_COMPONENT_DIRS=$PWD/src build`), or `pio run -e maixlink`. Raise `FW_VERSION` in `src/main.c` with every change. Tests: `python3 maixduino/test_appupdate.py`, `python3 pi/test_hub_address.py` (K210 side against a simulated ESP32) and `python3 pi/test_fw_update.py`.
+
+## First wireless update, 2026-12-27
+maixlink-3 reached the board and started on trial (22:45 IST). Then the K210 restarted while taking the camera program (no "installed" line; probably its 8 s watchdog during the file writes). Its restart pulses the ESP32's EN, and the bootloader counted that as a failed trial and went back to maixlink-2, as designed.
+Fixed in maixlink-4: the ESP32 keeps its trial across up to 8 starts (its own record in NVS), so a K210 restart is no longer a failure. `appupdate.py` now feeds the watchdog while writing files and logs the download progress. Because `appupdate.py` changes only by USB, copy it to the board once before the next wireless update.

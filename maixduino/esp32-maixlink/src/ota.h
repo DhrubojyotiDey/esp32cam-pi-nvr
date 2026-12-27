@@ -11,14 +11,20 @@
  *
  * The new version goes into the unused app slot and starts on trial. It is kept once ota_cfg.healthy()
  * is true (pictures reach the Pi and the K210 runs the camera program this firmware carries) and the
- * Pi has asked for /update again. After a crash, a power cut or OTA_TRIAL_MS without that, the
- * bootloader goes back to the old version (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE).
+ * Pi has asked for /update again. A crash before the first start completes is caught by the bootloader
+ * (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE); after that this file counts starts (NVS "tslot"/"tboots") and
+ * goes back itself after OTA_TRIAL_BOOTS starts or OTA_TRIAL_MS in one run without proof.
  */
 #pragma once
 #include <stdbool.h>
 #include "esp_http_server.h"
 
 #define OTA_TRIAL_MS (5 * 60 * 1000)
+/* The K210 restarts this chip on every start of its own (EN pulse), and does so while it installs the camera
+ * program carried in a new firmware. So a restart during the trial is not a failure by itself: the trial
+ * survives up to OTA_TRIAL_BOOTS starts and goes back only after that or after OTA_TRIAL_MS in one run.
+ * (Before maixlink-4 the bootloader went back on the first restart, seen 2026-12-27.) */
+#define OTA_TRIAL_BOOTS 8
 /* Put this in the firmware once. The Pi reads it from the .bin file to know the board type and version. */
 #define OTA_FILE_TAG(board, version) "ESPCAM-FIRMWARE|" board "|" version "|END"
 
