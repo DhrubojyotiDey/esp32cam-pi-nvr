@@ -7,6 +7,9 @@ import numpy as np
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "../../tools"))
+from map_broken_jpeg import Jpeg  # noqa: E402
+
 random.seed(1)
 rng = np.random.default_rng(1)
 WHOLE, DAMAGED, UNKNOWN = "012"
@@ -75,6 +78,24 @@ def two_in_one(p, others=[]):
     return p[:a * 1024] + q[b * 1024:]
 
 
+def finer_from(part, noise=10):
+    """A picture that changes to a finer compression at this part of its height while the header stays as it was, as
+    the OV3660 made them (2026-12-27)."""
+    img = scene(1024, 768, noise)
+    a, b = (Jpeg(jpeg(img, quality=q, subsampling=1)) for q in (60, 82))
+    m, bits, n = int(a.mcus * part), 0, 0
+    for j, first, last in ((a, 0, m), (b, m, a.mcus)):
+        at = [0]
+        for _ in range(last):
+            at.append(j.mcu(at[-1]))
+        k = at[last] - at[first]
+        bits = bits << k | (j.bits >> 8 * len(j.data) - at[last]) & (1 << k) - 1
+        n += k
+    fill = -n % 8
+    data = (bits << fill | (1 << fill) - 1).to_bytes((n + fill) // 8, "big").replace(b"\xff", b"\xff\0")
+    return a.d[:a.start] + data + b"\xff\xd9"
+
+
 def main():
     with tempfile.TemporaryDirectory() as d:
         exe, safe = os.path.join(d, "check"), os.path.join(d, "check_safe")
@@ -121,10 +142,17 @@ def main():
         for i in joined:
             a, b = random.choice(base), random.choice(base)
             shots[i] = a[:random.randrange(16, 34) * 1024] + b[random.randrange(1, 9) * 1024:]
+        finer = {random.randrange(2, 1000): finer_from(p) for p in [.05, .1, .2, .3, .4, .5, .6, .65] * 3}
+        print("changed to finer compression half-way: size", *sorted({f"{len(f) / 36e3:.1f}" for f in finer.values()}), "times the usual;",
+              run(safe, finer.values()).count(WHOLE), f"of {len(finer)} look whole")
+        for i, f in finer.items():
+            shots[i] = f
+        joined |= finer.keys()
         shots += [jpeg(scene(1024, 768, 25), quality=80, subsampling=1)] * 50
+        joined.add(1000)                        # the first after the change of the scene: held back until the next confirms it
         r, checked = run(safe, shots, "filter").split()
         held = {i for i, c in enumerate(r) if c == "1"}
-        print(f"stream: {len(held & joined)} of {len(joined)} joined pictures held back, {len(held - joined)} good ones, "
+        print(f"stream: {len(held & joined)} of {len(joined)} damaged pictures held back, {len(held - joined)} good ones, "
               f"{checked} of {len(shots)} checked")
         assert len(held & joined) >= .95 * len(joined) and not held - joined
         r = run(safe, [flip(b)[:20000] + b"\xff\xd9" for b in shots[:100]], "filter").split()[0]

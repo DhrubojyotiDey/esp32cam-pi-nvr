@@ -199,20 +199,23 @@ struct JpegCheck {
   }
 };
 
-// Decides for each picture whether it may be sent. A full check of every picture would take a good part of a processor,
-// so it is made when the size differs by more than an eighth from the usual one, as with two pictures in one, and
-// for every 30th picture anyway.
+// Decides for each picture whether it may be sent. Going through every picture would take a good part of a processor, so
+// that happens when the size differs by more than an eighth from the usual one, and for every 30th picture anyway.
+// The OV3660 sometimes changes to a finer compression in the middle of a picture (seen on 2026-12-27: half as large again,
+// with wrong colours from there on). Such a picture can be whole for the check above. So one that is suddenly larger by
+// more than a quarter is held back as well, unless the next one is just as large: then the view has changed.
 struct PictureFilter {
   static constexpr int EVERY = 30, GIVE_UP = 12;
   JpegCheck jpeg;
   uint32_t usual = 0;                           // size of the good pictures lately, in bytes
-  uint32_t checked = 0, bad = 0;
+  uint32_t checked = 0, bad = 0;                // bad: held back
   int since = 0, row = 0;
+  bool larger = false;                          // the last one was held back because of its size
   bool off = false;                             // this camera's pictures can't be judged this way
 
   bool good(const uint8_t *d, size_t n) {
     if (off) return true;
-    if (usual && n < usual + usual / 8 && n > usual - usual / 8 && ++since < EVERY) return true;
+    if (usual && n < usual + usual / 8 && n > usual - usual / 8 && ++since < EVERY) { larger = false; return true; }
     since = 0;
     checked++;
     if (jpeg.check(d, n) == JPEG_DAMAGED) {
@@ -221,6 +224,11 @@ struct PictureFilter {
       return false;
     }
     row = 0;
+    if (usual && n > usual + usual / 4) {
+      larger = !larger;
+      if (larger) { bad++; return false; }
+      usual = n;                                // twice in a row: the view has changed
+    } else larger = false;
     usual = usual ? (usual * 3 + n) / 4 : n;
     return true;
   }
