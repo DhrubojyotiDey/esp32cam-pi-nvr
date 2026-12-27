@@ -53,7 +53,7 @@ extern "C" {                              // these two lack it
 #else
 #define FW_BOARD   "esp32s3cam-n16r8"   // wireless updates are accepted only for the same board type
 #endif
-#define FW_VERSION "s3-2.3"
+#define FW_VERSION "s3-2.4"
 #ifndef BUILD_DETECT
 #define BUILD_DETECT 1                   // 0 = without face and person detection, for boards with little memory
 #endif
@@ -69,9 +69,11 @@ static framesize_t g_fs = FRAMESIZE_XGA;   // 1024x768: 27 fps on the Pi (2026-1
 static int g_q = 12;
 static int g_xclk_mhz = 20;
 // OV3660 only: its clock in MHz, and the length of a line in steps of that clock. The driver's 50 and 2300 damage about
-// 2 % of the pictures: the chip's compressor loses step. At 40 none of 1217 was damaged (2026-12-27). The shorter line
-// keeps the time per line, and with it pictures per second, exposure and flicker. Not saved; see sensor_clock.
-static int g_clock = 40, g_line = 1840;
+// 2 % of the pictures: the chip's compressor loses step. At 45 it was 2 of 2776, at 40 none (2026-12-27). A line needs at
+// least 1024 points x 2 bytes = 2048 steps, or the compressor falls behind and every second picture is missing (seen
+// at 1840). Not saved; see sensor_clock.
+static int g_clock = 45, g_line = 2150;
+static int g_out = 10;                       // OV3660: twice its clock divided by this is the clock its data comes with
 static int g_fb = 3;
 static int g_det = BUILD_DETECT ? 2 : 0;     // 0 off, 1 face, 2 person
 static int g_every = 3;   // run detection on every Nth new frame
@@ -239,7 +241,7 @@ static void sensor_clock(void)
     sensor_t *s = esp_camera_sensor_get();
     if (!s || s->id.PID != OV3660_PID || !s->set_pll || !s->set_reg) return;
     // clock = crystal * multiplier / 12 with these dividers, which are the driver's own
-    s->set_pll(s, 0, cam_limit(g_clock * 12 / g_xclk_mhz, 12, 30), 1, 0, 3, 0, 1, 10);
+    s->set_pll(s, 0, cam_limit(g_clock * 12 / g_xclk_mhz, 12, 30), 1, 0, 3, 0, 1, g_out);
     if (!s->status.binning) return;              // above 1024x768 all columns are read: that needs the driver's line
     s->set_reg(s, 0x380C, 0xFF, g_line >> 8);
     s->set_reg(s, 0x380D, 0xFF, g_line & 0xFF);
@@ -815,7 +817,7 @@ static esp_err_t status_handler(httpd_req_t *req)
         "\"fps_camera\":%.1f,\"fps_sent\":%.1f,\"jpeg_kb\":%.1f,\"night\":%s,\"gain\":%d,\"light\":%d,\"free_heap\":%u,\"uptime_s\":%lld,"
         "\"wifi\":\"%s\",\"channel\":%u,\"wifi_down\":%lu,\"wifi_reason\":%d,\"send_kBps\":%.0f,\"send_wait\":%.0f,\"packets\":%d,\"video\":%d,"
         "\"reset_reason\":%d,\"restart_why\":\"%s\",\"starts\":%lu,\"last_starts\":\"%s\",\"min_heap\":%u,\"max_block\":%u,"
-        "\"size\":\"%s\",\"w\":%u,\"h\":%u,\"q\":%d,\"xclk\":%d,\"clock\":%d,\"line\":%d,\"fb\":%d,\"cap_fps\":%.2f,\"sent_fps\":%.2f,"
+        "\"size\":\"%s\",\"w\":%u,\"h\":%u,\"q\":%d,\"xclk\":%d,\"clock\":%d,\"line\":%d,\"out\":%d,\"fb\":%d,\"cap_fps\":%.2f,\"sent_fps\":%.2f,"
         "\"frames\":%lu,\"sent\":%lu,\"cap_fail\":%lu,\"bytes\":%lu,\"clients\":%d,"
         "\"bad\":%lu,\"bad_size\":%lu,\"filter\":%d,\"gave_up\":%lu,\"checked\":%lu,\"check_ms\":%.1f,\"vsync\":%lu,\"pieces\":%lu,"
         "\"det\":%d,\"every\":%d,\"dscale\":%d,\"bgr\":%d,\"det_runs\":%lu,\"det_hits\":%lu,\"det_err\":%lu,"
@@ -830,7 +832,7 @@ static esp_err_t status_handler(httpd_req_t *req)
         (int)esp_reset_reason(), g_restart_why, (unsigned long)g_starts, g_last_starts,
         (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
-        fs_name(g_fs), w, h, g_q, g_xclk_mhz, g_clock, g_line, g_fb, fc, fsent, (unsigned long)c_cap, (unsigned long)c_sent,
+        fs_name(g_fs), w, h, g_q, g_xclk_mhz, g_clock, g_line, g_out, g_fb, fc, fsent, (unsigned long)c_cap, (unsigned long)c_sent,
         (unsigned long)c_cap_fail, (unsigned long)c_last_bytes, g_clients, (unsigned long)(g_filter ? g_filter->bad : 0),
         (unsigned long)(g_filter ? g_filter->large : 0),
         g_filter && !g_filter->off, (unsigned long)(g_filter ? g_filter->gave_up : 0),
@@ -852,7 +854,7 @@ static esp_err_t status_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
-// /set?size=VGA&q=12&xclk=20&fb=3&clock=40&line=1840   restarts the camera; clock and line are for the OV3660, not saved
+// /set?size=VGA&q=12&xclk=20&fb=3&clock=45&line=2150&out=10   restarts the camera; clock, line and out are for the OV3660, not saved
 // /set?det=0|1|2&every=3&dscale=2&bgr=0&score=70
 // /set?try_watchdog=1&save=0   stops the main loop for 5 minutes. The watchdog must reset the board after about 2.5.
 // /set?sat=&con=&bri=&sharp=&denoise=&awb=&awb_gain=&wbmode=&aec=&aec2=&ae_level=&aec_value=&agc=&agc_gain=
@@ -878,6 +880,7 @@ static esp_err_t set_handler(httpd_req_t *req)
     if (httpd_query_key_value(q, "fb", v, sizeof v) == ESP_OK) { g_fb = atoi(v); restart = true; }
     restart |= query_int(q, "clock", 20, 50, &g_clock);
     restart |= query_int(q, "line", 1600, 2600, &g_line);
+    restart |= query_int(q, "out", 4, 20, &g_out);
     if (httpd_query_key_value(q, "det", v, sizeof v) == ESP_OK) { g_det = atoi(v); c_det_runs = c_det_hits = 0; }
     if (httpd_query_key_value(q, "every", v, sizeof v) == ESP_OK) g_every = atoi(v);
     if (httpd_query_key_value(q, "dscale", v, sizeof v) == ESP_OK) g_dscale = atoi(v);
