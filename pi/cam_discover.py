@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Find every ESP32-CAM on the LAN and give each its own recorder service automatically.
-
-Run by a systemd timer (as root). For each camera answering http://<ip>/info that has no
-/etc/esp32cam-nvr.d/<id>.env yet, it writes one (own storage folder + own live-view port),
-and enables esp32cam-nvr@<id>.service. Nothing to configure when a new board is flashed.
-"""
-import concurrent.futures, ipaddress, json, os, pwd, re, socket, subprocess, sys, urllib.request
+"""Discover ESP32-CAMs, submit first-seen cameras for Pi approval, and provision trusted workers."""
+import concurrent.futures
+import ipaddress
+import json
+import os
+import pwd
+import re
+import socket
+import subprocess
+import sys
+import urllib.request
 from pathlib import Path
 
 CONF_DIR = Path(os.environ.get("CONF_DIR", "/etc/esp32cam-nvr.d"))
@@ -14,62 +18,66 @@ STORAGE_ROOT = os.environ.get("STORAGE_ROOT", "/storage/cam")
 RUN_USER = os.environ.get("RUN_USER", "pi")
 FIRST_PORT = int(os.environ.get("FIRST_PORT", "8082"))
 INFO_PORT = int(os.environ.get("INFO_PORT", "80"))
+HUB = os.environ.get("HUB_URL", "http://127.0.0.1:8080")
 DRY = os.environ.get("DRY_RUN") == "1"
-SKIP_KEYS = ("CAM_URL", "STORAGE_DIR", "STREAM_PORT", "CAM_ID")
-
+SKIP_KEYS = ("CAM_URL", "STORAGE_DIR", "STREAM_PORT", "CAM_ID", "PUSH_MODE")
 
 def local_net():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.connect(("10.255.255.255", 1)); ip = s.getsockname()[0]
-    finally:
-        s.close()
-    return ipaddress.ip_network(ip + "/24", strict=False)
-
+ s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+ try:s.connect(("10.255.255.255",1));ip=s.getsockname()[0]
+ finally:s.close()
+ return ipaddress.ip_network(ip+"/24",strict=False)
 
 def probe(ip):
-    try:
-        with urllib.request.urlopen(f"http://{ip}:{INFO_PORT}/info", timeout=1.0) as r:
-            d = json.loads(r.read(400).decode(errors="replace"))
-        if d.get("type") == "esp32cam" and re.fullmatch(r"[a-z0-9-]{3,40}", d.get("id", "")):
-            return d
-    except Exception:
-        pass
-    return None
+ try:
+  with urllib.request.urlopen("http://%s:%d/info"%(ip,INFO_PORT),timeout=1) as r:d=json.loads(r.read(400).decode(errors="replace"))
+  if d.get("type")=="esp32cam" and re.fullmatch(r"[a-z0-9-]{3,40}",d.get("id","")):
+   d["ip"]=d.get("ip",ip);return d
+ except Exception:pass
+ return None
 
+def post_json(url,obj,method="POST"):
+ req=urllib.request.Request(url,data=json.dumps(obj).encode(),headers={"Content-Type":"application/json"},method=method)
+ with urllib.request.urlopen(req,timeout=2) as r:return json.loads(r.read(4096).decode())
+
+def request_status(camera,ip):
+ try:
+  post_json(HUB+"/api/v1/pair-requests",{"camera":camera,"ip":ip,"type":"esp32cam"})
+  req=urllib.request.Request(HUB+"/api/v1/pair-requests")
+  with urllib.request.urlopen(req,timeout=2) as r:rows=json.loads(r.read(65536).decode())
+  return next((x.get("status") for x in rows if x.get("camera")==camera),"pending")
+ except Exception as e:
+  print("hub approval check unavailable for %s: %s"%(camera,e))
+  return "pending"
 
 def main():
-    hosts = os.environ.get("SCAN_HOSTS")
-    hosts = hosts.split(",") if hosts else [str(h) for h in local_net().hosts()]
-    with concurrent.futures.ThreadPoolExecutor(48) as ex:
-        found = [d for d in ex.map(probe, hosts) if d]
-    CONF_DIR.mkdir(parents=True, exist_ok=True)
-    used = set()
-    for f in CONF_DIR.glob("*.env"):
-        m = re.search(r"^STREAM_PORT=(\d+)", f.read_text(), re.M)
-        if m: used.add(int(m.group(1)))
-    base = ""
-    if BASE_ENV.exists():
-        base = "".join(l for l in BASE_ENV.read_text().splitlines(True) if not l.split("=")[0].strip() in SKIP_KEYS)
-    for d in found:
-        cid = d["id"]; conf = CONF_DIR / f"{cid}.env"
-        if conf.exists():
-            continue
-        port = next(p for p in range(FIRST_PORT, FIRST_PORT + 200) if p not in used); used.add(port)
-        storage = f"{STORAGE_ROOT}/{cid}"
-        text = (f"# auto-created for camera {cid}\nCAM_ID={cid}\nCAM_URL=http://{cid}.local:81/stream\n"
-                f"STORAGE_DIR={storage}\nSTREAM_PORT={port}\n" + base)
-        print(f"new camera {cid} at {d.get('ip')}: live view port {port}, storage {storage}")
-        if DRY:
-            continue
-        conf.write_text(text); os.chmod(conf, 0o644)
-        os.makedirs(storage, exist_ok=True)
-        u = pwd.getpwnam(RUN_USER); os.chown(storage, u.pw_uid, u.pw_gid)
-        if not os.environ.get("NO_SYSTEMD"):
-            subprocess.run(["systemctl", "enable", "--now", f"esp32cam-nvr@{cid}.service"], check=False)
-    if not found:
-        print("no cameras answered")
+ hosts=os.environ.get("SCAN_HOSTS")
+ hosts=hosts.split(",") if hosts else [str(h) for h in local_net().hosts()]
+ with concurrent.futures.ThreadPoolExecutor(48) as pool: found=[d for d in pool.map(probe,hosts) if d]
+ CONF_DIR.mkdir(parents=True,exist_ok=True)
+ used=set()
+ for f in CONF_DIR.glob("*.env"):
+  m=re.search(r"^STREAM_PORT=(\d+)",f.read_text(errors="ignore"),re.M)
+  if m:used.add(int(m.group(1)))
+ base="".join(line for line in BASE_ENV.read_text().splitlines(True) if line.split("=")[0].strip() not in SKIP_KEYS) if BASE_ENV.exists() else ""
+ created=0
+ for d in found:
+  cid=d["id"];conf=CONF_DIR/(cid+".env")
+  if conf.exists():continue
+  state="pending" if DRY else request_status(cid,d["ip"])
+  # A previously trusted ID may be provisioned again if its worker config is absent.
+  if state not in ("approved","trusted"): 
+   print("%s at %s requires approval (status=%s)"%(cid,d["ip"],state))
+   continue
+  port=next(p for p in range(FIRST_PORT,FIRST_PORT+200) if p not in used);used.add(port)
+  storage="%s/%s"%(STORAGE_ROOT,cid)
+  text=("# approved camera %s\nCAM_ID=%s\nCAM_URL=http://%s:81/stream\nSTORAGE_DIR=%s\nSTREAM_PORT=%d\n%s"%(cid,cid,d["ip"],storage,port,base))
+  print("approved camera %s at %s; private worker port %d"%(cid,d["ip"],port))
+  if DRY:continue
+  conf.write_text(text);os.chmod(conf,0o644)
+  os.makedirs(storage,exist_ok=True);u=pwd.getpwnam(RUN_USER);os.chown(storage,u.pw_uid,u.pw_gid)
+  if not os.environ.get("NO_SYSTEMD"):subprocess.run(["systemctl","enable","--now","esp32cam-nvr@%s.service"%cid],check=False)
+  created+=1
+ print("discovered %d ESP32-CAM(s); provisioned %d after approval"%(len(found),created) if found else "no cameras answered")
 
-
-if __name__ == "__main__":
-    sys.exit(main())
+if __name__=="__main__":sys.exit(main())

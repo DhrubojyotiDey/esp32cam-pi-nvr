@@ -21,6 +21,13 @@ _CAMS_CACHE = {"mtime": None, "data": {}}
 DB_LOCK, SCHED_LOCK = threading.Lock(), threading.Lock()
 LAST_CAMERA, LAST_SERVED, TOKENS = "", {}, {}
 K210_LAST_SEEN = 0.0
+# Doorbell person alerts (doorbell.py next to this file). Optional: if the module
+# is missing or broken the hub still serves video, it just has no alerts.
+try:
+ from doorbell import Doorbell
+ DOORBELL = Doorbell()
+except Exception as _e:  # noqa: BLE001
+ print("doorbell disabled:", _e, flush=True); DOORBELL = None
 
 DEFAULTS = {
  "esp32":{"enabled":False,"confidence":0.45,"classes":[],"overlay":True},
@@ -255,6 +262,45 @@ def choose_camera():
   except ValueError:i=0
   LAST_CAMERA=cands[i][0];return cands[i]
 
+def ingest_frame(cid,h,raw):
+ """One MaixDuino frame -> doorbell + camera worker. h: header-like mapping (.get).
+ Returns (http code, reply body). Shared by /local-frame and /local-stream."""
+ global K210_LAST_SEEN
+ k210_enabled=bool(settings(cid)["engines"]["k210"].get("enabled",False))
+ frame_id=str(h.get("X-Frame-Id",""))
+ k210_frame_id=str(h.get("X-K210-Frame-Id",""))
+ if k210_enabled and (not frame_id or frame_id!=k210_frame_id):
+  return 409,{"error":"fresh K210 inference required for each MaixDuino frame"}
+ try:infer=max(0,float(h.get("X-K210-Inference-Ms","0")))
+ except ValueError:infer=0
+ ctype=str(h.get("Content-Type","image/jpeg")).split(";",1)[0].strip().lower()
+ hdr={"Content-Type":ctype,"X-Source":"k210" if k210_enabled else "maix",
+      "X-Image-Width":str(h.get("X-Image-Width","320")),
+      "X-Image-Height":str(h.get("X-Image-Height","240")),
+      "X-Frame-Id":frame_id,"X-K210-Frame-Id":k210_frame_id,
+      "X-K210-Enabled":"1" if k210_enabled else "0",
+      "X-K210-Inference-Ms":str(infer),
+      "X-Detections":str(h.get("X-Detections","[]"))}
+ # X-K210-Ran: 1 = YOLO ran on this very frame; 0 = the board re-sent the previous
+ # frame's boxes for display only. Older boards send no header: every frame counts.
+ ran=str(h.get("X-K210-Ran","1")).strip()!="0"
+ hdr["X-K210-Ran"]="1" if ran else "0"
+ if ran and DOORBELL:DOORBELL.observe(cid,hdr["X-Detections"],raw,ctype)
+ req=urllib.request.Request(worker_url(cid,"/frame.jpg"),data=raw,headers=hdr,method="POST")
+ try:
+  with urllib.request.urlopen(req,timeout=2) as r:out=r.read(2048)
+ except urllib.error.HTTPError as e:return e.code,e.read(2048)
+ if k210_enabled and ran:
+  K210_LAST_SEEN=time.time();add_metric(cid,"k210",None,infer,None,0)
+ return 200,out
+
+# /api/v1/local-stream: one long-lived POST from the MaixDuino carrying every frame,
+# like the ESP32-CAM's single MJPEG connection. A new TCP connection per frame cost
+# the board ~130 ms (measured 2026-12-19); one open connection costs ~14 ms/frame.
+# Body: repeated  b"MXF1" + uint32 BE meta_len + uint32 BE jpeg_len + meta JSON + JPEG.
+# meta keys are the same names as the /local-frame headers (X-Frame-Id, X-Detections ...).
+STREAM_MAGIC=b"MXF1"
+
 class Handler(BaseHTTPRequestHandler):
  protocol_version="HTTP/1.0"
  def log_message(self,*a):pass
@@ -310,6 +356,17 @@ class Handler(BaseHTTPRequestHandler):
     self.send_response(200);self.send_header("Content-Type","image/jpeg");self.send_header("Content-Length",str(len(jpg)));self.send_header("Cache-Control","no-store");self.send_header("X-Camera-Id",cid);self.send_header("X-Frame-Token",token);self.send_header("X-Image-Width","320");self.send_header("X-Image-Height","240");self.send_header("X-Queue-Wait-Ms",str(int(wait)));self.end_headers();self.wfile.write(jpg)
    except Exception:self.reply(204,b"","application/octet-stream")
    return
+  if p=="/api/v1/doorbell/alerts":
+   if not DOORBELL:return self.reply(503,{"error":"doorbell module not loaded"})
+   try:since=int(urllib.parse.parse_qs(u.query).get("since",["0"])[0])
+   except ValueError:since=0
+   return self.reply(200,{"alerts":DOORBELL.recent(since),"status":DOORBELL.status()})
+  if p.startswith("/api/v1/doorbell/photo/"):
+   parts=p.split("/")
+   if not DOORBELL or len(parts)!=7:return self.reply(404,{"error":"not found"})
+   f=DOORBELL.photo_path(urllib.parse.unquote(parts[5]),urllib.parse.unquote(parts[6]))
+   if not f:return self.reply(404,{"error":"photo not found"})
+   return self.reply(200,f.read_bytes(),"image/jpeg")
   if p.startswith("/cameras/"):return self.proxy(p,u.query)
   return self.reply(404,{"error":"not found"})
  def do_POST(self):
@@ -319,11 +376,18 @@ class Handler(BaseHTTPRequestHandler):
    if p=="/api/v1/pair-requests":
     m=self.obj(8192);cid=str(m.get("camera",m.get("id",""))).lower();ip=str(m.get("ip",""))
     if not ID_RE.fullmatch(cid) or not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}",ip):return self.reply(400,{"error":"invalid camera id or IPv4 address"})
-    now=time.time();state="trusted" if cid in workers() else "pending";c=db()
+    now=time.time();c=db()
     old=c.execute("SELECT status FROM pair_requests WHERE camera=?",(cid,)).fetchone()
-    if old and old[0]=="rejected":state="rejected"
-    c.execute("INSERT INTO pair_requests(camera,ip,status,requested,updated,detail) VALUES(?,?,?,?,?,?) ON CONFLICT(camera) DO UPDATE SET ip=excluded.ip,status=CASE WHEN pair_requests.status='rejected' THEN 'rejected' ELSE excluded.status END,updated=excluded.updated,detail=excluded.detail",(cid,ip,state,now,now,json.dumps(m)));c.commit();c.close()
-    return self.reply(202,{"camera":cid,"status":state})
+    # Repeated subnet scans must not erase a user's approval before discovery
+    # creates the worker config. Approval is trust for this stable camera ID.
+    if old and old[0] in ("approved","trusted","rejected"):
+     state=old[0]
+    else:
+     state="trusted" if cid in workers() else "pending"
+    c.execute("INSERT INTO pair_requests(camera,ip,status,requested,updated,detail) VALUES(?,?,?,?,?,?) ON CONFLICT(camera) DO UPDATE SET ip=excluded.ip,status=CASE WHEN pair_requests.status IN ('approved','trusted','rejected') THEN pair_requests.status ELSE excluded.status END,updated=excluded.updated,detail=excluded.detail",(cid,ip,state,now,now,json.dumps(m)))
+    final=c.execute("SELECT status FROM pair_requests WHERE camera=?",(cid,)).fetchone()[0]
+    c.commit();c.close()
+    return self.reply(202,{"camera":cid,"status":final})
    if p.startswith("/api/v1/pair-requests/"):
     cid=p.rsplit("/",1)[1];m=self.obj(4096);decision=m.get("status")
     if not ID_RE.fullmatch(cid) or decision not in ("approved","rejected"):return self.reply(400,{"error":"invalid camera or status"})
@@ -361,30 +425,13 @@ class Handler(BaseHTTPRequestHandler):
     try:request_json(worker_url(cid,"/detections"),"POST",payload,1)
     except Exception as e:return self.reply(502,{"error":"worker unavailable","detail":str(e)[:100]})
     add_metric(cid,engine,latency,infer,wait,skipped);return self.reply(200,{"ok":True,"camera":cid,"engine":engine,"accepted":len(items)})
+   if p=="/api/v1/local-stream":return self.local_stream()
    if p=="/api/v1/local-frame":
     cid=self.headers.get("X-Camera-Id","maixduino-gc0328")
     if cid not in workers():return self.reply(404,{"error":"local camera is not registered"})
-    k210_enabled=bool(settings(cid)["engines"]["k210"].get("enabled",False))
-    frame_id=self.headers.get("X-Frame-Id","")
-    k210_frame_id=self.headers.get("X-K210-Frame-Id","")
-    if k210_enabled and (not frame_id or frame_id!=k210_frame_id):
-     return self.reply(409,{"error":"fresh K210 inference required for each MaixDuino frame"})
-    try:infer=max(0,float(self.headers.get("X-K210-Inference-Ms","0")))
-    except ValueError:infer=0
     raw=self.body(200*1024)
-    ctype=self.headers.get("Content-Type","image/jpeg").split(";",1)[0].strip().lower()
-    hdr={"Content-Type":ctype,"X-Source":"k210" if k210_enabled else "maix",
-         "X-Image-Width":self.headers.get("X-Image-Width","320"),
-         "X-Image-Height":self.headers.get("X-Image-Height","240"),
-         "X-Frame-Id":frame_id,"X-K210-Frame-Id":k210_frame_id,
-         "X-K210-Enabled":"1" if k210_enabled else "0",
-         "X-K210-Inference-Ms":str(infer),
-         "X-Detections":self.headers.get("X-Detections","[]")}
-    req=urllib.request.Request(worker_url(cid,"/frame.jpg"),data=raw,headers=hdr,method="POST")
-    with urllib.request.urlopen(req,timeout=2) as r:out=r.read(2048)
-    if k210_enabled:
-     K210_LAST_SEEN=time.time();add_metric(cid,"k210",None,infer,None,0)
-    return self.reply(200,out)
+    code,out=ingest_frame(cid,self.headers,raw)
+    return self.reply(code,out)
    return self.reply(404,{"error":"not found"})
   except (ValueError,json.JSONDecodeError) as e:return self.reply(400,{"error":str(e)})
   except urllib.error.HTTPError as e:return self.reply(e.code,e.read(2048))
@@ -415,6 +462,47 @@ class Handler(BaseHTTPRequestHandler):
     return self.reply(200,{"ok":device.get("ok",False),"saved":True,"device":device,"settings":old})
    return self.reply(404,{"error":"not found"})
   except (ValueError,json.JSONDecodeError) as e:return self.reply(400,{"error":str(e)})
+ def local_stream(self):
+  cid=self.headers.get("X-Camera-Id","maixduino-gc0328")
+  if cid not in workers():return self.reply(404,{"error":"local camera is not registered"})
+  self.connection.settimeout(15)   # a board that vanishes must not hold a thread forever
+  n=ok=bad=resync=0;err=""
+  def readn(k):
+   b=b""
+   while len(b)<k:
+    c=self.rfile.read(k-len(b))
+    if not c:raise EOFError
+    b+=c
+   return b
+  try:
+   while True:
+    head=readn(12)
+    if head[:4]!=STREAM_MAGIC:
+     # The board's socket occasionally mis-reports a partial send and the stream loses
+     # its framing (seen 2026-12-19). Skip forward to the next frame marker instead of
+     # dropping the connection; give up after 256 KB of garbage.
+     resync+=1;skipped=0
+     while head[:4]!=STREAM_MAGIC:
+      head=head[1:]+readn(1);skipped+=1
+      if skipped>256*1024:raise ValueError("no frame marker in 256 KB")
+     head=head[:4]+readn(8) if len(head)<12 else head
+    ml=int.from_bytes(head[4:8],"big");jl=int.from_bytes(head[8:12],"big")
+    if ml>8192 or jl>200*1024:err="frame too large";break
+    mb=readn(ml);raw=readn(jl);n+=1
+    try:meta=json.loads(mb.decode()) if ml else {}
+    except ValueError:bad+=1;continue
+    if not isinstance(meta,dict):meta={}
+    if isinstance(meta.get("X-Detections"),list):meta["X-Detections"]=json.dumps(meta["X-Detections"])
+    try:
+     code,_=ingest_frame(cid,meta,raw)
+     if code==200:ok+=1
+     else:bad+=1
+    except Exception as e:  # noqa: BLE001 - keep the stream alive
+     bad+=1;err=str(e)[:120]
+  except (EOFError,OSError,ValueError) as e:err=err or type(e).__name__
+  print("local-stream %s closed: %d frames, %d ok, %d rejected, %d resyncs %s"%(cid,n,ok,bad,resync,err),flush=True)
+  try:self.reply(200,{"frames":n,"ok":ok,"rejected":bad,"resyncs":resync,"error":err})
+  except OSError:pass
  def proxy(self,p,query):
   b=p.split("/",3)
   if len(b)<3 or not ID_RE.fullmatch(b[2]):return self.reply(404,{"error":"camera not found"})
@@ -436,23 +524,26 @@ class Handler(BaseHTTPRequestHandler):
    self.end_headers()
    try:
     while True:
-     chunk=up.read(8192)
+     chunk=up.read1(4096)
      if not chunk:break
      self.wfile.write(chunk)
    except (BrokenPipeError,ConnectionResetError,OSError):pass
   up.close()
 
 def background():
- old=None
+ old=None;last=0
  while True:
   state=k210_online()
-  if state!=old:sync_all();old=state
+  # also every 30 s, so a restarted worker gets its AI settings back (2026-12-26: Pi NanoDet stayed off
+  # after a worker restart until the next settings save)
+  if state!=old or time.time()-last>30:sync_all();old=state;last=time.time()
   time.sleep(2)
 
 INDEX = r'''<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>Pi NVR</title>
 <style>
 :root{color-scheme:dark;--bg:#101419;--p:#192129;--l:#2b3945;--m:#aab8c2;--a:#86d6ff}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#e9f0f4;font:14px system-ui,Segoe UI,sans-serif}header{padding:16px 22px;background:#151c22;border-bottom:1px solid var(--l);position:sticky;top:0;z-index:2}h1{margin:0;font-size:20px}small,.muted{color:var(--m)}main{max-width:1440px;margin:auto;padding:18px}.notice{padding:12px;background:#302515;border:1px solid #765621;border-radius:9px;margin-bottom:14px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px}.card{border:1px solid var(--l);border-radius:12px;background:var(--p);overflow:hidden}.bar{padding:12px 14px;display:flex;justify-content:space-between;border-bottom:1px solid var(--l)}.bar h2{margin:0;font-size:16px}.live-wrap{position:relative}.live{width:100%;aspect-ratio:16/9;object-fit:contain;background:#050709;display:block}.no-signal{position:absolute;inset:0;display:grid;place-items:center;padding:20px;text-align:center;background:#050709;color:#ffae9e;font-weight:600}.body{padding:12px 14px}.status{color:#8de0a6}.bad{color:#ffae9e}.engines{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:10px 0}.engine{border:1px solid var(--l);border-radius:8px;padding:8px;font-size:12px}.engine label{display:flex;gap:5px;align-items:center}.engine small{display:block;margin:4px 0}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}button,select,input{background:#0f151a;color:#eef5fa;border:1px solid #43535f;border-radius:6px;padding:6px 8px}button{cursor:pointer}button:hover{border-color:var(--a)}details{margin-top:8px;border-top:1px solid var(--l);padding-top:8px}details summary{cursor:pointer;color:var(--a)}.video{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:8px 0}.video label{font-size:11px;color:var(--m)}.video input,.video select{width:100%}.pending{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px}.pair{padding:10px;border:1px solid #765621;border-radius:8px}.pill{border:1px solid var(--l);border-radius:99px;padding:2px 7px;color:var(--m)}@media(max-width:500px){main{padding:10px}.grid,.engines{grid-template-columns:1fr}}</style>
-<header><h1>ESP32-CAM + Pi 4 NVR</h1><small>192.168.0.196:8080 · Pi records the full-resolution stream</small><span id=hub style="float:right"></span></header><main><section id=pending></section><section id=cams class=grid>Loading cameras…</section></main>
+<style>#bell{max-width:1440px;margin:0 auto;padding:0 18px}#bell .notice{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:14px 0 0}#bell ul{list-style:none;margin:6px 0 0;padding:0;display:flex;gap:8px;flex-wrap:wrap}#bell li{border:1px solid var(--l);border-radius:8px;padding:4px;background:var(--p);font-size:12px;text-align:center}#bell li img{display:block;width:96px;height:72px;object-fit:cover;border-radius:5px}#toast{position:fixed;right:16px;bottom:16px;z-index:9;display:none;background:#3a1717;border:2px solid #ff7a6b;border-radius:12px;padding:10px;box-shadow:0 6px 30px #000a;max-width:340px;cursor:pointer}#toast b{font-size:17px;color:#ffd2cc}#toast img{display:block;width:320px;max-width:100%;margin-top:8px;border-radius:7px}</style>
+<header><h1>ESP32-CAM + Pi 4 NVR</h1><small>192.168.0.196:8080 · Pi records the full-resolution stream</small><span id=hub style="float:right"></span></header><div id=toast onclick="this.style.display='none'"></div><section id=bell></section><main><section id=pending></section><section id=cams class=grid>Loading cameras…</section></main>
 <script>
 const $=s=>document.querySelector(s), esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 async function api(url,method="GET",body){let r=await fetch(url,{method,headers:body?{"Content-Type":"application/json"}:{},body:body?JSON.stringify(body):undefined});let t=await r.text(),x={};try{x=JSON.parse(t)}catch{}if(!r.ok)throw Error(x.error||r.status);return x}
@@ -460,7 +551,7 @@ async function pending(){let a=await api("/api/v1/pair-requests"),p=a.filter(x=>
 async function decide(id,status){await api("/api/v1/pair-requests/"+encodeURIComponent(id),"POST",{status});await refresh()}
 function engine(cid,key,label,e){return '<div class=engine><label><input id="'+cid+"-"+key+'-enabled" type=checkbox '+(e.enabled?"checked":"")+'> <b>'+label+'</b></label><small>'+esc(e.model)+(e.fallback?" · automatic fallback":"")+'<br>'+e.rate_fps+' fps · '+(e.avg_latency_ms??"—")+' ms · age '+(e.last_result_age_s??"—")+' s</small><div class=row>conf <input id="'+cid+"-"+key+'-conf" type=number min=0 max=1 step=.05 value="'+(e.confidence??.45)+'" style="width:62px"> boxes <input id="'+cid+"-"+key+'-overlay" type=checkbox '+(e.overlay!==false?"checked":"")+'></div><input id="'+cid+"-"+key+'-classes" placeholder="all classes" value="'+esc((e.classes||[]).join(", "))+'" style="width:100%" title="Comma-separated class filter"></div>'}
 function video(c){let v=c.video||{},keys=[["brightness",-2,2],["contrast",-2,2],["sharpness",-2,2],["hmirror",0,1],["vflip",0,1]];return '<div class=video><label>Resolution<select data-v=framesize><option value="">device default</option>'+["QQVGA","QVGA","VGA","SVGA","XGA","SXGA","UXGA"].map(x=>'<option '+(v.framesize===x?"selected":"")+'>'+x+'</option>').join("")+'</select></label><label>JPEG quality<input data-v=quality type=number min=10 max=63 value="'+(v.quality??12)+'"></label><label>FPS<input data-v=fps type=number min=1 max=20 value="'+(v.fps??8)+'"></label>'+keys.map(x=>'<label>'+x[0]+'<input data-v='+x[0]+' type=number min='+x[1]+' max='+x[2]+' value="'+(v[x[0]]??0)+'"></label>').join("")+'</div>'}
-function card(c){let h=c.health||{},live=h.last_frame_age_s!=null&&h.last_frame_age_s<10,e=c.engines,b=c.board||{},bs=b.last_sync||null,btxt=!b.controllable?"no board control (set board_type + control_url in cameras.json)":(bs?(bs.ok?"board AI synced"+(bs.ai_enabled!=null?" · board reports "+(bs.ai_enabled?"on":"off"):""):"board sync FAILED: "+esc(String(bs.error||bs.http||"")) ):"board not contacted yet");return '<article class=card><div class=bar><h2>'+esc(c.id)+'</h2><span class="'+(live?"status":"bad")+'">'+(live?"LIVE":"NO SIGNAL")+(h.recording?" · REC":"")+'</span></div>'+(c.name&&c.name!==c.id?'<div class=muted style="padding:0 10px">'+esc(c.name)+(b.board_type?" · "+esc(b.board_type):"")+'</div>':"")+'<div class=live-wrap><img class=live src="'+c.path+'/live" loading=lazy><div class=no-signal style="display:'+(live?"none":"grid")+'">'+(c.push_mode?"MaixDuino has no recent camera frames. Check the GC0328 sensor and ribbon.":"Camera feed is unavailable.")+'</div></div><div class=body><div class=muted title="Rolling 10-second receive rate">'+Number(h.capture_fps??0).toFixed(1)+' FPS | '+Number(h.frames||0).toLocaleString()+' total frames | motion '+(h.motion?"yes":"no")+' | '+(c.push_mode?"MaixDuino":"ESP32-CAM")+'</div><div class="muted" title="State of the on-board AI toggle pushed to this board">'+btxt+'</div><div class=engines>'+engine(c.id,"esp32","ESP32 face",e.esp32)+engine(c.id,"k210","Label by K210",e.k210)+engine(c.id,"pi","Pi NanoDet (fallback)",e.pi)+'</div><div class=row><button onclick="saveAI(\''+c.id+'\')">Save AI settings</button><button onclick="enableK(\''+c.id+'\')">Label by K210</button><a href="'+c.path+'/snapshot.jpg" target=_blank>snapshot</a><a href="'+c.path+'/recordings" target=_blank>recordings</a></div><div class=muted>K210 fair share '+(e.k210.fair_share_fps_estimate??"—")+' fps · wait '+(e.k210.queue_wait_ms??"—")+' ms · estimated busy '+e.k210.busy_estimate_pct+'% · skipped '+e.k210.skipped_frames+'<br>Pi NanoDet '+(e.pi.available?"ready":"model unavailable")+' · fallback '+(e.pi.fallback?"active":"idle")+' · skipped '+e.pi.skipped_frames+'<br>ESP face '+(e.esp32.available?"ready":"unsupported on this classic ESP32-CAM")+'</div><details><summary>Camera settings</summary>'+video(c)+'<button onclick="saveVideo(\''+c.id+'\')">Apply and save settings</button><p class=muted>NanoDet: COCO80 · K210 YOLOv2: VOC20 · ESP model: face only</p></details></div></article>'}
+function card(c){let h=c.health||{},live=h.last_frame_age_s!=null&&h.last_frame_age_s<10,e=c.engines,b=c.board||{},bs=b.last_sync||null,btxt=!b.controllable?"no board control (set board_type + control_url in cameras.json)":(bs?(bs.ok?"board AI synced"+(bs.ai_enabled!=null?" · board reports "+(bs.ai_enabled?"on":"off"):""):"board sync FAILED: "+esc(String(bs.error||bs.http||"")) ):"board not contacted yet");return '<article class=card><div class=bar><h2>'+esc(c.id)+'</h2><span class="'+(live?"status":"bad")+'">'+(live?"LIVE":"NO SIGNAL")+(h.recording?" · REC":"")+'</span></div>'+(c.name&&c.name!==c.id?'<div class=muted style="padding:0 10px">'+esc(c.name)+(b.board_type?" · "+esc(b.board_type):"")+'</div>':"")+'<div class=live-wrap><img class=live src="'+c.path+'/live" loading=lazy onload="liveFrame(this)" onerror="retryLive(this)"><div class=no-signal style="display:'+(live?"none":"grid")+'">'+(c.push_mode?"MaixDuino has no recent camera frames. Check the GC0328 sensor and ribbon.":"Camera feed is unavailable.")+'</div></div><div class=body><div class=muted title="Rolling 10-second receive rate">'+Number(h.capture_fps??0).toFixed(1)+' FPS | '+Number(h.frames||0).toLocaleString()+' total frames | motion '+(h.motion?"yes":"no")+' | '+(c.push_mode?"MaixDuino":"ESP32-CAM")+'</div><div class="muted" title="State of the on-board AI toggle pushed to this board">'+btxt+'</div><div class=engines>'+engine(c.id,"esp32","ESP32 face",e.esp32)+engine(c.id,"k210","Label by K210",e.k210)+engine(c.id,"pi","Pi NanoDet (fallback)",e.pi)+'</div><div class=row><button onclick="saveAI(\''+c.id+'\')">Save AI settings</button><button onclick="enableK(\''+c.id+'\')">Label by K210</button><a href="'+c.path+'/snapshot.jpg" target=_blank>snapshot</a><a href="'+c.path+'/recordings" target=_blank>recordings</a></div><div class=muted>K210 fair share '+(e.k210.fair_share_fps_estimate??"—")+' fps · wait '+(e.k210.queue_wait_ms??"—")+' ms · estimated busy '+e.k210.busy_estimate_pct+'% · skipped '+e.k210.skipped_frames+'<br>Pi NanoDet '+(e.pi.available?"ready":"model unavailable")+' · fallback '+(e.pi.fallback?"active":"idle")+' · skipped '+e.pi.skipped_frames+'<br>ESP face '+(e.esp32.available?"ready":"unsupported on this classic ESP32-CAM")+'</div><details><summary>Camera settings</summary>'+video(c)+'<button onclick="saveVideo(\''+c.id+'\')">Apply and save settings</button><p class=muted>NanoDet: COCO80 · K210 YOLOv2: VOC20 · ESP model: face only</p></details></div></article>'}
 function cardById(id){return [...document.querySelectorAll(".card")].find(c=>c.querySelector("h2")?.textContent===id)}
 function uiKey(el){return el.id||(el.dataset.v?"v:"+el.dataset.v:null)}
 function controlValue(el){return el.type==="checkbox"?el.checked:el.value}
@@ -473,8 +564,21 @@ async function saveVideo(id){let c=cardById(id);if(!c)return;let v={},sent={};c.
 $("#cams").addEventListener("input",ev=>{if(ev.target.matches("input,select"))ev.target.dataset.dirty="1"});
 $("#cams").addEventListener("change",ev=>{let el=ev.target;if(!el.matches('input[type=checkbox][id$="-enabled"],input[type=checkbox][id$="-overlay"]'))return;el.dataset.dirty="1";let id=el.closest(".card")?.querySelector("h2")?.textContent;if(id)saveAI(id).catch(e=>{$("#hub").textContent="AI settings save failed: "+e})});
 let refreshBusy=false;
-async function refresh(){if(refreshBusy)return;refreshBusy=true;try{let [a,h]=await Promise.all([api("/api/v1/cameras"),api("/health")]);let ui=captureUiState();$("#hub").innerHTML='<span class=pill>K210 '+(h.k210_online?"online":"offline")+'</span>';$("#cams").innerHTML=a.cameras.map(card).join("")||"No active cameras yet.";restoreUiState(ui);await pending()}catch(e){$("#cams").textContent="NVR unavailable: "+e}finally{refreshBusy=false}}
+function liveFrame(img){img.dataset.lastFrame=String(Date.now());img.dataset.retryCount="0";img.dataset.retryPending="0"}
+function retryLive(img){if(!img.isConnected||img.dataset.retryPending==="1")return;let n=Number(img.dataset.retryCount||0),delay=Math.min(30000,1000*Math.pow(2,Math.min(n,5)));img.dataset.retryCount=String(n+1);img.dataset.retryPending="1";setTimeout(()=>{if(!img.isConnected)return;img.dataset.lastFrame=String(Date.now());img.dataset.retryPending="0";img.src=img.src.split("?")[0]+"?retry="+Date.now()},delay)}
+async function refresh(){if(refreshBusy)return;refreshBusy=true;try{let [a,h]=await Promise.all([api("/api/v1/cameras"),api("/health")]);$("#hub").innerHTML='<span class=pill>K210 '+(h.k210_online?"online":"offline")+'</span>';let ids=a.cameras.map(c=>c.id).join("|");if($("#cams").dataset.cameraRoster!==ids||(a.cameras.length&&!$("#cams").querySelector(".card"))){let ui=captureUiState();$("#cams").innerHTML=a.cameras.map(card).join("")||"No active cameras yet.";$("#cams").dataset.cameraRoster=ids;restoreUiState(ui)}else{for(let c of a.cameras){let n=[...document.querySelectorAll(".card")].find(x=>x.querySelector("h2")?.textContent===c.id);if(!n)continue;let v=c.health||{},live=v.last_frame_age_s!=null&&v.last_frame_age_s<10,b=n.querySelector(".bar span");if(b){b.className=live?"status":"bad";b.textContent=(live?"LIVE":"NO SIGNAL")+(v.recording?" · REC":"")}let ns=n.querySelector(".no-signal");if(ns)ns.style.display=live?"none":"grid";let im=n.querySelector(".live");if(im&&Date.now()-Number(im.dataset.lastFrame||0)>12000)retryLive(im);let m=n.querySelector(".body > .muted");if(m)m.textContent=Number(v.capture_fps??0).toFixed(1)+" FPS | "+Number(v.frames||0).toLocaleString()+" total frames | motion "+(v.motion?"yes":"no")+" | "+(c.push_mode?"MaixDuino":"ESP32-CAM")}}await pending().catch(()=>{})}catch(e){$("#hub").textContent="NVR unavailable: "+e}finally{refreshBusy=false}}
 refresh();setInterval(refresh,5000);
+// Doorbell: poll the hub every 2 s; show a toast + beep for each new alert and keep the last 10.
+// Plain-http LAN pages cannot use system notifications, so this is all in-page.
+let bellSince=-1,bellList=[],bellAudio=null,bellTimer=null,bellStatus=null;
+document.addEventListener("click",()=>{if(!bellAudio)try{bellAudio=new (window.AudioContext||window.webkitAudioContext)();bellRender(bellStatus)}catch{}},{once:true});
+function bellBeep(){if(!bellAudio)return;try{bellAudio.resume();let t=bellAudio.currentTime;[0,.25].forEach((d,i)=>{let o=bellAudio.createOscillator(),g=bellAudio.createGain();o.frequency.value=i?660:880;g.gain.setValueAtTime(.25,t+d);g.gain.exponentialRampToValueAtTime(.001,t+d+.22);o.connect(g).connect(bellAudio.destination);o.start(t+d);o.stop(t+d+.23)})}catch{}}
+function bellPhoto(a){return a.photo?"/api/v1/doorbell/photo/"+encodeURIComponent(a.camera)+"/"+encodeURIComponent(a.photo):""}
+function bellHM(a){return String(a.t||"").slice(11,16)}
+function bellRender(st){let h='<div class=notice><b>Doorbell</b><span class=muted>'+(st?("watching "+esc((st.cameras||[]).join(", "))+" · "+st.alerts+" alerts since hub start"):"")+(bellAudio?"":" · click anywhere to enable the alert sound")+'</span></div>';if(bellList.length)h+='<ul>'+bellList.slice(-10).reverse().map(a=>'<li>'+(a.photo?'<a href="'+bellPhoto(a)+'" target=_blank><img src="'+bellPhoto(a)+'" loading=lazy></a>':'')+'Person '+esc(bellHM(a))+'<br><small>'+esc(a.camera)+' · '+Number(a.conf).toFixed(2)+'</small></li>').join("")+'</ul>';$("#bell").innerHTML=h}
+function bellToast(a){let el=$("#toast");el.innerHTML='<b>Person at the door '+esc(bellHM(a))+'</b><br><small>'+esc(a.camera)+' · confidence '+Number(a.conf).toFixed(2)+' · click to close</small>'+(a.photo?'<img src="'+bellPhoto(a)+'">':'');el.style.display="block";clearTimeout(bellTimer);bellTimer=setTimeout(()=>el.style.display="none",30000);bellBeep();document.title="\u{1F514} Person at the door";setTimeout(()=>document.title="Pi NVR",30000)}
+async function bellPoll(){try{let r=await api("/api/v1/doorbell/alerts?since="+Math.max(0,bellSince));let fresh=r.alerts||[];bellStatus=r.status;if(fresh.length){bellList=bellList.concat(fresh).slice(-50);if(bellSince>=0)bellToast(fresh[fresh.length-1]);bellSince=fresh[fresh.length-1].id}else if(bellSince<0)bellSince=0;bellRender(r.status)}catch(e){$("#bell").innerHTML=""}}
+bellPoll();setInterval(bellPoll,2000);
 </script>
 '''
 
