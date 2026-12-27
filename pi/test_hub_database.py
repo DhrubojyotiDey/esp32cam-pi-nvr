@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""Tests hub_patch_database.py on the hub in this folder: python3 pi/test_hub_database.py"""
-import importlib.util, json, os, sqlite3, sys, tempfile, time, unittest
+"""Tests how the hub uses its database: python3 pi/test_hub_database.py
+
+The thread that receives the MaixDuino's pictures must never wait for the disk: single writes to the Pi's SD card took up
+to a second, and the MaixDuino gives up its connection after a few (dropouts of 20 seconds on 2026-12-27)."""
+import json, os, sqlite3, sys, tempfile, time, unittest
 from pathlib import Path
 
 HERE, W = Path(__file__).resolve().parent, Path(tempfile.mkdtemp())
@@ -8,12 +11,9 @@ HERE, W = Path(__file__).resolve().parent, Path(tempfile.mkdtemp())
 (W / "conf" / "cam-a.env").write_text("CAM_ID=cam-a\nSTREAM_PORT=1\nPUSH_MODE=1\n")
 os.environ.update(CONF_DIR=str(W / "conf"), CAMERAS_JSON=str(W / "none"), HUB_DB=str(W / "hub.sqlite3"), ALERT_DIR=str(W / "alerts"))
 sys.path.insert(0, str(HERE))
-import hub_patch_database as change
+import nvr_hub as hub
 
-code = (HERE / "nvr_hub.py").read_text(encoding="utf-8")
-(W / "hub.py").write_text(code if "def save_metrics" in code else change.patch(code), encoding="utf-8")
-spec = importlib.util.spec_from_file_location("hub", W / "hub.py")
-hub = importlib.util.module_from_spec(spec); spec.loader.exec_module(hub); hub.init_db()
+hub.init_db()
 
 
 class Test(unittest.TestCase):

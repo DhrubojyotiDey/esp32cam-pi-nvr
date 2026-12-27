@@ -2,6 +2,7 @@
 """Single LAN front door for the per-camera ESP32-CAM NVR workers."""
 import json, os, re, sqlite3, threading, time, urllib.error, urllib.parse
 import urllib.request, uuid
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -42,12 +43,21 @@ ENGINE_INFO = {
 
 def db():
  DB_PATH.parent.mkdir(parents=True,exist_ok=True)
- c=sqlite3.connect(str(DB_PATH),timeout=5); c.row_factory=sqlite3.Row
+ c=sqlite3.connect(str(DB_PATH),timeout=10); c.row_factory=sqlite3.Row
+ c.execute("PRAGMA synchronous=NORMAL")     # with WAL a power cut can lose the last change, but not damage the file
  return c
+
+# One connection stays open. It tells cheaply whether another one has changed the database.
+WATCH,WATCH_LOCK=None,threading.Lock()
+def db_version():
+ global WATCH
+ with WATCH_LOCK:
+  if WATCH is None: WATCH=sqlite3.connect(str(DB_PATH),timeout=10,check_same_thread=False)
+  return WATCH.execute("PRAGMA data_version").fetchone()[0]
 
 def init_db():
  with DB_LOCK:
-  c=db(); c.executescript("""
+  c=db(); c.execute("PRAGMA journal_mode=WAL"); c.executescript("""
   CREATE TABLE IF NOT EXISTS pair_requests(camera TEXT PRIMARY KEY,ip TEXT NOT NULL,status TEXT NOT NULL,requested REAL NOT NULL,updated REAL NOT NULL,detail TEXT NOT NULL DEFAULT '{}');
   CREATE TABLE IF NOT EXISTS ai_settings(camera TEXT NOT NULL,engine TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(camera,engine));
   CREATE TABLE IF NOT EXISTS camera_settings(camera TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -163,19 +173,24 @@ def board_state(cid):
          "stream_url":m["stream_url"],"engine":board_engine(cid),
          "controllable":bool(m["control_url"] and board_engine(cid)),"last_sync":last or None}
 
+ENSURED,SETTINGS=set(),{}
 def ensure_camera(cid):
+ if cid in ENSURED: return
  c=db()
  for e,v in DEFAULTS.items():
   c.execute("INSERT OR IGNORE INTO ai_settings(camera,engine,value) VALUES(?,?,?)",(cid,e,json.dumps(v)))
  c.execute("INSERT OR IGNORE INTO camera_settings(camera,value) VALUES(?,?)",(cid,json.dumps({"video":{}})))
- c.commit(); c.close()
+ c.commit(); c.close(); ENSURED.add(cid)
 
 def settings(cid):
- ensure_camera(cid); c=db()
+ ensure_camera(cid); ver=db_version(); hit=SETTINGS.get(cid)
+ if hit and hit[0]==ver: return json.loads(hit[1])      # a copy, callers may change it
+ c=db()
  es={r["engine"]:json.loads(r["value"]) for r in c.execute("SELECT engine,value FROM ai_settings WHERE camera=?",(cid,))}
  row=c.execute("SELECT value FROM camera_settings WHERE camera=?",(cid,)).fetchone(); c.close()
  for k,v in DEFAULTS.items(): es.setdefault(k,dict(v))
- return {"engines":es,"camera":json.loads(row[0]) if row else {"video":{}}}
+ out={"engines":es,"camera":json.loads(row[0]) if row else {"video":{}}}
+ SETTINGS[cid]=(ver,json.dumps(out)); return out
 
 def request_json(url,method="GET",obj=None,timeout=1,headers=None):
  body=None if obj is None else json.dumps(obj).encode()
@@ -205,20 +220,34 @@ def sync_worker(cid):
 def sync_all():
  for cid in workers(): sync_worker(cid)
 
+METRICS,SKIPPED,METRIC_LOCK={},{},threading.Lock()      # results of the last minute; skipped pictures not saved yet
 def add_metric(cid,engine,lat=None,infer=None,wait=None,skipped=0):
  now=time.time()
- with DB_LOCK:
-  c=db(); c.execute("INSERT INTO metric_events VALUES(?,?,?,?,?,?,?)",(cid,engine,now,lat,infer,wait,skipped))
-  c.execute("INSERT INTO metric_totals(camera,engine,skipped,errors) VALUES(?,?,?,0) ON CONFLICT(camera,engine) DO UPDATE SET skipped=skipped+excluded.skipped",(cid,engine,skipped))
-  c.execute("DELETE FROM metric_events WHERE ts<?",(now-86400,)); c.commit(); c.close()
+ with METRIC_LOCK:
+  q=METRICS.setdefault((cid,engine),deque()); q.append({"ts":now,"latency":lat,"inference":infer,"queue_wait":wait})
+  while q[0]["ts"]<now-60: q.popleft()
+  if skipped: SKIPPED[(cid,engine)]=SKIPPED.get((cid,engine),0)+skipped
+
+def save_metrics():
+ """Every 30 s, by its own thread. metric_events is no longer filled; its old rows go after a day, as before."""
+ while True:
+  time.sleep(30)
+  try:
+   with METRIC_LOCK: todo=dict(SKIPPED); SKIPPED.clear()
+   with DB_LOCK:
+    c=db()
+    for (cid,engine),n in todo.items():
+     c.execute("INSERT INTO metric_totals(camera,engine,skipped,errors) VALUES(?,?,?,0) ON CONFLICT(camera,engine) DO UPDATE SET skipped=skipped+excluded.skipped",(cid,engine,n))
+    c.execute("DELETE FROM metric_events WHERE ts<?",(time.time()-86400,)); c.commit(); c.close()
+  except sqlite3.Error as e:print("metrics not saved:",e,flush=True)
 
 def metric(cid,engine):
  now=time.time(); c=db()
- rows=c.execute("SELECT ts,latency,inference,queue_wait FROM metric_events WHERE camera=? AND engine=? AND ts>?",(cid,engine,now-60)).fetchall()
- last=c.execute("SELECT ts,latency,inference,queue_wait FROM metric_events WHERE camera=? AND engine=? ORDER BY ts DESC LIMIT 1",(cid,engine)).fetchone()
+ with METRIC_LOCK: q=list(METRICS.get((cid,engine),())); more=SKIPPED.get((cid,engine),0)
+ rows=[r for r in q if r["ts"]>now-60]; last=q[-1] if q else None
  total=c.execute("SELECT skipped,errors FROM metric_totals WHERE camera=? AND engine=?",(cid,engine)).fetchone(); c.close()
  avg=lambda k: round(sum(r[k] for r in rows if r[k] is not None)/len([r for r in rows if r[k] is not None]),1) if any(r[k] is not None for r in rows) else None
- return {"rate_fps":round(len(rows)/60,3),"results_60s":len(rows),"avg_latency_ms":avg("latency"),"avg_inference_ms":avg("inference"),"avg_queue_wait_ms":avg("queue_wait"),"last_result_age_s":round(now-last["ts"],1) if last else None,"skipped_frames":int(total["skipped"]) if total else 0,"errors":int(total["errors"]) if total else 0,"busy_estimate_pct":round(sum(r["inference"] or 0 for r in rows)/600,1)}
+ return {"rate_fps":round(len(rows)/60,3),"results_60s":len(rows),"avg_latency_ms":avg("latency"),"avg_inference_ms":avg("inference"),"avg_queue_wait_ms":avg("queue_wait"),"last_result_age_s":round(now-last["ts"],1) if last else None,"skipped_frames":(int(total["skipped"]) if total else 0)+more,"errors":int(total["errors"]) if total else 0,"busy_estimate_pct":round(sum(r["inference"] or 0 for r in rows)/600,1)}
 
 def camera_payload(cid,w):
  ensure_camera(cid); s=settings(cid)
@@ -240,6 +269,18 @@ def camera_payload(cid,w):
 
 def camera_list(): return [camera_payload(cid,w) for cid,w in sorted(workers().items())]
 
+def esp32_doorbell(cid,dets):
+ # 2026-12-25: on-board person detections (ESP32-S3 + OV3660, engine "esp32") also feed the doorbell
+ # alerts. A snapshot is fetched only for frames with a person, so an alert carries a photo.
+ try:
+  if not DOORBELL: return
+  items=clean_dets(dets);photo=None
+  if any(d["label"]=="person" for d in items):
+   try:
+    s,b,_=request_json(worker_url(cid,"/snapshot.jpg"),"GET",None,2);photo=b if s==200 else None
+   except Exception:photo=None
+  DOORBELL.observe(cid,items,photo)
+ except Exception as e:print("esp32 doorbell:",e,flush=True)
 def clean_dets(items,conf=0,classes=None):
  allow=set(classes or []); out=[]
  if not isinstance(items,list): return out
@@ -419,6 +460,7 @@ class Handler(BaseHTTPRequestHandler):
     token=str(m.get("token",""));issued=TOKENS.pop(token,None) if token else None
     if issued and issued[0]!=cid:return self.reply(400,{"error":"token camera mismatch"})
     conf=settings(cid)["engines"][engine];items=clean_dets(m.get("detections",[]),conf.get("confidence",0),conf.get("classes",[]))
+    if engine=="esp32":esp32_doorbell(cid,m.get("detections",[]))
     latency=(time.time()-issued[1])*1000 if issued else m.get("latency_ms")
     infer=max(0,float(m.get("inference_ms",0)));wait=max(0,float(m.get("queue_wait_ms",0)));skipped=int(m.get("skipped_frames",0))
     payload={"engine":engine,"iw":int(m.get("iw",320)),"ih":int(m.get("ih",240)),"detections":items,"inference_ms":infer,"latency_ms":latency,"queue_wait_ms":wait,"skipped_frames":skipped}
@@ -534,8 +576,7 @@ def background():
  old=None;last=0
  while True:
   state=k210_online()
-  # also every 30 s, so a restarted worker gets its AI settings back (2026-12-26: Pi NanoDet stayed off
-  # after a worker restart until the next settings save)
+  # also every 30 s, so a restarted worker gets its AI settings back (2026-12-26)
   if state!=old or time.time()-last>30:sync_all();old=state;last=time.time()
   time.sleep(2)
 
@@ -587,7 +628,7 @@ def main():
  for cid,w in workers().items():
   c.execute("INSERT OR IGNORE INTO pair_requests(camera,ip,status,requested,updated,detail) VALUES(?,?,?,?,?,?)",(cid,"0.0.0.0","trusted",now,now,"{}"))
  c.commit();c.close()
- threading.Thread(target=background,daemon=True).start();sync_all()
+ threading.Thread(target=background,daemon=True).start();threading.Thread(target=save_metrics,daemon=True).start();sync_all()
  srv=ThreadingHTTPServer(("0.0.0.0",PORT),Handler);srv.daemon_threads=True
  print("NVR hub listening on 0.0.0.0:%d (%d workers)"%(PORT,len(workers())),flush=True);srv.serve_forever()
 
