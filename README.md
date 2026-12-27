@@ -43,7 +43,7 @@ a ZFS-formatted 2 TB HDD, MaixPy v0.6.3 on a MaixDuino. Resolution 1280x1024 (SX
 | `firmware/esp32cam_stream/esp32cam_stream.ino` | ESP32-CAM sketch (captive portal, stream, `/info`, `/snap`, `/pair`) |
 | `pi/cam_nvr.py` | Recorder, motion detection, live view server (one process per camera) |
 | `pi/cam_discover.py` | Finds new cameras and creates their service |
-| `pi/merge_all.sh`, `pi/merge_daily.sh` | Nightly 24 h merge and retention |
+| `pi/merge_all.sh`, `pi/merge_daily.sh`, `pi/install_cleanup.sh` | Nightly 24 h merge and retention, and its repair ([docs](docs/pi.md#nightly-clean-up)) |
 | `pi/*.service`, `pi/*.timer`, `pi/esp32cam-nvr.env`, `pi/install.sh` | systemd units, base config, installer |
 | `maixduino/wifi_setup.py` | MaixDuino Wi-Fi setup (LCD plus serial prompts, saves and auto-connects) |
 | `maixduino/det_test.py` | Detection benchmark: fetch from the Pi, decode, run YOLO, print timings |

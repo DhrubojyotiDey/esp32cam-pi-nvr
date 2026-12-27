@@ -1,4 +1,4 @@
-// Made by tools/sync_wireless_update.sh from esp32cam_motion.ino. Do not edit.
+// Made by tools/sync_wireless_update.sh from starter_wifi.inc and esp32cam_motion.ino. Do not edit.
 // ======================= Wi-Fi station =======================
 static bool try_saved_wifi(uint32_t timeout_ms) {
   Preferences p;

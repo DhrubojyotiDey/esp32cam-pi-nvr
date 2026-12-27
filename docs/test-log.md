@@ -531,3 +531,178 @@ imposes, and the right dimensions for the model.
   `/storage/cam/esp32cam-580978/doorbell/person_2026-12-25_18-02-14.jpg` (1024x768, box drawn).
   89 posts OK, 0 failed. Stream afterwards: board 28.4 fps, Pi 24.9 fps over 60 s.
 - Undo: restore the hub backup and delete doorbell.env, restart esp32cam-nvr-hub.
+
+## 2026-12-27 ESP32-S3: slow times, and `s3-1.7`
+
+Measured on the Pi with `s3-1.6` on the camera, 10:56:58 to 10:57:28 IST, during a slow time that lasted more than 10 minutes:
+
+| | ESP32-S3 (580978) | ESP32-CAM (643200) at the same time |
+|---|---|---|
+| Ping min/avg/max | 52/248/402 ms, 0 % lost | 10 ms average |
+| Pictures taken / sent per second | 27-28 / 1.4-3.1 | |
+| Speed of the stream | 87-119 kB/s (about 800 in good times) | |
+| Free internal memory | 18-27 KB | |
+| Wi-Fi level | -57/-58 dBm (-36 to -45 in good times) | |
+
+The router answered in 0.4 ms, so the Pi and the router were not the cause. What was: not known. `s3-1.7` removes one suspect (Wi-Fi's send buffers) and reports the others.
+
+Emulator (QEMU, ESP32-S3 with a wired network, so nothing about Wi-Fi): the stream code of `s3-1.6` and `s3-1.7` in a small test program, 1024x768 pictures of 32.8 KB, each one byte longer than the one before.
+
+```
+new 1600 pictures all right, every last-packet size, 132 fps, 4435 kB/s
+new ffmpeg 60 pictures 0
+new reader stuck: given up after 24 s {'clients': 0, ...}
+new next reader works
+new closes for an update
+new no crash in the log
+old 1600 pictures all right, every last-packet size, 142 fps, 4759 kB/s
+packets sent that were not full: old 7.6 %, new 4.4 %
+```
+
+Changing `packets` during a stream (32, 8, 44, 20, 43, 9, 32): each time the connection's allowance was exactly that many packets 0.8 s later.
+The number of pictures per second in the emulator says nothing about the camera.
+
+### 2026-12-27 `motion-10` and `s3-1.7` on the cameras
+
+`/info` of both, about 11:38 IST, before the S3's update (address left out):
+
+```
+{"type":"esp32cam","id":"esp32cam-643200","ip":"<cam-ip>","stream_port":81,"board":"AI-Thinker ESP32-CAM","sensor":"OV2640","fw":"motion-10"}
+{"type":"esp32cam","id":"esp32cam-580978","stream_port":81,"board":"ESP32-S3 camera board","sensor":"OV3660","fw":"s3-1.6"}
+```
+
+The S3 got `s3-1.7` over Wi-Fi from the Pi at 11:42 IST, 70 s in all, and confirmed it. From its `/status`, 1024x768:
+
+| Time | `fps_camera` | `fps_sent` | `send_kBps` | `send_wait` | `free_heap` | `min_heap` | `max_block` | `rssi` | `wifi`, `channel` |
+|---|---|---|---|---|---|---|---|---|---|
+| 11:41:10, `s3-1.6`, up 6764 s | 26.8 | 2.3 | | | | | | -58 | |
+| 11:42:49, `s3-1.7`, up 18 s | 21.2 | 12.4 | 534 | 86 | 68679 | 32043 | 31744 | -60 | `n 20 MHz`, 11 |
+| a little later | | 6.8 | 292 | 94 | 68679 | | | | |
+
+Over 60 s the Pi received 10.4 pictures/s; `fps_sent` was 7.7 to 14.4 and `fps_camera` 19.7 to 25.0. Ping 8/131/901 ms, nothing lost.
+
+- Memory is not short any more. Sending still waits for Wi-Fi about 90 % of the time, so the radio connection is the limit now.
+- How much came from `s3-1.7` and how much from the restart is not known: the camera was not restarted with `s3-1.6` for comparison.
+- `fps_camera` was lower than before (20-25 instead of 27). `s3-1.7` does not cause that: after the start at 11:54 it was 26.7, with 18.1 pictures/s sent, 823 kB/s and -53 dBm.
+
+About 11:48 the S3 left the network ("no route to host") and came back about 11:54:10 with a fresh start. The owner had unplugged it for a moment (told later, without a time), so this was most likely no fault of the firmware.
+
+### 2026-12-27 `s3-1.8`: coming back by itself, in the emulator
+The parts of `main.cpp` for the stream and for coming back, in a small test program (QEMU, ESP32-S3 with a wired network, which stands in for Wi-Fi). Not run on a camera.
+
+| Case | Result |
+|---|---|
+| Wi-Fi lost and not found again | 2 more attempts to connect, restart after 63 s, then `restart_why` "no Wi-Fi", `reset_reason` 3 |
+| The same during the trial of an update | no restart in 80 s |
+| Wi-Fi looks connected, but nothing gets through | restart after 64 s, "connection stuck"; the stream was back 2 s after the network |
+| Nothing gets through for 40 s | no restart; the same stream program works again after 8 s |
+| `video` switched on and off during a stream | the packets change from TOS 0x00 to 0x80 and back |
+
+On the S3 since 12:26 IST: sent over Wi-Fi in 73 s and confirmed 8 s later. About 26 pictures/s reach the Pi. `/status` at 12:34: `uptime_s` 420, `rssi` -39, `wifi_down` 0, `reset_reason` 3, `restart_why` empty, `free_heap` 47899, `min_heap` 32043, `max_block` 31744, `det_err` 3 of 1062 runs. Six readings 1 s apart gave `free_heap` 47899 or 65583: the JPEG decoder of the person detection holds the difference while it works. At about 600 s `det_err` was 6, roughly 0.6 % of the runs; these pictures are skipped. It has not lost its connection there yet, so the restart itself is not proven on the board.
+
+### 2026-12-27 OV2640: brightness and contrast without effect (`motion-10`)
+On the camera, brightness and contrast at both ends changed nothing: average brightness 66, spread 33 each time. Night mode made the picture brighter (68 to 97).
+
+Espressif's `ov2640.c` with our `cam_apply()`, compiled on a PC with a pretend camera. `on` is the byte that says what counts: 04 = brightness and contrast, 02 = saturation, 18 = black and white.
+
+```
+                motion-10                                  motion-11
+normal          on=02  48 48 80 80 20 20 20 06             on=06  48 48 80 80 20 20 20 06
+brightness -2   on=02  48 48 80 80 20 20 20 06             on=06  48 48 80 80 20 20 00 06
+brightness +2   on=02  48 48 80 80 20 20 20 06             on=06  48 48 80 80 20 20 40 06
+contrast -2     on=02  48 48 80 80 20 18 34 06             on=06  48 48 80 80 20 18 34 06
+contrast +2     on=02  48 48 80 80 20 28 0c 06             on=06  48 48 80 80 20 28 0c 06
+night           on=18  48 48 80 80 20 20 20 06             on=1c  48 48 80 80 20 20 20 06
+```
+
+On the camera with `motion-11` (since 12:37 IST), measured on `/snap` with the page's sliders at -100, 0 and +100; `picture_regs` changed as in the table:
+
+| | -100 | 0 | +100 |
+|---|---|---|---|
+| Brightness: average of the picture | 34.2 | 63.7 | 95.1 |
+| Contrast: spread | 25.0 | 33.6 | 41.4 |
+| Contrast: average | 76 | 63.7 | 52 |
+
+So with `motion-10` brightness and contrast were never switched on, and brightness was also overwritten by contrast. Black and white was already right in `motion-10`: at night the camera's own picture (`/snap`) had colour 0.0. The Pi's picture was tinted because the Pi added the warmth chosen on its page.
+
+### 2026-12-27 S3 with a better signal (`s3-1.7`)
+After the owner moved the camera: -43 dBm, 21.2 of 23.2 pictures/s sent, 1056 kB/s, `send_wait` 76, ping 13 ms on average and 90 at most, with 32 packets. At -60 dBm it had been 7 to 14 pictures/s and 131 ms.
+
+`/settings?packets=` compared there, one minute each, -41 to -43 dBm, no ping lost, 68 KB of internal memory free throughout:
+
+| `packets` | `fps_camera` | `fps_sent` | `send_kBps` | `send_wait` | Ping average / most, ms |
+|---|---|---|---|---|---|
+| 32 | 23.2 | 21.2 | 1056 | 76 | 13 / 90 |
+| 44 | 25.3 | 22.3 | 1100 | 58 | 14 / 124 |
+| 16 | 26.8 | 18.4 | 910 | 91 | 9 / 59 |
+| 32 again | 26.6 | 23.5 | 1156 | 81 | 12 / 82 |
+
+16 is slower, and 44 lies between the two runs with 32. So 32 stays the default. One minute each with a good signal; nothing is known about 44 with a weak one.
+
+### 2026-12-27 `motion-13` and `s3-2.0`: several Wi-Fi networks, without a camera
+**Nothing of this has run on a real camera or a real router yet.** Both firmwares and the starter for the ESP32-CAM compile; the starter for the S3 was not compiled again (only a comment in it changed).
+
+| Test | Result |
+|---|---|
+| `firmware/test_wifi_networks`: the network code on a PC with a pretend radio, 28 situations (wrong password, network gone, no Pi, weak signal, lost connection, forgetting, full list, 49 days; from the review: the Pi off for a while, a password refused for a minute, a network without the Pi or without addresses, short losses) | all passed |
+| `pi/test_wifi_networks.py`: web app and recorder with pretend cameras, 15 tests (there and back with a new address, three kinds of failure, saving on two cameras, older firmware, no password in answers or the log) | all passed |
+| The page in Chromium at 1280x850 and 390x844, light and dark, with pretend cameras: look for networks, wrong password, then the right one | works, no script errors |
+
+Still to do on the cameras: a second network there and back, a wrong password, a network without the Pi, and whether looking around disturbs the stream.
+
+### 2026-12-27 Damaged pictures of the S3 (`s3-1.8`), and `s3-2.1`
+`tools/catch_broken_jpeg.py` on the Pi fetched 406 pictures from `/capture` in 90 s; 12 were damaged (lower part bright yellow-green, or shifted). `tools/map_broken_jpeg.py` took them apart. In most, the picture is complete, but from some point on its data is 1.5 to 1.7 times as dense while the header still names the old compression. One held two whole pictures. The network is not the cause, the pictures leave the camera's memory like that. `s3-1.8` writes nothing to the camera while running, but reads its gain about once a second; `tools/broken_by_setting.py` will show whether that sets it off (not run yet).
+
+`firmware/test_jpeg_check/run_test.py`, the new check on a PC with 102 good pictures and artificial damage:
+```
+whole pictures: 102 of 102 pass
+progressive or no JPEG at all: unknown, not damaged
+one bit changed: 646 of 1000 found
+1 byte lost: 909 of 1000 found
+32 bytes lost: 1000 of 1000 found
+1 KB lost: 1000 of 1000 found
+cut off early: 1000 of 1000 found
+two pictures in one: 998 of 999 found
+piece 16 KB too new: 996 of 1000 found
+changed to finer compression half-way: size 1.4 1.5 1.6 1.7 1.8 1.9 2.0 2.1 times the usual; 0 of 23 look whole
+stream: 53 of 53 damaged pictures held back, 0 good ones, 70 of 1050 checked
+a camera whose pictures never pass: the check switches itself off after 12
+random nonsense: 1200 pictures, never outside the data
+time on this PC: 617 us per picture (35 KB)
+OK
+```
+`s3-2.1`: both files compile, and `fw_update.inspect()` reads the right board, version and chip. **The watchdog has not been seen working yet:** the QEMU emulator does not have it (a small program with the same `watchdog.c` and a limit of 6 s hung in the emulator without a reset). It is set up with the same calls as ESP-IDF's own in `esp_restart()`. To be tried on the camera with `/set?try_watchdog=1&save=0`. The check of the pictures, `POST /detect` and the history of starts have not run on a camera either.
+
+### 2026-12-27 Person detection of the S3 (`s3-2.1`), and the Pi's person check
+`tools/detect_reach.py` sent six pictures of the morning's recordings, each with a person large in view, to the board's `/detect`. The board reports a person from a score of 0.70 on:
+
+| Picture | Whole picture | 512x384 part around the person |
+|---|---|---|
+| 10:40:26 | 0.33 | 0.66 |
+| 10:40:58 | 0.56 | 0.52 |
+| 11:45:31, 11:45:32 | nothing, not even 0.20 | not tried |
+| 12:05:47 | 0.29 | 0.33 |
+| 12:06:17 | 0.39 | 0.29 |
+| empty scene | 0.32 | |
+
+So it would have reported none of them, and a lower limit would not help. The pictures had been compressed twice, and people were close and cut off by the edge. NanoDet on the Pi gave the same pictures 0.38 to 0.59. Whether the board's model gets its picture in the right form is still being checked.
+
+### 2026-12-27 evening: damaged pictures under three conditions, bell notice, clean-up list
+**S3 on `s3-2.1`, `tools/broken_by_setting.py`,** three turns of about 65 s per condition, in the dark, RSSI -40 to -42, no restart:
+
+| Condition | Damaged |
+|---|---|
+| normal | 76 of 4798 = 1.6 % |
+| quiet: person detection nearly off, gain read about 6 times instead of once a second | 65 of 4881 = 1.3 % |
+| bus | 68 of 4888 = 1.4 % |
+
+Single turns range from 1.1 to 1.7 % in every condition, so none of them is the cause.
+
+**Bell notice when a camera stops (`pi/outages.py`), installed on the Pi at 19:21 IST.** With a pretend camera: the notice came 122 s after the camera stopped, once, and changed to "is back" 26 s after its return. On the Pi, where the MaixDuino has been off since 15:58:
+```
+19:22:05 outages: []
+19:24:20 one entry: maixduino-gc0328, from 19:22:01, "to": null; still exactly one at 19:25:44
+```
+The recorders were not restarted. Pi idle 39 % before and 40 % after.
+
+**Nightly clean-up, `merge_all.sh --list 2026-12-26` on the Pi, nothing changed:** all three cameras answered "has more than one picture size, keeping its segments unmerged", and there was no "would delete" line. The oldest recording and snapshot are from 10 December, so the first snapshots would go on 11 January (older than 30 full days) and the first unmerged recordings on 10 February (60). The `merge_daily.sh` on the Pi is the version of 10 December without the check for picture sizes: it would have joined 26 December into a file that does not play properly and deleted the segments. So the unit must not be repaired by hand; use `install_cleanup.sh`, which also brings the current scripts.

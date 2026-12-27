@@ -13,16 +13,16 @@ port() { grep '^STREAM_PORT=' "$CONF/$1.env" | cut -d= -f2 | tr -d '\r'; }
 online() { curl -s -m 10 "http://127.0.0.1:$(port "$1")/health" | python3 -c 'import json,sys
 a=json.load(sys.stdin).get("last_frame_age_s"); sys.exit(not (a is not None and a<10))' 2>/dev/null; }
 
-PAGE="webapp.py fw_update.py fw_build.py setup_camera.py web firmware source"      # what the page needs besides the recorder's files
+PAGE="webapp.py outages.py wifi_networks.py camera_address.py fw_update.py fw_build.py setup_camera.py web firmware source"      # what the page needs besides the recorder's files
 
 # Puts the recorder, the settings files and the page back. A backup from before the first install has no page: then the page is switched off.
 undo() {
   local f changed=0
   [ -f "$1/cam_nvr.py" ] && [ -d "$1/conf" ] || { echo "$1 is not a backup"; return 1; }
   echo "restoring $1"
-  for f in cam_nvr.py view.py; do [ ! -f "$1/$f" ] || cmp -s "$1/$f" "$OPT/$f" || changed=1; done
+  for f in cam_nvr.py view.py person_check.py; do [ ! -f "$1/$f" ] || cmp -s "$1/$f" "$OPT/$f" || changed=1; done
   for f in "$1"/conf/*.env; do cmp -s "$f" "$CONF/$(basename "$f")" || changed=1; done
-  cp -a "$1/cam_nvr.py" "$OPT/"; cp -a "$1"/conf/* "$CONF/"; [ ! -f "$1/view.py" ] || cp -a "$1/view.py" "$OPT/"
+  cp -a "$1/cam_nvr.py" "$OPT/"; cp -a "$1"/conf/* "$CONF/"; for f in view.py person_check.py; do [ ! -f "$1/$f" ] || cp -a "$1/$f" "$OPT/"; done
   if [ "$changed" = 1 ]; then for i in $(instances); do systemctl restart "esp32cam-nvr@$i"; done; else echo "recorder unchanged, not restarted"; fi
   if [ -f "$1/webapp.py" ]; then
     for f in $PAGE; do [ ! -e "$1/$f" ] || cp -a "$1/$f" "$OPT/"; done
@@ -51,14 +51,14 @@ PY
 
 B="$OPT/backup-web-$(date +%Y%m%d-%H%M%S)"; mkdir -p "$B/conf"
 cp -a "$OPT/cam_nvr.py" "$B/"; cp -a "$CONF"/*.env "$CONF"/cameras.json "$B/conf/"
-for f in view.py $PAGE; do [ ! -e "$OPT/$f" ] || cp -a "$OPT/$f" "$B/"; done
+for f in view.py person_check.py $PAGE; do [ ! -e "$OPT/$f" ] || cp -a "$OPT/$f" "$B/"; done
 echo "backup: $B"
 was=(); for i in $(instances); do online "$i" && was+=("$i"); done
 echo "online before: ${was[*]:-none}"
 restart=0
-cmp -s "$HERE/cam_nvr.py" "$OPT/cam_nvr.py" && cmp -s "$HERE/view.py" "$OPT/view.py" || restart=1
+cmp -s "$HERE/cam_nvr.py" "$OPT/cam_nvr.py" && cmp -s "$HERE/view.py" "$OPT/view.py" && cmp -s "$HERE/person_check.py" "$OPT/person_check.py" || restart=1
 
-install -m 644 "$HERE/view.py" "$HERE/fw_update.py" "$HERE/fw_build.py" "$HERE/webapp.py" "$HERE/cam_nvr.py" "$OPT/"
+install -m 644 "$HERE/view.py" "$HERE/fw_update.py" "$HERE/fw_build.py" "$HERE/webapp.py" "$HERE/outages.py" "$HERE/wifi_networks.py" "$HERE/camera_address.py" "$HERE/person_check.py" "$HERE/cam_nvr.py" "$OPT/"
 [ ! -f "$HERE/setup_camera.py" ] || install -m 644 "$HERE/setup_camera.py" "$OPT/"
 if ls "$HERE"/firmware/*.bin >/dev/null 2>&1; then install -d "$OPT/firmware"; install -m 644 "$HERE"/firmware/*.bin "$OPT/firmware/"; fi
 # The source of the camera firmware, from which the Pi builds (the tools for it: install_builder.sh).
@@ -66,7 +66,7 @@ rm -rf "$OPT/source"; install -d "$OPT/source"
 for f in esp32cam_motion s3-ov3660-bench; do cp -r "$HERE/../firmware/$f" "$OPT/source/"; done
 chmod -R u=rwX,go=rX "$OPT/source"
 install -d "$OPT/web"; install -m 644 "$HERE"/web/* "$OPT/web/"
-install -d -o pi -g pi "$STATE" "$STATE/view" "$STATE/firmware" "$STATE/build"
+install -d -o pi -g pi "$STATE" "$STATE/view" "$STATE/firmware" "$STATE/build" "$STATE/address"
 # The Pi's own object detector took about two of the four cores on the MaixDuino picture.
 if [ -f "$CONF/maixduino.env" ] && ! grep -q '^PI_DETECT_INTERVAL=' "$CONF/maixduino.env"; then
   printf '\n# seconds between checks by the Pi detector; 0 = as often as it can\nPI_DETECT_INTERVAL=1\n' >> "$CONF/maixduino.env"

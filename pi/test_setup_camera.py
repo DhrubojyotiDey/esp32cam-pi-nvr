@@ -67,6 +67,16 @@ class Setup(unittest.TestCase):
         r = self.scan(a=hw("esp32cam-aaaaaa"), b={**hw("esp32cam-bbbbbb"), "type": "esp32cam"})
         self.assertEqual(list(r), ["esp32cam-aaaaaa"])
 
+    def test_a_search_starts_empty_and_is_logged(self):
+        self.scan(a=hw("esp32cam-aaaaaa"))
+        kept, listed = setup._probe, []
+        self.addCleanup(lambda: setattr(setup, "_probe", kept))
+        setup._probe = lambda host: (listed.append(self.call("GET")[1]["boards"]), kept(host))[1]
+        self.scan(b={**hw("esp32cam-bbbbbb"), "reset_reason": 9})
+        self.assertEqual(listed, [[]] * 3)
+        text = fw.LOG_FILE.read_text()
+        self.assertIn("esp32cam-bbbbbb: found at b, starter-1", text); self.assertIn("(low voltage)", text)
+
     def test_a_board_the_pi_already_knows_is_listed(self):
         env = W / "conf" / "esp32cam-aaaaaa.env"
         env.write_text("CAM_ID=esp32cam-aaaaaa\nCAM_URL=http://a:81/stream\nSTREAM_PORT=8081\n")

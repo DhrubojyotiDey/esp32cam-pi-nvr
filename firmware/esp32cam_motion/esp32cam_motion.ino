@@ -57,6 +57,7 @@ extern "C" {
 }
 #include "esp_http_server.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "esp_heap_caps.h"
 #include "esp_app_desc.h"
 #include "esp_partition.h"
@@ -66,7 +67,7 @@ extern "C" {
 #include "camera_module.h"
 
 // ---------------- SETTINGS ----------------
-#define FW_VERSION        "motion-10"
+#define FW_VERSION        "motion-13"
 #ifdef BUILD_BOARD                                // built by the Pi for one board, see camera_module.h
 #define FW_BOARD          BUILD_BOARD
 #else
@@ -85,9 +86,8 @@ extern "C" {
 #define DEFAULT_SEND_PACKETS 12
 
 // Wi-Fi lost while running: seconds to wait before each retry; the last value repeats.
-// After 60 s offline the board restarts.
-#define WIFI_RETRY_WAITS_S   3, 5, 8, 13, 20
-#define WIFI_IP_WAIT_MS      10000 // joined, but no address from the router yet: give it this long before retrying
+// After 60 s offline (longer with several saved networks) the board restarts.
+#define WN_WAITS_S           3, 5, 8, 13, 20
 
 #define MOTION_CHECKS_PER_S  5
 #define MOTION_THRESHOLD     14   // brightness change (0-255) that counts. Lower = more sensitive
@@ -96,6 +96,8 @@ extern "C" {
 
 #define REBOOT_EVERY_MS   (24UL * 60UL * 60UL * 1000UL)
 // ------------------------------------------
+
+#include "wifi_networks.h"              // uses the waits above
 
 #define FLASH_LED_GPIO  4       // AI-Thinker
 
@@ -488,6 +490,7 @@ static CamNight g_night;                      // night mode active now, and the 
 static CamModule g_module;                    // what the detected camera can do
 static const CamBoard* g_board = NULL;        // the wiring that worked
 static int  g_day_ceiling = 0;                // the driver's own gain limit, restored in the morning
+static uint8_t g_picture_regs[CAM_OV2640_REGS];   // OV2640: its picture registers, read back after the last change
 static int  g_light = 0, g_colour = 0;        // brightness and colourfulness of the picture
 
 static void apply_sensor_settings() {
@@ -496,6 +499,7 @@ static void apply_sensor_settings() {
   xSemaphoreTake(g_sensor_lock, portMAX_DELAY);
   if (!g_raw) s->set_quality(s, g_set.quality);
   cam_apply(s, g_module, g_set.look, g_night.on, &g_day_ceiling);
+  if (g_module.pid == OV2640_PID) cam_ov2640_read(s, g_picture_regs);
   xSemaphoreGive(g_sensor_lock);
 }
 
@@ -954,7 +958,9 @@ static bool from_pi(httpd_req_t* req) {
   char pi[40], who[40]; int port;
   get_pi(pi, sizeof(pi), &port);
   if (!pi[0]) return true;
-  return peer_ip(req, who, sizeof(who)) && !strcmp(pi, who);
+  if (!peer_ip(req, who, sizeof(who)) || strcmp(pi, who)) return false;
+  wn_pi_seen();
+  return true;
 }
 
 static esp_err_t send_to_pi_page(httpd_req_t* req) {
@@ -1117,6 +1123,7 @@ static esp_err_t pair_handler(httpd_req_t* req) {
     Preferences p; p.begin("pair", false); p.putString("ip", ip); p.putInt("port", port); p.end();
     Serial.printf("paired with Pi %s:%d\n", ip, port);
   }
+  from_pi(req);                                          // tells wifi_networks.h that the Pi is here
   httpd_resp_set_type(req, "text/plain");
   return httpd_resp_send(req, "paired", HTTPD_RESP_USE_STRLEN);
 }
@@ -1128,7 +1135,14 @@ static esp_err_t info_handler(httpd_req_t* req) {
 }
 
 static String status_json() {
-  String j; j.reserve(900);
+  String regs;
+  if (g_module.pid == OV2640_PID) {
+    char hex[4];
+    regs = ",\"picture_regs\":\"";
+    for (uint8_t r : g_picture_regs) { snprintf(hex, sizeof(hex), "%02x", r); regs += hex; }
+    regs += "\"";
+  }
+  String j; j.reserve(950);
   j = "{\"id\":\"" + g_host + "\",\"fw\":\"" FW_VERSION "\",\"board\":\"" + g_board->name + "\",\"chip\":\"" + ESP.getChipModel() + "\",\"sensor\":\"" + g_sensor + "\",\"camera_makes_jpeg\":" + (g_raw ? "false" : "true") +
       ",\"width\":" + g_w + ",\"height\":" + g_h + ",\"fps_camera\":" + String(g_fps_cam, 1) + ",\"fps_sent\":" + String(g_fps_sent, 1) +
       ",\"jpeg_kb\":" + String(g_last_len / 1024.0f, 1) + ",\"encode_ms\":" + String(g_encode_us / 1000.0f, 1) +
@@ -1137,7 +1151,7 @@ static String status_json() {
       ",\"motion_events\":" + g_motion_events + ",\"motion_ms\":" + String(g_motion_us / 1000.0f, 1) +
       ",\"reports_ok\":" + g_posts_ok + ",\"reports_failed\":" + g_posts_bad +
       ",\"rssi\":" + WiFi.RSSI() + ",\"free_heap\":" + ESP.getFreeHeap() + ",\"min_heap\":" + ESP.getMinFreeHeap() +
-      ",\"free_psram\":" + ESP.getFreePsram() + ",\"uptime_s\":" + (millis() / 1000) + ",\"reset_reason\":" + (int)esp_reset_reason() + "}";
+      ",\"free_psram\":" + ESP.getFreePsram() + ",\"uptime_s\":" + (millis() / 1000) + ",\"reset_reason\":" + (int)esp_reset_reason() + regs + "}";
   return j;
 }
 
@@ -1224,7 +1238,7 @@ static void start_control_server() {
   cfg.ctrl_port = 32770;
   cfg.stack_size = 6144;
   cfg.max_open_sockets = 3;
-  cfg.max_uri_handlers = 12;
+  cfg.max_uri_handlers = 14;
   cfg.lru_purge_enable = true;
   cfg.uri_match_fn = httpd_uri_match_wildcard;
   static const httpd_uri_t uris[] = {
@@ -1238,6 +1252,7 @@ static void start_control_server() {
   httpd_handle_t h = NULL;
   if (httpd_start(&h, &cfg) != ESP_OK) { Serial.println("httpd_start (control) failed"); ESP.restart(); }
   wu_register(h);                                       // before the "/*" entry
+  wn_register(h, from_pi);
   for (const httpd_uri_t& u : uris) httpd_register_uri_handler(h, &u);
 }
 
@@ -1599,49 +1614,59 @@ static void start_portal() {
   Serial.println("Then open http://192.168.4.1 (it should open by itself)");
 }
 
-// ======================= Wi-Fi station =======================
-static bool try_saved_wifi(uint32_t timeout_ms) {
-  Preferences p;
-  p.begin("wifi", true);
-  String ssid = p.getString("ssid", "");
-  String pass = p.getString("pass", "");
-  p.end();
-  g_has_creds = ssid.length() > 0;
-  if (!g_has_creds) return false;
+// ======================= Wi-Fi: the radio for wifi_networks.h =======================
+static void radio_join(const WnNet& net, const WnSeen* ap) {
+  WiFi.disconnect(false);
+  delay(100);                    // until the old connection is gone
+  WiFi.begin(net.ssid, net.pass[0] ? net.pass : NULL, ap ? ap->channel : 0, ap ? ap->bssid : NULL);
+}
+static void radio_again() { WiFi.reconnect(); }            // does nothing if an attempt is already running
+static bool radio_scan() { return WiFi.scanNetworks(true) == WIFI_SCAN_RUNNING; }
+static int radio_scanned(WnSeen* out, int max) {
+  const int n = WiFi.scanComplete();
+  if (n < 0) return n == WIFI_SCAN_RUNNING ? -1 : -2;
+  const int k = min(n, max);                               // the library lists the strongest first
+  for (int i = 0; i < k; i++) {
+    out[i] = {};
+    strlcpy(out[i].ssid, WiFi.SSID(i).c_str(), sizeof(out[i].ssid));
+    out[i].rssi = WiFi.RSSI(i); out[i].channel = WiFi.channel(i);
+    memcpy(out[i].bssid, WiFi.BSSID(i), 6);
+    out[i].open = WiFi.encryptionType(i) == WIFI_AUTH_OPEN;
+  }
+  WiFi.scanDelete();
+  return k;
+}
+static bool radio_link(WnLink* out) {
+  wifi_ap_record_t ap;
+  if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return false;
+  out->rssi = ap.rssi; out->channel = ap.primary;
+  memcpy(out->bssid, ap.bssid, 6);
+  return true;
+}
+static bool radio_paired() { char ip[40]; int port; get_pi(ip, sizeof(ip), &port); return ip[0] != 0; }
+static bool radio_hold() { return wu_trial || g_updating; }
 
+// Joins one of the saved networks. False = none saved, or none works.
+static bool try_saved_wifi(uint32_t timeout_ms) {
+  wn_begin({radio_join, radio_again, radio_scan, radio_scanned, radio_link, radio_paired, radio_hold}, g_host.c_str());
+  g_has_creds = wn.n > 0;
+  if (!g_has_creds) return false;
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);          // modem sleep causes stream stutter
-  WiFi.setAutoReconnect(true);
+  WiFi.setAutoReconnect(false);  // wifi_networks.h does it, with pauses
   WiFi.setHostname(g_host.c_str());
-  WiFi.begin(ssid.c_str(), pass.c_str());
-  uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(300);
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);               // the strongest access point, not the first one found
+  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t) { wn_on_ip(); }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
+  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) { wn_on_lost(info.wifi_sta_disconnected.reason); }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  timeout_ms += (wn.n - 1) * WN_JOIN_MS;
+  const uint32_t t0 = millis();
+  while (!wn_is_online()) {
     if (millis() - t0 > timeout_ms) return false;
+    wn_tick(millis());
+    delay(50);
   }
   return true;
 }
-
-//==RETRY-BEGIN==
-// Decides when to retry. linked = joined to the router (perhaps still waiting for an address).
-static bool wifi_retry_due(uint32_t now, bool online, bool linked) {
-  static const uint8_t waits[] = {WIFI_RETRY_WAITS_S};
-  static int step = -1;              // -1 = online
-  static uint32_t last = 0, link_since = 0;
-  if (online) { step = -1; link_since = 0; return false; }
-  if (step < 0) { step = 0; last = now; }
-  if (!linked) link_since = 0;
-  else {
-    if (!link_since) link_since = now | 1;
-    if ((int32_t)(now - link_since) < WIFI_IP_WAIT_MS) return false;    // a retry now would cut the attempt off
-  }
-  if (now - last < waits[step] * 1000UL) return false;
-  last = now;
-  link_since = 0;
-  if (step < (int)sizeof(waits) - 1) step++;
-  return true;
-}
-//==RETRY-END==
 
 static void print_status() {
   Serial.printf("%s %s %dx%d | camera %.1f fps, sent %.1f fps, %.0f KB, encode %.0f ms | motion %s, %.0f ms | Wi-Fi %d dBm | heap %u (min %u)\n",
@@ -1729,7 +1754,6 @@ void setup() {
   }
   apply_sensor_settings();
   if (!try_saved_wifi(20000)) { start_portal(); return; }
-  WiFi.setAutoReconnect(false);           // the library would retry without any pause; loop() does it with WIFI_RETRY_WAITS_S
   load_pairing();
   if (!start_pipeline()) { Serial.println("start failed, restarting in 15 s"); delay(15000); ESP.restart(); }
   start_stream_server();
@@ -1745,6 +1769,7 @@ void loop() {
   int c = Serial.available() ? Serial.read() : -1;
   if (c == 'f') {
     Preferences p; p.begin("wifi", false); p.clear(); p.end();
+    p.begin("wifinets", false); p.clear(); p.end();
     Preferences q; q.begin("pair", false); q.clear(); q.end();
     Serial.println("Wi-Fi forgotten, restarting...");
     delay(500);
@@ -1770,19 +1795,16 @@ void loop() {
     delay(5);
     return;
   }
-  if (g_updating) { delay(50); return; }       // the update itself restarts the board
+  if (g_updating) { wn_tick(millis()); delay(50); return; }       // the update itself restarts the board
   wu_poll();
 
   static uint32_t down_since = 0, last = 0, cam0 = 0, sent0 = 0;
   uint32_t now = millis();
   const bool online = WiFi.status() == WL_CONNECTED;
-  if (wifi_retry_due(now, online, WiFi.STA.connected())) {
-    Serial.println("Wi-Fi lost, retrying");
-    WiFi.reconnect();                // does nothing if an attempt is already running
-  }
+  wn_tick(now);
   if (online) down_since = 0;
   else if (!down_since) down_since = now | 1;
-  else if ((int32_t)(now - down_since) > 60000) ESP.restart();
+  else if (now - down_since > wn_patience_ms()) ESP.restart();
   if (now - last >= 10000) {
     uint32_t cam = g_capture_n, sent = g_sent_n;
     g_fps_cam  = (cam - cam0) * 1000.0f / (now - last);

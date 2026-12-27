@@ -80,6 +80,30 @@ inline void cam_ov_colour(sensor_t* s, int percent) {
   for (int i = 0; i < 6; i++) s->set_reg(s, 0x5384 + i, 0xFF, cam_limit((normal[i] * percent + 50) / 100, 0, 255));
 }
 
+// The OV2640 keeps brightness, contrast, saturation and black and white in one small set of registers, and one byte says
+// which of them count. Each call of the driver sets that byte for itself alone, so only the last call has an effect. Here
+// all values are written first and that byte at the end, with everything in it. The numbers are those of the driver.
+// It needs plain writes: the driver's set_reg reads first, and that could move on the address in 0x7C.
+extern "C" int SCCB_Write(uint8_t slv_addr, uint8_t reg, uint8_t data);
+extern "C" uint8_t SCCB_Read(uint8_t slv_addr, uint8_t reg);
+enum { CAM_OV2640_REGS = 11 };
+
+inline void cam_ov2640_look(sensor_t* s, int brightness, int contrast, int saturation, bool mono) {
+  const int c = cam_limit(contrast, -2, 2), gain = 0x20 + 4 * c, colour = 0x48 + 16 * cam_limit(saturation, -2, 2);
+  int lift = 0x20 - 10 * c + 16 * cam_limit(brightness, -2, 2), cut = 0x20;    // picture = (picture - cut) * gain / 32 + lift
+  if (lift < 0) { cut += -lift * 0x20 / gain; lift = 0; }
+  const uint8_t r[][2] = {{3, (uint8_t)colour}, {4, (uint8_t)colour}, {5, 0x80}, {6, 0x80}, {7, (uint8_t)cut}, {8, (uint8_t)gain},
+                          {9, (uint8_t)lift}, {10, 0x06}, {0, (uint8_t)(mono ? 0x1C : 0x06)}};
+  s->set_special_effect(s, 0);                                                 // also selects the right half of the registers
+  for (auto& x : r) { SCCB_Write(s->slv_addr, 0x7C, x[0]); SCCB_Write(s->slv_addr, 0x7D, x[1]); }
+}
+
+// Reads the same registers back, to see whether the camera kept them.
+inline void cam_ov2640_read(sensor_t* s, uint8_t* r) {
+  s->set_quality(s, s->status.quality);                                        // selects the right half of the registers
+  for (int i = 0; i < CAM_OV2640_REGS; i++) { SCCB_Write(s->slv_addr, 0x7C, i); r[i] = SCCB_Read(s->slv_addr, 0x7D); }
+}
+
 // Sends the settings to the sensor. The caller makes sure that nobody else talks to the sensor meanwhile.
 // day_ceiling: keep one int per camera start, 0 at first; it remembers the driver's own gain limit.
 inline void cam_apply(sensor_t* s, const CamModule& m, const CamLook& l, bool night, int* day_ceiling) {
@@ -87,15 +111,15 @@ inline void cam_apply(sensor_t* s, const CamModule& m, const CamLook& l, bool ni
   s->set_vflip(s, l.vflip);
   if (!m.look) return;
   const bool mono = night || l.saturation <= -2;
-  const int most = m.gain ? 3 : 2;                                             // the OV2640 has fewer steps
-  s->set_special_effect(s, 0);
-  s->set_brightness(s, cam_limit(l.brightness, -most, most));
-  s->set_contrast(s, cam_limit(l.contrast + m.contrast, -most, most));
-  if (m.gain) {
+  if (m.pid == OV2640_PID) cam_ov2640_look(s, l.brightness, l.contrast + m.contrast, l.saturation + m.saturation, mono);
+  else {
+    s->set_special_effect(s, 0);
+    s->set_brightness(s, cam_limit(l.brightness, -3, 3));
+    s->set_contrast(s, cam_limit(l.contrast + m.contrast, -3, 3));
     const int percent[] = {100, 50, 100, 130, 160};                            // of the tuned picture; -2 = black and white
     cam_ov_colour(s, (100 + 10 * m.saturation) * percent[cam_limit(l.saturation, -2, 2) + 2] / 100);
-  } else s->set_saturation(s, cam_limit(l.saturation + m.saturation, -2, 2));
-  if (mono) s->set_special_effect(s, 2);                                       // last: it shares registers with the others
+    if (mono) s->set_special_effect(s, 2);                                     // last: it shares registers with the others
+  }
   if (m.detail) {
     s->set_sharpness(s, cam_limit(l.sharpness, -2, 2));
     s->set_denoise(s, cam_limit(l.denoise, 0, 2) * 4);
