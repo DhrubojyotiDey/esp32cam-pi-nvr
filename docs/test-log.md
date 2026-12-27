@@ -672,3 +672,17 @@ time on this PC: 617 us per picture (35 KB)
 OK
 ```
 `s3-2.1`: both files compile, and `fw_update.inspect()` reads the right board, version and chip. **The watchdog has not been seen working yet:** the QEMU emulator does not have it (a small program with the same `watchdog.c` and a limit of 6 s hung in the emulator without a reset). It is set up with the same calls as ESP-IDF's own in `esp_restart()`. To be tried on the camera with `/set?try_watchdog=1&save=0`. The check of the pictures, `POST /detect` and the history of starts have not run on a camera either.
+
+### 2026-12-27 Person detection of the S3 (`s3-2.1`), and the Pi's person check
+`tools/detect_reach.py` sent six pictures of the morning's recordings, each with a person large in view, to the board's `/detect`. The board reports a person from a score of 0.70 on:
+
+| Picture | Whole picture | 512x384 part around the person |
+|---|---|---|
+| 10:40:26 | 0.33 | 0.66 |
+| 10:40:58 | 0.56 | 0.52 |
+| 11:45:31, 11:45:32 | nothing, not even 0.20 | not tried |
+| 12:05:47 | 0.29 | 0.33 |
+| 12:06:17 | 0.39 | 0.29 |
+| empty scene | 0.32 | |
+
+So it would have reported none of them, and a lower limit would not help. The pictures had been compressed twice, and people were close and cut off by the edge. NanoDet on the Pi gave the same pictures 0.38 to 0.59. Whether the board's model gets its picture in the right form is still being checked.

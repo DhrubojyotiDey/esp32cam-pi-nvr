@@ -20,9 +20,9 @@ undo() {
   local f changed=0
   [ -f "$1/cam_nvr.py" ] && [ -d "$1/conf" ] || { echo "$1 is not a backup"; return 1; }
   echo "restoring $1"
-  for f in cam_nvr.py view.py; do [ ! -f "$1/$f" ] || cmp -s "$1/$f" "$OPT/$f" || changed=1; done
+  for f in cam_nvr.py view.py person_check.py; do [ ! -f "$1/$f" ] || cmp -s "$1/$f" "$OPT/$f" || changed=1; done
   for f in "$1"/conf/*.env; do cmp -s "$f" "$CONF/$(basename "$f")" || changed=1; done
-  cp -a "$1/cam_nvr.py" "$OPT/"; cp -a "$1"/conf/* "$CONF/"; [ ! -f "$1/view.py" ] || cp -a "$1/view.py" "$OPT/"
+  cp -a "$1/cam_nvr.py" "$OPT/"; cp -a "$1"/conf/* "$CONF/"; for f in view.py person_check.py; do [ ! -f "$1/$f" ] || cp -a "$1/$f" "$OPT/"; done
   if [ "$changed" = 1 ]; then for i in $(instances); do systemctl restart "esp32cam-nvr@$i"; done; else echo "recorder unchanged, not restarted"; fi
   if [ -f "$1/webapp.py" ]; then
     for f in $PAGE; do [ ! -e "$1/$f" ] || cp -a "$1/$f" "$OPT/"; done
@@ -51,14 +51,14 @@ PY
 
 B="$OPT/backup-web-$(date +%Y%m%d-%H%M%S)"; mkdir -p "$B/conf"
 cp -a "$OPT/cam_nvr.py" "$B/"; cp -a "$CONF"/*.env "$CONF"/cameras.json "$B/conf/"
-for f in view.py $PAGE; do [ ! -e "$OPT/$f" ] || cp -a "$OPT/$f" "$B/"; done
+for f in view.py person_check.py $PAGE; do [ ! -e "$OPT/$f" ] || cp -a "$OPT/$f" "$B/"; done
 echo "backup: $B"
 was=(); for i in $(instances); do online "$i" && was+=("$i"); done
 echo "online before: ${was[*]:-none}"
 restart=0
-cmp -s "$HERE/cam_nvr.py" "$OPT/cam_nvr.py" && cmp -s "$HERE/view.py" "$OPT/view.py" || restart=1
+cmp -s "$HERE/cam_nvr.py" "$OPT/cam_nvr.py" && cmp -s "$HERE/view.py" "$OPT/view.py" && cmp -s "$HERE/person_check.py" "$OPT/person_check.py" || restart=1
 
-install -m 644 "$HERE/view.py" "$HERE/fw_update.py" "$HERE/fw_build.py" "$HERE/webapp.py" "$HERE/wifi_networks.py" "$HERE/camera_address.py" "$HERE/cam_nvr.py" "$OPT/"
+install -m 644 "$HERE/view.py" "$HERE/fw_update.py" "$HERE/fw_build.py" "$HERE/webapp.py" "$HERE/wifi_networks.py" "$HERE/camera_address.py" "$HERE/person_check.py" "$HERE/cam_nvr.py" "$OPT/"
 [ ! -f "$HERE/setup_camera.py" ] || install -m 644 "$HERE/setup_camera.py" "$OPT/"
 if ls "$HERE"/firmware/*.bin >/dev/null 2>&1; then install -d "$OPT/firmware"; install -m 644 "$HERE"/firmware/*.bin "$OPT/firmware/"; fi
 # The source of the camera firmware, from which the Pi builds (the tools for it: install_builder.sh).

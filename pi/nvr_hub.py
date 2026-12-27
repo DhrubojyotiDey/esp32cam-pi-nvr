@@ -467,6 +467,12 @@ class Handler(BaseHTTPRequestHandler):
     try:request_json(worker_url(cid,"/detections"),"POST",payload,1)
     except Exception as e:return self.reply(502,{"error":"worker unavailable","detail":str(e)[:100]})
     add_metric(cid,engine,latency,infer,wait,skipped);return self.reply(200,{"ok":True,"camera":cid,"engine":engine,"accepted":len(items)})
+   if p=="/api/v1/person":
+    # A recorder on this Pi found a person with the Pi's own detector (PERSON_CHECK=1). The picture comes with it.
+    if self.client_address[0] not in ("127.0.0.1","::1"):return self.reply(403,{"error":"only for the recorders on this Pi"})
+    jpg=self.body(2<<20);cid=str(self.headers.get("X-Camera-Id",""));score=max(0,min(1,float(self.headers.get("X-Score","0"))))
+    if cid not in workers():return self.reply(400,{"error":"invalid camera"})
+    return self.reply(200,{"alert":bool(DOORBELL and DOORBELL.person(cid,score,jpg))})
    if p=="/api/v1/local-stream":return self.local_stream()
    if p=="/api/v1/local-frame":
     cid=self.headers.get("X-Camera-Id","maixduino-gc0328")

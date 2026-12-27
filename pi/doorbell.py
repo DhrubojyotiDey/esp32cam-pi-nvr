@@ -197,6 +197,21 @@ class Doorbell:
             _log("observe error:", e)
             return False
 
+    def person(self, cid, conf, jpeg):
+        """A person that has been confirmed already, by the recorder's own check. Returns True when an alert was started."""
+        self.reload()
+        if cid not in self.cameras():
+            return False
+        now = self.clock()
+        with self.lock:
+            last = self.last_alert.get(cid)
+            if last is not None and now - last < self._f("COOLDOWN_S"):
+                return False
+            self.last_alert[cid] = now
+        photo = jpeg if jpeg and jpeg[:2] == b"\xff\xd8" else None
+        threading.Thread(target=self._alert, args=(cid, conf, photo, now), daemon=True).start()
+        return True
+
     # ---------------------------------------------------------------- alert
     def _save_photo(self, cid, photo, now):
         if not photo:

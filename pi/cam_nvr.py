@@ -40,6 +40,7 @@ import cv2
 import numpy as np
 
 import camera_address
+from person_check import PersonCheck
 from view import View, clean as clean_view
 
 
@@ -92,6 +93,11 @@ VIEW_FILE = Path(_env("VIEW_DIR", "/var/lib/esp32cam-nvr/view")) / f"{_env('CAM_
 VIEW = View.load(VIEW_FILE)    # picture changes made here for the camera; replaced as a whole by POST /view
 # Shortest time between two checks by the Pi's own detector. 0 = as often as the Pi can.
 PI_DETECT_INTERVAL = _env("PI_DETECT_INTERVAL", 0.0, float)
+# 1 = the Pi's detector looks for a person while something moves and raises the alert, see person_check.py. For cameras
+# whose own detection is missing or weak. It works on what the recorders leave over of the processor.
+PERSON_CHECK = _env("PERSON_CHECK", 0, int) == 1
+PERSON_CONF = _env("PERSON_CONF", 0.45, float)
+HUB_URL = _env("HUB_URL", "http://127.0.0.1:8080")
 
 
 def log(*a):
@@ -195,6 +201,7 @@ def store_detections(engine, items, iw, ih, inference_ms=0):
     log_ai_event(engine, items)
     with S.cond:
         S.cond.notify_all()
+    return items
 
 def place_boxes(engine, items, iw, ih, fw, fh):
     """Scale detections (found on an iw x ih picture) to the fw x fh frame that is shown.
@@ -266,6 +273,7 @@ class Motion:
         self.warm = 30
         self.view = VIEW
         self.boxes, self.due = [], 0.0
+        self.flood = False             # nearly the whole picture changed: a light, or somebody right in front of the camera
 
     def detect(self, frame):
         if self.view is not VIEW:      # a turned or recoloured picture is not motion: learn it again
@@ -288,11 +296,13 @@ class Motion:
         if self.warm > 0:
             self.warm -= 1
             return []
+        self.flood = False
         _, fg = cv2.threshold(fg, 200, 255, cv2.THRESH_BINARY)  # drops shadow pixels (127)
         fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, self.k)
         fg = cv2.dilate(fg, self.k, iterations=2)
         if cv2.countNonZero(fg) > 0.4 * fg.size:  # auto-exposure / lights switched: ignore, let model adapt
             self.warm = 10
+            self.flood = True
             return []
         cnts, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         min_area = MOTION_MIN_AREA_PCT / 100.0 * fg.size
@@ -398,6 +408,8 @@ class PiDetector:
         self.errors = 0
         self.model = None
         self.last = 0.0
+        self.person = PersonCheck(PERSON_CONF) if PERSON_CHECK else None
+        self.person_looks = self.person_alerts = 0
         threading.Thread(target=self.run, daemon=True).start()
 
     def configure(self, settings):
@@ -411,12 +423,14 @@ class PiDetector:
                 try: self.q.get_nowait()
                 except queue.Empty: break
 
-    def offer(self, frame):
+    def offer(self, frame, boxes=()):
+        now = time.time()
         with self.lock:
-            enabled = self.enabled
-        if not enabled or time.time() - self.last < PI_DETECT_INTERVAL: return
-        self.last = time.time()
-        item = (frame.copy(), time.time())
+            look = self.person is not None and self.person.wants(now, list(boxes))
+            enabled = self.enabled and now - self.last >= PI_DETECT_INTERVAL
+        if not enabled and not look: return
+        self.last = now
+        item = (frame.copy(), now)
         try: self.q.put_nowait(item)
         except queue.Full:
             try: self.q.get_nowait()
@@ -425,7 +439,31 @@ class PiDetector:
             try: self.q.put_nowait(item)
             except queue.Full: pass
 
+    def look_for_person(self, frame, seen, items):
+        """After each look: raises the alert when somebody was seen often enough."""
+        shown = annotate(frame, [], ai_snapshot=place_boxes("pi", [d for d in items if d["label"] == "person"],
+                                                            frame.shape[1], frame.shape[0], frame.shape[1], frame.shape[0])) if items else None
+        with self.lock:
+            self.person_looks += 1
+            best = self.person.found(seen, items, frame.shape[0], shown)
+        if not best:
+            return
+        score, picture = best
+        self.person_alerts += 1
+        log(f"person seen by the Pi, score {score:.2f}")
+        try:
+            req = urllib.request.Request(HUB_URL + "/api/v1/person", encode_jpeg(picture, 88), method="POST",
+                                         headers={"Content-Type": "image/jpeg", "X-Camera-Id": CAM_ID, "X-Score": f"{score:.3f}"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                r.read(1000)
+        except OSError as e:
+            log("person alert not delivered:", e)
+            with self.lock:
+                self.person.told = float("-inf")      # try again as soon as the person is seen again
+
     def run(self):
+        if self.person:      # the recorders go first
+            os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 10)
         while not STOP.is_set():
             try: frame, queued_at = self.q.get(timeout=.5)
             except queue.Empty: continue
@@ -439,17 +477,21 @@ class PiDetector:
                     self.model = NanoDet(NANODET_MODEL)
                 with self.lock:
                     conf, classes, skipped = self.confidence, list(self.classes), self.skipped
+                    if self.person and not self.enabled:
+                        conf, classes = min(PERSON_CONF, .35), ["person"]
                     self.skipped = 0
                 started = time.time()
                 with PI_INFER_LOCK:
                     from nanodet import detect
                     items = detect(self.model, frame, conf, classes)
                 ms = (time.time()-started)*1000
-                store_detections("pi", items, frame.shape[1], frame.shape[0], ms)
+                items = store_detections("pi", items, frame.shape[1], frame.shape[0], ms)
                 with S.lock:
                     S.pi_inference_ms = ms
                     S.pi_queue_wait_ms = max(0, (started-queued_at)*1000)
                     S.pi_skipped += skipped
+                if self.person:
+                    self.look_for_person(frame, queued_at, items)
             except Exception as e:
                 with self.lock: self.errors += 1
                 log("NanoDet inference failed:", e)
@@ -691,7 +733,7 @@ def capture_loop():
                 S.frame_ai_boxes = None
                 S.mark_frame(now)
             S.fresh.set()
-            PI_AI.offer(frame)
+            PI_AI.offer(frame, boxes or ([(0, 0, frame.shape[1], frame.shape[0])] if motion.flood else []))
             credit, counted = min(2.0, credit + max(0.0, now - counted) * STREAM_FPS), now
             if S.viewers > 0 and credit >= 1:
                 credit -= 1
@@ -891,7 +933,8 @@ class Handler(BaseHTTPRequestHandler):
                         "pi_model_available": NANODET_MODEL.is_file(),
                         "pi_inference_ms": getattr(S, "pi_inference_ms", None),
                         "pi_queue_wait_ms": getattr(S, "pi_queue_wait_ms", None),
-                        "pi_skipped_frames": getattr(S, "pi_skipped", 0)}
+                        "pi_skipped_frames": getattr(S, "pi_skipped", 0),
+                        "person_check": {"looks": PI_AI.person_looks, "alerts": PI_AI.person_alerts} if PERSON_CHECK else None}
             self._send(200, "application/json", json.dumps(body).encode())
         elif path == "/settings":
             self._camera_settings_get()
