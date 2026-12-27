@@ -560,4 +560,57 @@ packets sent that were not full: old 7.6 %, new 4.4 %
 ```
 
 Changing `packets` during a stream (32, 8, 44, 20, 43, 9, 32): each time the connection's allowance was exactly that many packets 0.8 s later.
-The number of pictures per second in the emulator says nothing about the camera. `s3-1.7` has not run on a camera.
+The number of pictures per second in the emulator says nothing about the camera.
+
+### 2026-12-27 `motion-10` and `s3-1.7` on the cameras
+
+`/info` of both, about 11:38 IST, before the S3's update (address left out):
+
+```
+{"type":"esp32cam","id":"esp32cam-643200","ip":"<cam-ip>","stream_port":81,"board":"AI-Thinker ESP32-CAM","sensor":"OV2640","fw":"motion-10"}
+{"type":"esp32cam","id":"esp32cam-580978","stream_port":81,"board":"ESP32-S3 camera board","sensor":"OV3660","fw":"s3-1.6"}
+```
+
+The S3 got `s3-1.7` over Wi-Fi from the Pi at 11:42 IST, 70 s in all, and confirmed it. From its `/status`, 1024x768:
+
+| Time | `fps_camera` | `fps_sent` | `send_kBps` | `send_wait` | `free_heap` | `min_heap` | `max_block` | `rssi` | `wifi`, `channel` |
+|---|---|---|---|---|---|---|---|---|---|
+| 11:41:10, `s3-1.6`, up 6764 s | 26.8 | 2.3 | | | | | | -58 | |
+| 11:42:49, `s3-1.7`, up 18 s | 21.2 | 12.4 | 534 | 86 | 68679 | 32043 | 31744 | -60 | `n 20 MHz`, 11 |
+| a little later | | 6.8 | 292 | 94 | 68679 | | | | |
+
+Over 60 s the Pi received 10.4 pictures/s; `fps_sent` was 7.7 to 14.4 and `fps_camera` 19.7 to 25.0. Ping 8/131/901 ms, nothing lost.
+
+- Memory is not short any more. Sending still waits for Wi-Fi about 90 % of the time, so the radio connection is the limit now.
+- How much came from `s3-1.7` and how much from the restart is not known: the camera was not restarted with `s3-1.6` for comparison.
+- `fps_camera` was lower than before (20-25 instead of 27). `s3-1.7` does not cause that: after the start at 11:54 it was 26.7, with 18.1 pictures/s sent, 823 kB/s and -53 dBm.
+
+About 11:48 the S3 left the network ("no route to host") and came back about 11:54:10 with a fresh start. Nobody restarted it from the Pi. Whether its power was cut is not known, nor is any other cause.
+
+### 2026-12-27 `s3-1.8`: coming back by itself, in the emulator
+The parts of `main.cpp` for the stream and for coming back, in a small test program (QEMU, ESP32-S3 with a wired network, which stands in for Wi-Fi). Not run on a camera.
+
+| Case | Result |
+|---|---|
+| Wi-Fi lost and not found again | 2 more attempts to connect, restart after 63 s, then `restart_why` "no Wi-Fi", `reset_reason` 3 |
+| The same during the trial of an update | no restart in 80 s |
+| Wi-Fi looks connected, but nothing gets through | restart after 64 s, "connection stuck"; the stream was back 2 s after the network |
+| Nothing gets through for 40 s | no restart; the same stream program works again after 8 s |
+| `video` switched on and off during a stream | the packets change from TOS 0x00 to 0x80 and back |
+
+### 2026-12-27 OV2640: brightness and contrast without effect (`motion-10`)
+On the camera, brightness and contrast at both ends changed nothing: average brightness 66, spread 33 each time. Night mode made the picture brighter (68 to 97), but it was reported to stay in colour.
+
+Espressif's `ov2640.c` with our `cam_apply()`, compiled on a PC with a pretend camera. `on` is the byte that says what counts: 04 = brightness and contrast, 02 = saturation, 18 = black and white.
+
+```
+                motion-10                                  motion-11
+normal          on=02  48 48 80 80 20 20 20 06             on=06  48 48 80 80 20 20 20 06
+brightness -2   on=02  48 48 80 80 20 20 20 06             on=06  48 48 80 80 20 20 00 06
+brightness +2   on=02  48 48 80 80 20 20 20 06             on=06  48 48 80 80 20 20 40 06
+contrast -2     on=02  48 48 80 80 20 18 34 06             on=06  48 48 80 80 20 18 34 06
+contrast +2     on=02  48 48 80 80 20 28 0c 06             on=06  48 48 80 80 20 28 0c 06
+night           on=18  48 48 80 80 20 20 20 06             on=1c  48 48 80 80 20 20 20 06
+```
+
+So brightness and contrast were never switched on, and brightness was also overwritten by contrast. Black and white was already right in `motion-10`: why the picture kept its colour is open.

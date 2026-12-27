@@ -41,6 +41,8 @@ extern "C" {                              // these two lack it
 #include "lwip/priv/tcpip_priv.h"
 }
 #include "esp_mac.h"
+#include "esp_system.h"
+#include "ping/ping_sock.h"
 #include "wireless_update.h"
 #include "camera_module.h"
 
@@ -49,7 +51,7 @@ extern "C" {                              // these two lack it
 #else
 #define FW_BOARD   "esp32s3cam-n16r8"   // wireless updates are accepted only for the same board type
 #endif
-#define FW_VERSION "s3-1.7"
+#define FW_VERSION "s3-1.8"
 #ifndef BUILD_DETECT
 #define BUILD_DETECT 1                   // 0 = without face and person detection, for boards with little memory
 #endif
@@ -73,6 +75,7 @@ static CamLook g_look = {};                   // brightness ... vflip from /sett
 static int g_night_mode = 0;                  // 0 automatic, 1 on, 2 off
 static int g_fps = 25;                        // upper limit of the stream
 static int g_packets = TCP_SND_BUF / TCP_MSS; // packets a stream may have under way, see set_send_packets
+static int g_video = 0;                       // 1: the stream goes in Wi-Fi's video class, which gets air time sooner
 // Pi hub address: the pairing entry the NVR firmware saved (NVS "pair": ip, port). Person detections are
 // POSTed to http://<ip>:<port>/api/v1/detections so the hub's doorbell alerts can use them.
 static char g_hub_ip[40] = "";
@@ -85,7 +88,7 @@ static uint32_t c_post_ok = 0, c_post_fail = 0;   // colour tuning chosen on 202
 struct Saved { const char *key; int *value; };
 static const Saved SAVED[] = {
     {"q", &g_q}, {"xclk", &g_xclk_mhz}, {"det", &g_det}, {"every", &g_every}, {"dscale", &g_dscale},
-    {"sat", &g_sat}, {"con", &g_con}, {"ae", &g_ae}, {"night", &g_night_mode}, {"fps", &g_fps}, {"packets", &g_packets},
+    {"sat", &g_sat}, {"con", &g_con}, {"ae", &g_ae}, {"night", &g_night_mode}, {"fps", &g_fps}, {"packets", &g_packets}, {"video", &g_video},
     {"l_bri", &g_look.brightness}, {"l_con", &g_look.contrast}, {"l_sat", &g_look.saturation},
     {"l_sharp", &g_look.sharpness}, {"l_noise", &g_look.denoise}, {"l_hm", &g_look.hmirror}, {"l_vf", &g_look.vflip},
 };
@@ -500,6 +503,12 @@ static void det_task(void *)
 // ---- HTTP ----
 #define BOUNDARY "123456789000000000000987654321"
 static uint32_t c_sent_bytes = 0, c_send_us = 0;   // sent to the streams, and the time spent waiting for the network
+static uint32_t g_send_since = 0;                  // start of the sending that is going on now, 0 = none
+static uint32_t send_us(void)                      // c_send_us including the sending that is going on now
+{
+    const uint32_t since = g_send_since;
+    return c_send_us + (since ? (uint32_t)esp_timer_get_time() - since : 0);
+}
 
 // Changes how many packets a stream may have under way. More than Wi-Fi can queue (static plus cached TX buffers in
 // sdkconfig.defaults) only makes pictures older. `now` is the present allowance; returns the new one, which gets to a
@@ -520,20 +529,20 @@ static int set_send_packets(int fd, int now, int want)
 {
     SendPackets p = {};
     p.fd = fd; p.change = want - now;
-    tcpip_api_call(send_packets_cb, &p.call);
-    return now + p.change;
+    return tcpip_api_call(send_packets_cb, &p.call) == ERR_OK ? now + p.change : now;
 }
 
 static bool send_all(int fd, const uint8_t *p, size_t n)
 {
-    const int64_t t0 = esp_timer_get_time();
+    g_send_since = (uint32_t)esp_timer_get_time() | 1;
     while (n) {
         const int k = send(fd, p, n, 0);               // waits at most send_wait_timeout
         if (k <= 0) break;
         p += k; n -= k;
         c_sent_bytes += k;
     }
-    c_send_us += esp_timer_get_time() - t0;
+    c_send_us = send_us();
+    g_send_since = 0;
     return !n;
 }
 
@@ -546,7 +555,7 @@ static esp_err_t stream_handler(httpd_req_t *req)
     const int fd = httpd_req_to_sockfd(req);
     uint8_t *buf = nullptr; size_t cap = 0; uint32_t seq = 0;
     char hdr[ROOM];
-    int packets = TCP_SND_BUF / TCP_MSS;
+    int packets = TCP_SND_BUF / TCP_MSS, video = 0;
     bool ok = send_all(fd, (const uint8_t *)HEAD, sizeof HEAD - 1);
     g_clients++;
     int64_t next = 0;
@@ -559,6 +568,11 @@ static esp_err_t stream_handler(httpd_req_t *req)
         const int64_t step = 1000000 / g_fps;
         next = (next && now - next < step ? next : now - step / 3) + step;
         if (packets != g_packets) packets = set_send_packets(fd, packets, g_packets);
+        if (video != g_video) {
+            video = g_video;
+            const int tos = video ? 4 << 5 : 0;        // IP precedence 4 = video, see ESP-IDF's Wi-Fi guide (QoS)
+            setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof tos);
+        }
         const int hl = snprintf(hdr, sizeof hdr, "\r\n--" BOUNDARY "\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",
                                 (unsigned)n);
         uint8_t *p = buf + ROOM - hl;                  // the header goes directly in front of the picture
@@ -592,6 +606,8 @@ static esp_err_t capture_handler(httpd_req_t *req)
 
 static uint32_t c_wifi_down = 0;            // connections to the router lost since the start
 static int g_wifi_reason = 0;               // why the last one was lost (wifi_err_reason_t)
+static volatile bool g_wifi_up = false;
+static const char *g_restart_why = "";      // when the firmware itself restarted the board, see link_watch
 static const char *wifi_mode(void)          // what was agreed with the router
 {
     wifi_phy_mode_t m;
@@ -616,8 +632,10 @@ static esp_err_t status_handler(httpd_req_t *req)
     float fd = dt > 0 ? (c_det_runs - s_last_det) / dt : 0;
     // send_kBps: how fast the pictures leave. send_wait: part of the time that sending waited for Wi-Fi, in percent;
     // near 100 with few pictures sent means that the connection is the bottleneck, not the camera.
-    const float kbps = dt > 0 ? (c_sent_bytes - s_last_bytes) / dt / 1000 : 0, wait = dt > 0 ? (c_send_us - s_last_wait) / dt / 10000 : 0;
-    s_last_bytes = c_sent_bytes; s_last_wait = c_send_us;
+    const uint32_t waited = send_us();
+    const float kbps = dt > 0 ? (c_sent_bytes - s_last_bytes) / dt / 1000 : 0;
+    const float wait = dt > 0 ? cam_limit((int)((int32_t)(waited - s_last_wait) / dt / 10000), 0, 100) : 0;
+    s_last_bytes = c_sent_bytes; s_last_wait = waited;
     s_last_t = now; s_last_cap = c_cap; s_last_sent = c_sent; s_last_det = c_det_runs;
     sensor_t *s = g_cam_ok ? esp_camera_sensor_get() : nullptr;
     char det[512];
@@ -635,8 +653,8 @@ static esp_err_t status_handler(httpd_req_t *req)
     int n = snprintf(out, max,
         "{\"id\":\"%s\",\"fw\":\"" FW_VERSION "\",\"board\":\"%s\",\"chip\":\"ESP32-S3\",\"sensor\":\"%s\",\"rssi\":%d,"
         "\"fps_camera\":%.1f,\"fps_sent\":%.1f,\"jpeg_kb\":%.1f,\"night\":%s,\"gain\":%d,\"light\":%d,\"free_heap\":%u,\"uptime_s\":%lld,"
-        "\"wifi\":\"%s\",\"channel\":%u,\"wifi_down\":%lu,\"wifi_reason\":%d,\"send_kBps\":%.0f,\"send_wait\":%.0f,\"packets\":%d,"
-        "\"min_heap\":%u,\"max_block\":%u,"
+        "\"wifi\":\"%s\",\"channel\":%u,\"wifi_down\":%lu,\"wifi_reason\":%d,\"send_kBps\":%.0f,\"send_wait\":%.0f,\"packets\":%d,\"video\":%d,"
+        "\"reset_reason\":%d,\"restart_why\":\"%s\",\"min_heap\":%u,\"max_block\":%u,"
         "\"size\":\"%s\",\"w\":%u,\"h\":%u,\"q\":%d,\"xclk\":%d,\"fb\":%d,\"cap_fps\":%.2f,\"sent_fps\":%.2f,"
         "\"frames\":%lu,\"sent\":%lu,\"cap_fail\":%lu,\"bytes\":%lu,\"clients\":%d,"
         "\"det\":%d,\"every\":%d,\"dscale\":%d,\"bgr\":%d,\"det_runs\":%lu,\"det_hits\":%lu,\"det_err\":%lu,"
@@ -647,7 +665,8 @@ static esp_err_t status_handler(httpd_req_t *req)
         "\"hub\":\"%s:%d\",\"post_ok\":%lu,\"post_fail\":%lu,\"heap\":%u,\"psram\":%u,\"up_s\":%lld}",
         g_id, g_board ? g_board->name : "", g_sensor, rssi, fc, fsent, c_last_bytes / 1024.0f, g_night.on ? "true" : "false",
         g_night.gain, g_light, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (long long)(now / 1000000),
-        wifi_mode(), channel, (unsigned long)c_wifi_down, g_wifi_reason, kbps, wait, g_packets,
+        wifi_mode(), channel, (unsigned long)c_wifi_down, g_wifi_reason, kbps, wait, g_packets, g_video,
+        (int)esp_reset_reason(), g_restart_why,
         (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
         fs_name(g_fs), w, h, g_q, g_xclk_mhz, g_fb, fc, fsent, (unsigned long)c_cap, (unsigned long)c_sent,
@@ -782,6 +801,7 @@ static esp_err_t settings_handler(httpd_req_t *req)
         restart |= query_int(q, "quality", 10, 63, &g_q);
         other |= query_int(q, "fps", 1, 30, &g_fps);
         other |= query_int(q, "packets", 8, 44, &g_packets);
+        other |= query_int(q, "video", 0, 1, &g_video);
         if (g_module.look) {
             other |= query_int(q, "night", 0, 2, &g_night_mode);
             look |= query_int(q, "brightness", -2, 2, &g_look.brightness);
@@ -799,8 +819,8 @@ static esp_err_t settings_handler(httpd_req_t *req)
         else if (look) apply_look();
     }
     char out[512];
-    int n = snprintf(out, sizeof out, "{\"ok\":true,\"board\":\"%s\",\"sensor\":\"%s\",\"framesize\":\"%s\",\"quality\":%d,\"fps\":%d,\"packets\":%d,\"hmirror\":%d,\"vflip\":%d",
-                     g_board ? g_board->name : "", g_sensor, fs_name(g_fs), g_q, g_fps, g_packets, g_look.hmirror, g_look.vflip);
+    int n = snprintf(out, sizeof out, "{\"ok\":true,\"board\":\"%s\",\"sensor\":\"%s\",\"framesize\":\"%s\",\"quality\":%d,\"fps\":%d,\"packets\":%d,\"video\":%d,\"hmirror\":%d,\"vflip\":%d",
+                     g_board ? g_board->name : "", g_sensor, fs_name(g_fs), g_q, g_fps, g_packets, g_video, g_look.hmirror, g_look.vflip);
     // Only what this module can do: the Pi does the rest itself.
     if (g_module.look) n += snprintf(out + n, sizeof out - n, ",\"night\":%d,\"night_on\":%s,\"brightness\":%d,\"contrast\":%d,\"saturation\":%d",
                                      g_night_mode, g_night.on ? "true" : "false", g_look.brightness, g_look.contrast, g_look.saturation);
@@ -834,18 +854,84 @@ static void http_start(void)
     }
 }
 
+// ---- coming back by itself ----
+// Restarts the board after a minute without Wi-Fi, or a minute in which the router did not answer and no picture got
+// out. The second is for a connection that looks fine but carries nothing. A router that never answers pings is not
+// counted. While an update is on trial, wireless_update.h decides instead.
+#define LINK_LOST_S 60
+static bool g_wifi_saved = false;            // there is a Wi-Fi to connect to
+static volatile uint32_t g_router = 0;       // its address
+static volatile int g_router_seen = -1;      // when it last answered, in seconds since the start; -1 = never
+RTC_NOINIT_ATTR static char s_why[32];       // survives a restart, but holds anything after a power cut
+RTC_NOINIT_ATTR static uint32_t s_why_set;
+static const uint32_t WHY_SET = 0x57485953;
+static int s_down, s_sent;                   // when Wi-Fi was last there, and when picture data last left
+
+static int seconds(void) { return (int)(esp_timer_get_time() / 1000000); }
+static void restart_because(const char *why)
+{
+    printf("RESTART: %s\n", why);
+    strlcpy(s_why, why, sizeof s_why);
+    s_why_set = WHY_SET;
+    esp_unregister_shutdown_handler((shutdown_handler_t)esp_wifi_stop);   // would wait for ever if Wi-Fi itself is stuck
+    esp_restart();
+}
+static void link_watch(void *)               // every 5 s from a timer; calls nothing that waits for Wi-Fi or the network
+{
+    static uint32_t bytes = 0;
+    const int now = seconds();
+    if (g_wifi_up || !g_wifi_saved || g_updating || wu_trial) s_down = now;
+    if (bytes != c_sent_bytes || !g_wifi_up || g_updating || wu_trial) { bytes = c_sent_bytes; s_sent = now; }
+    if (now - s_down >= LINK_LOST_S) restart_because("no Wi-Fi");
+    if (g_router_seen >= 0 && now - g_router_seen >= LINK_LOST_S && now - s_sent >= LINK_LOST_S) restart_because("connection stuck");
+}
+static void link_poll(void)                 // every 5 s from the main loop: connects again, and keeps asking the router
+{
+    static uint32_t asked = 0;
+    static int off = 0;
+    static esp_ping_handle_t ping = nullptr;
+    off = g_wifi_up ? 0 : off + 1;
+    if (off && off % 4 == 0 && g_wifi_saved) esp_wifi_connect();       // in case the request after the loss failed
+    if (!g_wifi_up || g_router == asked) return;
+    if (ping) { esp_ping_stop(ping); esp_ping_delete_session(ping); ping = nullptr; }
+    asked = 0; g_router_seen = -1;
+    esp_ping_config_t c = ESP_PING_DEFAULT_CONFIG();
+    c.count = ESP_PING_COUNT_INFINITE; c.interval_ms = 5000; c.data_size = 32;
+    const uint32_t router = g_router;
+    ip_addr_set_ip4_u32(&c.target_addr, router);
+    esp_ping_callbacks_t cb = {};
+    cb.on_ping_success = [](esp_ping_handle_t, void *) { g_router_seen = seconds(); };
+    if (esp_ping_new_session(&c, &cb, &ping) != ESP_OK) { ping = nullptr; return; }
+    if (esp_ping_start(ping) == ESP_OK) asked = router;
+}
+static void link_watch_start(void)
+{
+    static char why[sizeof s_why];
+    if (esp_reset_reason() == ESP_RST_SW && s_why_set == WHY_SET) { strlcpy(why, s_why, sizeof why); g_restart_why = why; }
+    s_why_set = 0;
+    s_down = s_sent = seconds();
+    esp_timer_create_args_t a = {};
+    a.callback = link_watch; a.name = "link";
+    esp_timer_handle_t t;
+    if (esp_timer_create(&a, &t) == ESP_OK) esp_timer_start_periodic(t, 5000000);
+}
+// ---- end of coming back by itself ----
+
 // ---- Wi-Fi from the NVR firmware's saved settings ----
 static void on_wifi(void *, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && (id == WIFI_EVENT_STA_START || id == WIFI_EVENT_STA_DISCONNECTED)) {
         if (id == WIFI_EVENT_STA_DISCONNECTED) {
-            c_wifi_down++;
-            g_wifi_reason = ((wifi_event_sta_disconnected_t *)data)->reason;
-            printf("WIFI_DOWN %d\n", g_wifi_reason);
+            const int reason = ((wifi_event_sta_disconnected_t *)data)->reason;
+            if (g_wifi_up) { c_wifi_down++; g_wifi_reason = reason; }      // else a failed attempt to connect
+            g_wifi_up = false;
+            printf("WIFI_DOWN %d\n", reason);
         }
         esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
+        g_router = e->ip_info.gw.addr;
+        g_wifi_up = true;
         printf("WIFI_UP " IPSTR "\n", IP2STR(&e->ip_info.ip));
     }
 }
@@ -872,6 +958,7 @@ static void wifi_start(void)
     printf(ok ? "WIFI_FROM_NVS\n" : "NEED_WIFI (no saved Wi-Fi in NVS)\n");
     esp_wifi_set_mode(WIFI_MODE_STA);
     if (ok) esp_wifi_set_config(WIFI_IF_STA, &wc);
+    g_wifi_saved = ok;
     memset(&wc, 0, sizeof wc);
     esp_wifi_set_ps(WIFI_PS_NONE);
     esp_wifi_start();
@@ -890,6 +977,7 @@ extern "C" void app_main(void)
     wu_begin(update);
     settings_load();
     wifi_start();
+    link_watch_start();
     xTaskCreatePinnedToCore(cap_task, "cap", 6144, nullptr, 6, nullptr, 0);
     printf("HUB %s:%d\n", g_hub_ip[0] ? g_hub_ip : "(none)", g_hub_port);
     xTaskCreatePinnedToCore(post_task, "post", 6144, nullptr, 2, &g_post_task, 0);
@@ -900,6 +988,7 @@ extern "C" void app_main(void)
         vTaskDelay(pdMS_TO_TICKS(5000));
         if (g_updating) continue;
         wu_poll();
+        link_poll();
         printf("STAT cap %.1f sent %.1f fps | %s q%d %lu B | det %d runs %lu hits %lu %.0f+%.0f ms | heap %u psram %u\n",
                (c_cap - lc) / 5.0, (c_sent - ls) / 5.0, fs_name(g_fs), g_q, (unsigned long)c_last_bytes, g_det,
                (unsigned long)c_det_runs, (unsigned long)c_det_hits, last_decode_ms, last_det_ms,

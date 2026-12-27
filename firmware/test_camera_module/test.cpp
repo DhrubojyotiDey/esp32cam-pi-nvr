@@ -9,18 +9,26 @@
 
 static std::map<int, int> reg;
 static std::map<const char*, int> last;
-static int effect_order, colour_order, order;
 
 #define SET(name) static int name(sensor_t*, int v) { last[#name] = v; return 0; }
 SET(hmirror) SET(vflip) SET(brightness) SET(contrast) SET(sharpness) SET(denoise) SET(ae_level) SET(aec2)
-static int saturation(sensor_t*, int v) { last["saturation"] = v; colour_order = ++order; return 0; }
-static int effect(sensor_t*, int v) { last["effect"] = v; effect_order = ++order; return 0; }
+static int saturation(sensor_t*, int v) { last["saturation"] = v; return 0; }
+static int effect(sensor_t*, int v) { last["effect"] = v; return 0; }
 static int ceiling(sensor_t*, gainceiling_t v) { last["ceiling"] = v; return 0; }
 static int set_reg(sensor_t*, int r, int m, int v) { assert(v >= 0 && v <= 255); reg[r] = v & m; return 0; }
 static int get_reg(sensor_t*, int r, int) { return reg[r] << 8 | reg[r + 1]; }
+static int quality(sensor_t*, int) { return 0; }
+// The picture registers of an OV2640: 0x7C holds the address, which moves on after 0x7D is written, and here also after it is read.
+static uint8_t sde[256], sde_at;
+extern "C" int SCCB_Write(uint8_t a, uint8_t r, uint8_t v) {
+  assert(a == 0x30 && (r == 0x7C || r == 0x7D));
+  if (r == 0x7C) sde_at = v; else sde[sde_at++] = v;
+  return 0;
+}
+extern "C" uint8_t SCCB_Read(uint8_t a, uint8_t r) { assert(a == 0x30 && r == 0x7D); return sde[sde_at++]; }
 
 int main() {
-  sensor_t s = {hmirror, vflip, brightness, contrast, saturation, sharpness, denoise, effect, ae_level, aec2, ceiling, get_reg, set_reg};
+  sensor_t s = {hmirror, vflip, brightness, contrast, saturation, sharpness, denoise, effect, ae_level, aec2, ceiling, get_reg, set_reg, quality, {12}, 0x30};
   auto at = [](const char* k) { for (auto& e : last) if (!strcmp(e.first, k)) return e.second; return -99; };
 
   // The tuned OV3660 picture is what 0 means, and the driver never gets a value outside its range.
@@ -39,9 +47,21 @@ int main() {
   assert(at("effect") == 2 && at("aec2") == 1 && (reg[0x3A18] << 8 | reg[0x3A19]) == 0x3FF);
   cam_apply(&s, m, CamLook{}, false, &day);
   assert(at("effect") == 0 && (reg[0x3A18] << 8 | reg[0x3A19]) == 0xF8);
-  // OV2640: smaller range, and black and white is set after the colour, which would undo it.
-  cam_apply(&s, cam_module(OV2640_PID), CamLook{2, 2, -2, 0, 0, 0, 0}, false, &day);
-  assert(at("saturation") == -2 && at("effect") == 2 && effect_order > colour_order);
+  // OV2640: every setting has its effect, also together with all others. 0 gives the driver's own values for level 0.
+  const CamModule m2 = cam_module(OV2640_PID);
+  auto look = [&](int b, int c, int sat, bool night) { cam_apply(&s, m2, CamLook{b, c, sat, 0, 0, 0, 0}, night, &day); };
+  auto shown = [](int y) { return (y - sde[7]) * sde[8] / 32.0 + sde[9]; };     // what the camera makes of brightness y
+  look(0, 0, 0, false);
+  uint8_t back[CAM_OV2640_REGS];
+  cam_ov2640_read(&s, back);
+  assert(back[0] == 0x06 && back[3] == 0x48 && back[4] == 0x48 && back[7] == 0x20 && back[8] == 0x20 && back[9] == 0x20 && back[10] == 0x06);
+  for (int b = -2; b <= 2; b++) for (int c = -2; c <= 2; c++) for (int sat = -2; sat <= 2; sat++) for (bool night : {false, true}) {
+    look(b, c, sat, night);
+    const bool mono = night || sat == -2;
+    assert(sde[0] == (mono ? 0x1C : 0x06) && sde[3] == 0x48 + 16 * sat && sde[5] == 0x80 && sde[6] == 0x80);
+    assert(fabs(shown(112) - (112 + 16 * b)) < 3);                              // contrast turns around a medium grey
+    assert(fabs(shown(212) - shown(12) - 200 * (1 + c / 8.0)) < 0.01);
+  }
   // A module without these controls only gets mirror and flip.
   last.clear();
   cam_apply(&s, cam_module(GC2145_PID), CamLook{1, 1, 1, 1, 1, 1, 1}, true, &day);

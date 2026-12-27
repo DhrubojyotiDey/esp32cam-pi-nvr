@@ -66,7 +66,7 @@ extern "C" {
 #include "camera_module.h"
 
 // ---------------- SETTINGS ----------------
-#define FW_VERSION        "motion-10"
+#define FW_VERSION        "motion-11"
 #ifdef BUILD_BOARD                                // built by the Pi for one board, see camera_module.h
 #define FW_BOARD          BUILD_BOARD
 #else
@@ -488,6 +488,7 @@ static CamNight g_night;                      // night mode active now, and the 
 static CamModule g_module;                    // what the detected camera can do
 static const CamBoard* g_board = NULL;        // the wiring that worked
 static int  g_day_ceiling = 0;                // the driver's own gain limit, restored in the morning
+static uint8_t g_picture_regs[CAM_OV2640_REGS];   // OV2640: its picture registers, read back after the last change
 static int  g_light = 0, g_colour = 0;        // brightness and colourfulness of the picture
 
 static void apply_sensor_settings() {
@@ -496,6 +497,7 @@ static void apply_sensor_settings() {
   xSemaphoreTake(g_sensor_lock, portMAX_DELAY);
   if (!g_raw) s->set_quality(s, g_set.quality);
   cam_apply(s, g_module, g_set.look, g_night.on, &g_day_ceiling);
+  if (g_module.pid == OV2640_PID) cam_ov2640_read(s, g_picture_regs);
   xSemaphoreGive(g_sensor_lock);
 }
 
@@ -1128,7 +1130,14 @@ static esp_err_t info_handler(httpd_req_t* req) {
 }
 
 static String status_json() {
-  String j; j.reserve(900);
+  String regs;
+  if (g_module.pid == OV2640_PID) {
+    char hex[4];
+    regs = ",\"picture_regs\":\"";
+    for (uint8_t r : g_picture_regs) { snprintf(hex, sizeof(hex), "%02x", r); regs += hex; }
+    regs += "\"";
+  }
+  String j; j.reserve(950);
   j = "{\"id\":\"" + g_host + "\",\"fw\":\"" FW_VERSION "\",\"board\":\"" + g_board->name + "\",\"chip\":\"" + ESP.getChipModel() + "\",\"sensor\":\"" + g_sensor + "\",\"camera_makes_jpeg\":" + (g_raw ? "false" : "true") +
       ",\"width\":" + g_w + ",\"height\":" + g_h + ",\"fps_camera\":" + String(g_fps_cam, 1) + ",\"fps_sent\":" + String(g_fps_sent, 1) +
       ",\"jpeg_kb\":" + String(g_last_len / 1024.0f, 1) + ",\"encode_ms\":" + String(g_encode_us / 1000.0f, 1) +
@@ -1137,7 +1146,7 @@ static String status_json() {
       ",\"motion_events\":" + g_motion_events + ",\"motion_ms\":" + String(g_motion_us / 1000.0f, 1) +
       ",\"reports_ok\":" + g_posts_ok + ",\"reports_failed\":" + g_posts_bad +
       ",\"rssi\":" + WiFi.RSSI() + ",\"free_heap\":" + ESP.getFreeHeap() + ",\"min_heap\":" + ESP.getMinFreeHeap() +
-      ",\"free_psram\":" + ESP.getFreePsram() + ",\"uptime_s\":" + (millis() / 1000) + ",\"reset_reason\":" + (int)esp_reset_reason() + "}";
+      ",\"free_psram\":" + ESP.getFreePsram() + ",\"uptime_s\":" + (millis() / 1000) + ",\"reset_reason\":" + (int)esp_reset_reason() + regs + "}";
   return j;
 }
 
