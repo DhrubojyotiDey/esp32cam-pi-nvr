@@ -12,7 +12,7 @@ One small **starter** goes onto a new board once by USB. Everything after that h
 If the camera firmware gets no picture or can't reach the Pi, the starter comes back by itself and you can choose again.
 
 ## Upload from the Arduino IDE
-The same folder, `firmware/camera_starter`, is for every board. Keep all its files together. Set these under Tools and leave the rest as it is:
+The same folder, `firmware/camera_starter`, is for every board. Keep all its files together. Set these under Tools and leave the rest as it is. The complete list for each board, with the upload speed and what to do when an upload fails: [board-settings.md](board-settings.md).
 
 | Your board | Board | Partition Scheme | Flash Size | PSRAM |
 |---|---|---|---|---|
