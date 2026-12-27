@@ -585,7 +585,7 @@ Over 60 s the Pi received 10.4 pictures/s; `fps_sent` was 7.7 to 14.4 and `fps_c
 - How much came from `s3-1.7` and how much from the restart is not known: the camera was not restarted with `s3-1.6` for comparison.
 - `fps_camera` was lower than before (20-25 instead of 27). `s3-1.7` does not cause that: after the start at 11:54 it was 26.7, with 18.1 pictures/s sent, 823 kB/s and -53 dBm.
 
-About 11:48 the S3 left the network ("no route to host") and came back about 11:54:10 with a fresh start. Nobody restarted it from the Pi. Whether its power was cut is not known, nor is any other cause.
+About 11:48 the S3 left the network ("no route to host") and came back about 11:54:10 with a fresh start. The owner had unplugged it for a moment (told later, without a time), so this was most likely no fault of the firmware.
 
 ### 2026-12-27 `s3-1.8`: coming back by itself, in the emulator
 The parts of `main.cpp` for the stream and for coming back, in a small test program (QEMU, ESP32-S3 with a wired network, which stands in for Wi-Fi). Not run on a camera.
