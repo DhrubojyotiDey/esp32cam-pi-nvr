@@ -268,8 +268,9 @@ class Motion:
         h, w = frame.shape[:2]
         dw = DETECT_WIDTH
         dh = max(1, int(h * dw / w))
-        small = cv2.resize(frame, (dw, dh), interpolation=cv2.INTER_AREA)
-        gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+        # grey before shrinking gives the same picture in half the time
+        small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (dw, dh), interpolation=cv2.INTER_AREA)
+        gray = cv2.GaussianBlur(small, (5, 5), 0)
         fg = self.bs.apply(gray)
         if self.warm > 0:
             self.warm -= 1
@@ -1081,7 +1082,7 @@ class Handler(BaseHTTPRequestHandler):
                     ai = ai + [b for b in ai_boxes_for(frame) if b[6] == "pi"]
                 frame = annotate(frame, boxes, ai_snapshot=ai, add_stamp=False)
             h = max(1, round(frame.shape[0] * w / frame.shape[1]))
-            jpg = encode_jpeg(cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA), 75)
+            jpg = encode_jpeg(cv2.resize(frame, (w, h), interpolation=cv2.INTER_LINEAR if 2 * w >= frame.shape[1] else cv2.INTER_AREA), 75)
             self.PREVIEWS[key] = (ts, view, jpg)
             return jpg
 
