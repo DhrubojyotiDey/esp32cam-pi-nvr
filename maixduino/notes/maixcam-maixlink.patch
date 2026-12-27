@@ -1,0 +1,90 @@
+--- a/maixduino/maixcam.py
++++ b/maixduino/maixcam.py
+@@ -28,6 +28,12 @@
+ ADAPT_Q = False    # adapt JPEG quality to the link speed (was needed with one TCP connection per frame)
+ USE_STREAM = True  # one long-lived POST /api/v1/local-stream instead of a new connection per frame
+ THREADED = False   # send each frame from a second thread while the next one is captured
++TRANSPORT = 'wifi' # 'wifi' = stock Sipeed ESP32 firmware + network_esp32 sockets (deployed, default)
++                   # 'spi'  = maixlink ESP32 firmware: whole MXF1 records over SPI, the ESP32 holds the
++                   #          POST to the hub (maixlink.py). Must match the firmware flashed on the ESP32.
++SPI_BAUD = 30000000
++SPI_XFER = 16384   # SPI transaction size incl. the 16-byte maixlink chunk header (<= 16384)
++SPI_CRC = True
+ SENSOR_FREQ = 24000000
+ MAX_JPEG = 60000
+ CONF = 0.6          # 0.4 produced a false "person" on an empty scene (measured earlier)
+@@ -203,7 +209,8 @@
+ 
+ 
+ def run(max_frames=0, yolo_every=None, dual=None, lcd_every=None, jpeg_q=None, adapt=None, stream=None,
+-        threaded=None, sensor_freq=None):
++        threaded=None, sensor_freq=None, transport=None, spi_baud=None, spi_xfer=None):
++    transport = TRANSPORT if transport is None else transport
+     threaded = THREADED if threaded is None else threaded
+     sensor_freq = SENSOR_FREQ if sensor_freq is None else sensor_freq
+     yolo_every = YOLO_EVERY if yolo_every is None else yolo_every
+@@ -211,13 +218,23 @@
+     lcd_every = LCD_EVERY if lcd_every is None else lcd_every
+     adapt = ADAPT_Q if adapt is None else adapt
+     stream = USE_STREAM if stream is None else stream
+-    ip = wifi_up()
+-    log('wifi', ip)
+-    if ip is None:
+-        raise OSError('no wifi')
+-    time.sleep(2)
+-    if not lcd_every:
+-        lcd.deinit()    # frees about 170 KB of heap; without it JPEG compress fails after YOLO ran
++    link = None
++    if transport == 'spi':
++        import maixlink
++        link = maixlink.Link(baud=spi_baud or SPI_BAUD, xfer=spi_xfer or SPI_XFER, crc=SPI_CRC).open()
++        if not link.ensure():
++            raise OSError('maixlink ESP32 not ready')
++        log('maixlink', link.status())
++        if lcd_every:
++            lcd.init(freq=15000000)
++    else:
++        ip = wifi_up()
++        log('wifi', ip)
++        if ip is None:
++            raise OSError('no wifi')
++        time.sleep(2)
++        if not lcd_every:
++            lcd.deinit()    # frees about 170 KB of heap; without it JPEG compress fails after YOLO ran
+     gc.collect()
+     task = kpu.load(0x500000)
+     kpu.init_yolo2(task, CONF, NMS, 5, ANCHOR)
+@@ -235,7 +252,11 @@
+     last = []
+     q = JPEG_Q if jpeg_q is None else jpeg_q
+     ema = 100.0
+-    st = Stream() if stream else None
++    if link:
++        import maixlink
++        st = maixlink.LinkStream(link, W, H)
++    else:
++        st = Stream() if stream else None
+     sender = Sender(st) if (st and threaded) else None
+     log('cfg yolo_every', yolo_every, 'dual', dual, 'lcd_every', lcd_every, 'q', q, 'adapt', adapt, 'stream', stream,
+         'threaded', threaded, 'xclk', sensor_freq)
+@@ -298,6 +319,11 @@
+             log('fps %.2f q %d cap %d yolo %d jpeg %d lcd %d net %d ms | seen %s | gc %dK' %
+                 (20000.0 / dt, q, acc[0] // 20, acc[1] // 20, acc[2] // 20, acc[4] // 20, acc[3] // 20, seen,
+                  gc.mem_free() // 1024))
++            if link:
++                c = link.counters()
++                log('link rec %d fail %d st_bad %d spi %d ms | esp fwd %d drop %d bad %d slots %d ring %dK flags %d err %d' %
++                    (c['rec'], c['rec_fail'], c['st_bad'], c['spi_ms'], c['esp_fwd'], c['esp_drop'], c['esp_bad'],
++                     c['esp_slots'], c['esp_ring_kb'], c['esp_flags'], c['esp_err']))
+             acc = [0, 0, 0, 0, 0]
+             seen = {}
+             t_win = time.ticks_ms()
+@@ -307,6 +333,8 @@
+         if max_frames and fid >= max_frames:
+             if st:
+                 st.close()
++            if link:
++                link.close()
+             kpu.deinit(task)
+             return fid
+ 

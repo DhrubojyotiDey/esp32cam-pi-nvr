@@ -1,0 +1,84 @@
+diff --git a/components/micropython/CMakeLists.txt b/components/micropython/CMakeLists.txt
+index 0808b47f3..0892ec424 100644
+--- a/components/micropython/CMakeLists.txt
++++ b/components/micropython/CMakeLists.txt
+@@ -458,8 +458,13 @@ if(CONFIG_COMPONENT_MICROPYTHON_ENABLE)
+         )
+ 
+     abspath(QSTR_SRCS_FULL_PATH ${QSTR_SRCS})
++    # Windows build: the argument list exceeds the 32 KB command-line limit, so pass it in a response file.
++    set(_qstr_rsp_list ${QSTR_GEN_EXTRA_CFLAGS} ${cmd_param_cflag} ${cmd_param_cinclude} "-DFFCONF_H=\\\"${mpy_core_dir}/lib/oofatfs/ffconf.h\\\"" ${QSTR_SRCS_FULL_PATH} ${QSTR_GLOBAL_DEPENDENCIES})
++    string(REPLACE ";" "\n" _qstr_rsp_text "${_qstr_rsp_list}")
++    file(MAKE_DIRECTORY ${mpy_build_gen_header_dir})
++    file(WRITE ${mpy_build_gen_header_dir}/qstr_i_last.rsp "${_qstr_rsp_text}\n")
+     add_custom_target(gen_qstr_i_last 
+-            COMMAND ${CMAKE_C_COMPILER} -E ${QSTR_GEN_EXTRA_CFLAGS} ${cmd_param_cflag} ${cmd_param_cinclude} -DFFCONF_H="${mpy_core_dir}/lib/oofatfs/ffconf.h" ${QSTR_SRCS_FULL_PATH} ${QSTR_GLOBAL_DEPENDENCIES} > ${mpy_build_gen_header_dir}/qstr.i.last
++            COMMAND ${CMAKE_C_COMPILER} -E @${mpy_build_gen_header_dir}/qstr_i_last.rsp > ${mpy_build_gen_header_dir}/qstr.i.last
+             DEPENDS gen_module_defs ${QSTR_GLOBAL_DEPENDENCIES} ${QSTR_SRCS}
+             VERBATIM
+         )
+diff --git a/components/micropython/port/src/omv/py/py_image.c b/components/micropython/port/src/omv/py/py_image.c
+index 84879aceb..9a15f8ebc 100644
+--- a/components/micropython/port/src/omv/py/py_image.c
++++ b/components/micropython/port/src/omv/py/py_image.c
+@@ -1032,7 +1032,7 @@ static mp_obj_t py_image_compress(size_t n_args, const mp_obj_t *args, mp_map_t
+ {
+     image_t *arg_img = py_helper_arg_to_image_mutable_bayer(args[0]);
+     int arg_q = py_helper_keyword_int(n_args, args, 1, kw_args, MP_OBJ_NEW_QSTR(MP_QSTR_quality), 50);
+-    PY_ASSERT_TRUE_MSG((1 <= arg_q) && (arg_q <= 100), "Error: 1 <= quality <= 100!");
++    PY_ASSERT_TRUE_MSG((1 <= arg_q) && (arg_q <= 300), "Error: 1 <= quality <= 300 (101-200 fast 4:2:0, 201-300 + auto-levels)!");
+ 
+     uint64_t size;
+     fb_alloc_mark();
+diff --git a/tools/cmake/compile.cmake b/tools/cmake/compile.cmake
+index e8ee7c93c..b7b33b75d 100644
+--- a/tools/cmake/compile.cmake
++++ b/tools/cmake/compile.cmake
+@@ -257,6 +257,10 @@ macro(project name)
+         set(CMAKE_READELF  "readelf${EXT}")
+     endif()
+     
++    set(CMAKE_SYSTEM_NAME Generic)
++    set(CMAKE_C_COMPILER_WORKS 1)
++    set(CMAKE_CXX_COMPILER_WORKS 1)
++    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+     # Declare project
+     _project(${name} ASM C CXX)
+ 
+diff --git a/tools/cmake/gen_binary.cmake b/tools/cmake/gen_binary.cmake
+index 2a5f8d128..26e7d9972 100644
+--- a/tools/cmake/gen_binary.cmake
++++ b/tools/cmake/gen_binary.cmake
+@@ -1,6 +1,8 @@
+ 
+-set(CMAKE_C_LINK_EXECUTABLE "<CMAKE_C_COMPILER> <CMAKE_C_LINK_FLAGS> <OBJECTS> -o <TARGET>.elf <LINK_LIBRARIES>")
+-set(CMAKE_CXX_LINK_EXECUTABLE "<CMAKE_CXX_COMPILER> <CMAKE_CXX_LINK_FLAGS> <OBJECTS> -o <TARGET>.elf <LINK_LIBRARIES>")
++# CMake 4 no longer expands <CMAKE_..._LINK_FLAGS> here: put the flags in the rule itself.
++string(REPLACE ";" " " _mp_link_flags "${CMAKE_C_LINK_FLAGS}")
++set(CMAKE_C_LINK_EXECUTABLE "<CMAKE_C_COMPILER> ${_mp_link_flags} <OBJECTS> -o <TARGET>.elf <LINK_LIBRARIES>")
++set(CMAKE_CXX_LINK_EXECUTABLE "<CMAKE_CXX_COMPILER> ${_mp_link_flags} <OBJECTS> -o <TARGET>.elf <LINK_LIBRARIES>")
+ 
+ 
+ # Config toolchain
+diff --git a/components/micropython/core/mpy-cross/Makefile b/components/micropython/core/mpy-cross/Makefile
+index 2116cc670..d4d02d034 100644
+--- a/components/micropython/core/mpy-cross/Makefile
++++ b/components/micropython/core/mpy-cross/Makefile
+@@ -40,7 +40,7 @@ CC = clang
+ LDFLAGS_ARCH = -Wl,-map,$@.map -Wl,-dead_strip
+ else
+ # Use gcc syntax for map file
+-LDFLAGS_ARCH = -Wl,-Map=$@.map,--cref -Wl,--gc-sections
++LDFLAGS_ARCH = -Wl,--gc-sections
+ endif
+ LDFLAGS = $(LDFLAGS_MOD) $(LDFLAGS_ARCH) -lm $(LDFLAGS_EXTRA)
+ 
+@@ -51,7 +51,7 @@ SRC_C = \
+ 
+ # Add fmode when compiling with mingw gcc
+ COMPILER_TARGET := $(shell $(CC) -dumpmachine)
+-ifneq (,$(findstring mingw,$(COMPILER_TARGET)))
++ifneq (,$(findstring windows,$(COMPILER_TARGET))$(findstring mingw,$(COMPILER_TARGET)))
+ 	SRC_C += ports/windows/fmode.c
+ endif
+ 
