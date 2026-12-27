@@ -19,7 +19,7 @@ class Reset(Exception):
 
 
 class Timer:
-    TIMER2, CHANNEL3, MODE_ONE_SHOT, UNIT_S = 2, 3, 0, 0
+    TIMER2, CHANNEL3, MODE_ONE_SHOT, MODE_PERIODIC, UNIT_S, UNIT_MS = 2, 3, 0, 1, 0, 1
     made = []
 
     def __init__(self, *a, **k):
@@ -258,6 +258,22 @@ class Test(unittest.TestCase):
         self.assertEqual(names, ["maixcam.py", "maixlink.py"])          # never boot.py, appupdate.py or the Wi-Fi file
 
 
+    def test_a_broken_log_file_is_left_alone_after_two_failures(self):
+        opened = []
+        real = open
+        def bad(p, *a, **k):
+            if str(p).endswith("bootlog.txt"):
+                opened.append(p); raise OSError(24)
+            return real(p, *a, **k)
+        import builtins
+        builtins.open = bad
+        try:
+            for _ in range(10):
+                self.u.log("x")
+        finally:
+            builtins.open = real
+        self.assertEqual(len(opened), 2)
+
     def test_power_cut_inside_a_state_save_keeps_the_record(self):
         self.u.boot(); self.run_offer(Esp32(self.bundle))
         st = self.state()
@@ -269,8 +285,14 @@ class Test(unittest.TestCase):
     def test_trial_timer_brings_the_old_program_back_on_the_next_start(self):
         self.u.boot(); self.run_offer(Esp32(self.bundle))
         self.u.boot()
+        kw = Timer.made[0].kw
+        self.assertEqual((kw["mode"], kw["unit"]), (Timer.MODE_PERIODIC, Timer.UNIT_MS))
+        ticks = self.u.TRIAL_S * 1000 // kw["period"]
+        for _ in range(ticks - 1):
+            kw["callback"](None)                                         # still inside the 10 minutes
+        self.assertEqual(self.state()["last"], "trial")
         with self.assertRaises(Reset):
-            Timer.made[0].kw["callback"](None)                           # 10 minutes and no proof
+            kw["callback"](None)                                         # 10 minutes and no proof
         self.u.boot()
         self.assertEqual(self.state()["last"], "rolled_back")
         self.assertEqual((self.d / "maixcam.py").read_text(), "# old maixcam.py\n")

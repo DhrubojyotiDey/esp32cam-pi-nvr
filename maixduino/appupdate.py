@@ -24,6 +24,7 @@ MANUAL = '/flash/app_manual'
 TRIAL_S = 600          # a new program must prove itself within this time (longer than the ESP32's 5 minutes,
                        # because a slow Wi-Fi chip start must not count as a bad program)
 MAX_STARTS = 2         # starts on trial before going back
+TICK_MS = 5000          # trial timer tick
 CONFIRM_S = 60         # pictures must reach the Pi for this long
 CONFIRM_FRAMES = 30
 UART_PIN = 6           # board_info.WIFI_TX: ESP32 UART0 TX
@@ -41,14 +42,23 @@ _timer = None
 _offer = None
 
 
+_log_fails = 0
+
+
 def log(*a):
+    global _log_fails
     print('APP', *a)
+    if _log_fails >= 2:          # a damaged log file: on this SPIFFS each failed open keeps a file handle,
+        return                   # and they run out (OSError 24, seen 2026-12-27), so stop trying until restart
     try:
         f = open('/flash/bootlog.txt', 'a')
-        f.write('app ' + ' '.join(str(x) for x in a) + '\n')
-        f.close()
+        try:
+            f.write('app ' + ' '.join(str(x) for x in a) + '\n')
+        finally:
+            f.close()
+        _log_fails = 0
     except Exception:
-        pass
+        _log_fails += 1
 
 
 # ---- state -----------------------------------------------------------------------------------------------
@@ -163,6 +173,16 @@ def _roll_back(s):
     _save(s)
 
 
+_ticks = 0
+
+
+def _trial_tick(t):
+    global _ticks
+    _ticks += 1
+    if _ticks * TICK_MS >= TRIAL_S * 1000:
+        _trial_over(t)
+
+
 def _trial_over(t):
     """No proof that pictures reach the Pi within TRIAL_S: the next start brings the old program back."""
     log('trial time over, restarting to bring the old program back')
@@ -178,8 +198,9 @@ def _trial_over(t):
 
 def boot():
     """Called by boot.py before the camera program starts."""
-    global _st, _timer, _last_info, _rec0, _offer, _buf, _t0
+    global _st, _timer, _last_info, _rec0, _offer, _buf, _t0, _ticks
     _last_info = _rec0 = _offer = None
+    _ticks = 0
     _buf, _t0 = b'', time.ticks_ms()
     s = _load()
     if s['last'] == 'installing':                # the power went while swapping
@@ -194,8 +215,9 @@ def boot():
             log('camera program', s['id'][:8], 'on trial, start', s['starts'])
             try:                                 # also when the new program never calls poll()
                 from machine import Timer
-                _timer = Timer(Timer.TIMER2, Timer.CHANNEL3, mode=Timer.MODE_ONE_SHOT, period=TRIAL_S,
-                               unit=Timer.UNIT_S, callback=_trial_over, start=True)
+                # MaixPy rejects one 600 s period ("Invalid period or div", seen 2026-12-27): tick every 5 s
+                _timer = Timer(Timer.TIMER2, Timer.CHANNEL3, mode=Timer.MODE_PERIODIC, period=TICK_MS,
+                               unit=Timer.UNIT_MS, callback=_trial_tick, start=True)
             except Exception as e:
                 log('no trial timer', e)
     if s['last'] != 'installing':

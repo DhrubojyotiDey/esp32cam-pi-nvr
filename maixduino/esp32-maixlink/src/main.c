@@ -57,7 +57,7 @@
 
 /* Wireless updates (2026-12-27). Raise the number with every change: the Pi offers only higher numbers. */
 #define FW_BOARD   "maixduino"
-#define FW_VERSION "maixlink-2"
+#define FW_VERSION "maixlink-3"
 static const char fw_tag[] = OTA_FILE_TAG(FW_BOARD, FW_VERSION);
 static volatile int64_t last_fwd_us;
 

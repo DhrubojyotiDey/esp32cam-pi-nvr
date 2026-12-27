@@ -81,7 +81,13 @@ BOOTLOG = '/flash/bootlog.txt'
 BOOT_NO = 0
 
 
+BLOG_FAILS = 0
+
+
 def blog(msg):
+    global BLOG_FAILS
+    if BLOG_FAILS >= 2:                   # damaged file: each failed open keeps a handle here (OSError 24, 2026-12-27)
+        return
     try:
         try:
             mode = 'a'
@@ -95,7 +101,9 @@ def blog(msg):
             mode = 'w'                    # SPIFFS here refuses 'a' on a missing file
         with open(BOOTLOG, mode) as f:
             f.write('b%d t%d %s\n' % (BOOT_NO, time.ticks_ms() // 1000, msg))
+        BLOG_FAILS = 0
     except Exception as e:
+        BLOG_FAILS += 1
         print('MC bootlog err', e)
 
 
