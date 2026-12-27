@@ -686,3 +686,23 @@ OK
 | empty scene | 0.32 | |
 
 So it would have reported none of them, and a lower limit would not help. The pictures had been compressed twice, and people were close and cut off by the edge. NanoDet on the Pi gave the same pictures 0.38 to 0.59. Whether the board's model gets its picture in the right form is still being checked.
+
+### 2026-12-27 evening: damaged pictures under three conditions, bell notice, clean-up list
+**S3 on `s3-2.1`, `tools/broken_by_setting.py`,** three turns of about 65 s per condition, in the dark, RSSI -40 to -42, no restart:
+
+| Condition | Damaged |
+|---|---|
+| normal | 76 of 4798 = 1.6 % |
+| quiet: person detection nearly off, gain read about 6 times instead of once a second | 65 of 4881 = 1.3 % |
+| bus | 68 of 4888 = 1.4 % |
+
+Single turns range from 1.1 to 1.7 % in every condition, so none of them is the cause.
+
+**Bell notice when a camera stops (`pi/outages.py`), installed on the Pi at 19:21 IST.** With a pretend camera: the notice came 122 s after the camera stopped, once, and changed to "is back" 26 s after its return. On the Pi, where the MaixDuino has been off since 15:58:
+```
+19:22:05 outages: []
+19:24:20 one entry: maixduino-gc0328, from 19:22:01, "to": null; still exactly one at 19:25:44
+```
+The recorders were not restarted. Pi idle 39 % before and 40 % after.
+
+**Nightly clean-up, `merge_all.sh --list 2026-12-26` on the Pi, nothing changed:** all three cameras answered "has more than one picture size, keeping its segments unmerged", and there was no "would delete" line. The oldest recording and snapshot are from 10 December, so the first snapshots would go on 9 January (30 days) and the first unmerged recordings on 8 February (60 days). The `merge_daily.sh` on the Pi is the version of 10 December without the check for picture sizes: it would have joined 26 December into a file that does not play properly and deleted the segments. So the unit must not be repaired by hand; use `install_cleanup.sh`, which also brings the current scripts.

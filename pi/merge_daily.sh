@@ -26,17 +26,18 @@ OUT_DIR="$STORAGE_DIR/daily"
 OUT="$OUT_DIR/$DAY.mkv"
 
 merge_day() {
-  local files good=() sum=0 sizes="" list tmp dur d f
+  local files good=() sum=0 sizes="" list tmp dur info d f
   mapfile -t files < <(find "$SEG_DIR" -maxdepth 1 -name "cam_${DAY}_*.ts" 2>/dev/null | sort)
   if [ "${#files[@]}" -eq 0 ]; then echo "no segments for $DAY"; return 0; fi
   if [ -e "$OUT" ] && [ "${FORCE:-0}" != "1" ]; then echo "$OUT already exists (FORCE=1 to redo)"; return 0; fi
 
   # Only merge segments ffprobe can read; park unreadable ones in segments/bad
   for f in "${files[@]}"; do
-    d=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$f" 2>/dev/null | cut -d. -f1 || true)
-    if [ "${d:-0}" -gt 0 ] 2>/dev/null; then
+    info=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height:format=duration -of default=nw=1 "$f" 2>/dev/null || true)
+    d=$(sed -n 's/^duration=\([0-9]*\).*/\1/p' <<< "$info" | head -1)
+    if [ "${d:-0}" -gt 0 ]; then
       good+=("$f"); sum=$((sum + d))
-      sizes+="$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$f" | head -1)"$'\n'
+      sizes+="$(grep -E '^(width|height)=' <<< "$info" | sort -u | tr '\n' ' ')"$'\n'
     elif [ "$LIST_ONLY" = 1 ]; then
       echo "would move to $SEG_DIR/bad (unreadable): $f"
     else
