@@ -41,6 +41,7 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 
 - OV2640/OV3660/OV5640: camera JPEG, default XGA. Modules without JPEG (GC2145 and others): YUV capture, JPEG made on both cores, default VGA, at most SVGA.
 - Motion detection on a 40x30 grid, about 5 checks/s. Reports go to `POST /api/v1/detections` on the paired Pi (`engine: esp32`, `label: motion`).
+- `motion-12` (not yet on a camera): up to 5 saved Wi-Fi networks and changing between them, see [wifi-networks.md](wifi-networks.md).
 - `motion-11` (not yet on a camera): brightness and contrast work on the OV2640. That module keeps brightness, contrast, saturation and black and white in one set of registers with one byte that says which of them count, and each call of
   Espressif's driver sets this byte for itself alone. `motion-10` set the saturation last, so brightness and contrast were off, always. Now everything is written in one go. For an OV2640, `/status` shows the 11 registers as the camera holds them (`picture_regs`, hexadecimal; the first is that byte: `06` = colour, `1c` = black and white).
   With `motion-10` the picture was reported to stay in colour at night although the driver switches black and white on correctly. The cause is not known; `picture_regs` will tell whether the camera kept the setting.
@@ -66,6 +67,8 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 ## ESP32-S3 camera (`firmware/s3-ov3660-bench`)
 ESP-IDF v6.0. `s3-1.6` (on the board since 2026-12-27) has the same `/settings`, `/info` and `/ai` as the ESP32-CAM, night mode, a frame rate limit (`fps`), wiring detection for two S3 boards (the one that worked is remembered),
 and works with modules without JPEG (YUV, compressed on the board, at most VGA). `/set` and `/status` still work; `sat`, `con` and `ae_level` there are the base picture, `/settings` works on top of it.
+
+`s3-1.9` (not yet on a camera): up to 5 saved Wi-Fi networks and changing between them, see [wifi-networks.md](wifi-networks.md). The attempts to connect again now follow the same waits as on the ESP32-CAM.
 
 `s3-1.8` (not yet on a camera) comes back by itself. On 2026-12-27 the S3 was off the network from about 11:48 to 11:54 IST; why is not known. Up to `s3-1.7` nothing helped if connecting again failed or if a connection carried nothing:
 - **Restart after 60 s without Wi-Fi**, as on the ESP32-CAM, with a new attempt to connect every 20 s before that. Also after 60 s in which the router did not answer pings and no picture data got out. Not during an update. A router that never answers pings is not counted.

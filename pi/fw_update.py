@@ -32,6 +32,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import camera_address
 import fw_build
 
 CONF_DIR = Path(os.environ.get("CONF_DIR", "/etc/esp32cam-nvr.d"))
@@ -256,7 +257,7 @@ def _is(cid, host, timeout=5):
 
 def _scan(cid):
     """Looks for a camera whose address has changed. At most every 2 minutes per camera."""
-    if time.time() - _LAST_SCAN.get(cid, 0) < 120:
+    if time.time() - _LAST_SCAN.get(cid, 0) < 120 or not camera_address.may_search(cid, 40):      # a recorder may have just done it
         return None
     _LAST_SCAN[cid] = time.time()
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -271,6 +272,7 @@ def _scan(cid):
         for host, st in ex.map(lambda h: (h, _is(cid, h, 1)), [str(h) for h in net.hosts()]):
             if st:
                 _HOSTS[cid] = host
+                camera_address.put(cid, host)
                 return st
     return None
 
@@ -278,7 +280,7 @@ def _scan(cid):
 def look(cid, cam, scan=True):
     """Current state of a camera, None when it does not answer."""
     unnamed = None
-    for host in dict.fromkeys(h for h in (_HOSTS.get(cid), cam["host"], cid + ".local") if h):
+    for host in dict.fromkeys(h for h in (_HOSTS.get(cid), camera_address.get(cid), cam["host"], cid + ".local") if h):
         st = _is(cid, host)
         if st:
             _HOSTS[cid] = host

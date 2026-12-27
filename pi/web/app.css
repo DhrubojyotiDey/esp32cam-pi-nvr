@@ -167,3 +167,21 @@ dialog h2{font-size:20px}
 .steps .ok::before{content:"✓";background:var(--accent);border-color:var(--accent);color:#fff;font-size:11px;line-height:14px;text-align:center}
 .steps .now{color:inherit;font-weight:600}.steps .now::before{border-color:var(--accent);border-top-color:transparent;animation:spin .9s linear infinite}
 .join progress{width:100%;height:8px;margin-top:6px;accent-color:var(--accent)}
+
+/* Wi-Fi */
+.bars{display:inline-flex;align-items:flex-end;gap:2px;height:12px;margin-left:8px;vertical-align:-1px}
+.bars i{width:3px;border-radius:1px;background:currentColor;opacity:.3}.bars i.on{opacity:1}
+.bars i:nth-child(1){height:4px}.bars i:nth-child(2){height:7px}.bars i:nth-child(3){height:9px}.bars i:nth-child(4){height:12px}
+.bars[data-n="1"] i.on{background:#ff8a5c}
+.netrow{display:flex;align-items:center;gap:14px;width:100%;min-height:58px;padding:10px 16px;margin-bottom:20px;border-radius:16px;box-shadow:var(--up-s);text-align:left;font-weight:600}
+.netrow:active{box-shadow:var(--in)}.netrow>span:nth-child(2){flex:1}.netrow small{display:block;font-weight:400;color:var(--soft);font-size:13px}
+.netrow .bars,.netnow .bars,.fwcam .bars,.net .bars{margin:0;flex:none}
+.netnow{display:flex;align-items:center;gap:18px;padding:14px 18px;border-radius:18px;box-shadow:var(--in)}.netnow strong{display:block;font-size:17px;overflow-wrap:anywhere}
+.netnow .bars{height:30px;gap:4px}.netnow .bars i{width:7px;border-radius:2px}
+.netnow .bars i:nth-child(1){height:9px}.netnow .bars i:nth-child(2){height:16px}.netnow .bars i:nth-child(3){height:23px}.netnow .bars i:nth-child(4){height:30px}
+#wf-move .join{margin:16px 0 0}#wf-move .err{display:block;margin:2px 0;font-size:14px}.vbar .bars{margin:0 8px 0 0}#wf-list{margin-top:10px}#wf h3{font-size:16px;margin:18px 0 8px}#wf .fwcam .bars{display:inline-flex}#wf .fwcam strong{overflow-wrap:anywhere}#wf .fwcam .btn{padding:10px 14px}
+.nets{display:grid;gap:8px;max-height:216px;overflow:auto;padding:4px}
+.net{display:flex;align-items:center;gap:14px;min-height:44px;padding:8px 14px;border-radius:14px;box-shadow:var(--up-s);text-align:left;font-weight:600}.net span:nth-child(2){flex:1;overflow-wrap:anywhere}.net small{color:var(--soft);font-weight:400}
+#wf fieldset{border:0;margin:0 0 16px;padding:0}#wf legend{font-weight:600;padding:0;margin-bottom:4px}
+.tick{display:flex;align-items:center;gap:12px;min-height:44px}.tick input{width:22px;height:22px;accent-color:var(--accent);margin:0;flex:none}
+#wf-err{margin:0 0 12px;font-size:14px}

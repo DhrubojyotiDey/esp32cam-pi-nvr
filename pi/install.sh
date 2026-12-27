@@ -11,6 +11,7 @@ apt-get install -y ffmpeg python3-opencv python3-numpy
 
 install -d /opt/esp32cam-nvr /etc/esp32cam-nvr.d
 install -m 755 "$HERE/cam_nvr.py" "$HERE/cam_discover.py" "$HERE/merge_daily.sh" "$HERE/merge_all.sh" /opt/esp32cam-nvr/
+install -m 644 "$HERE/view.py" "$HERE/camera_address.py" /opt/esp32cam-nvr/      # used by cam_nvr.py
 
 if [ ! -f /etc/esp32cam-nvr.env ]; then
   install -o "$RUN_USER" -m 600 "$HERE/esp32cam-nvr.env" /etc/esp32cam-nvr.env

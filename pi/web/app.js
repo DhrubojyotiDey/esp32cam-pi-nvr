@@ -53,6 +53,15 @@ function play(img, url) {
 // ---------- home ----------
 const ago = s => s == null ? "No picture yet" : s < 90 ? `Last picture ${Math.round(s)} s ago` : s < 5400 ? `Last picture ${Math.round(s / 60)} min ago` : `Last picture ${Math.round(s / 3600)} h ago`;
 const label = c => c.sensor && !c.name.includes(c.sensor) ? c.sensor : c.board || (c.sensor ? "" : "Not identified yet");
+// Signal strength: how good, in four steps, and in words.
+const SIGNAL = [[-55, "Strong signal"], [-67, "Good signal"], [-75, "Fair signal"], [-999, "Weak signal"]];
+const signal = r => { const i = SIGNAL.findIndex(([least]) => r >= least); return { bars: 4 - i, text: SIGNAL[i][1] } };
+function bars(r) {
+  const n = signal(r), b = el("span", { className: "bars", role: "img", title: `${n.text}, ${r} dBm` }, ...[1, 2, 3, 4].map(k => el("i", { className: k <= n.bars ? "on" : "" })));
+  b.setAttribute("aria-label", n.text); b.dataset.n = n.bars; return b;
+}
+// A line of facts with the bars. In the enlarged view they come first, because a phone cuts off the end of the line.
+const facts = (p, list, c, first) => { const b = c.online && c.rssi ? [bars(c.rssi)] : [], t = list.filter(Boolean).join(" · "); p.replaceChildren(...(first ? [...b, t] : [t, ...b])) };
 // The button switches between On and Off, so that "off" always brings the colour back. Auto is chosen in the Position tab.
 function toggleNight(c) {
   const was = val(c, "night");
@@ -80,7 +89,7 @@ function drawGrid() {
     if (i < 4) play(img, show ? src(c.id, "stream", { w: 640, fps: 6 }) : "");
     else if (show && Date.now() - (img.last || 0) > 1500) { img.last = Date.now(); img.src = src(c.id, "preview.jpg", { w: 640, t: img.last }) }
     img.hidden = !c.online; $(".dead", e).hidden = c.online; $(".dead strong", e).textContent = c.updating ? "Updating firmware" : "Camera is offline"; $(".dead span", e).textContent = c.updating ? STATES[c.updating] : ago(c.frame_age_s);
-    $("h2", e).textContent = c.name; $(".meta p", e).textContent = [label(c), c.online && `${Math.round(c.fps)} fps`].filter(Boolean).join(" · ");
+    $("h2", e).textContent = c.name; facts($(".meta p", e), [label(c), c.online && `${Math.round(c.fps)} fps`], c);
     $(".open", e).setAttribute("aria-label", `Open ${c.name}`);
     const n = $(".pill", e); n.setAttribute("aria-pressed", val(c, "night") === "on"); $("span", n).textContent = nightText(c);
     $(".tags", e).innerHTML = (c.online && !c.updating ? `<span class="tag live">Live</span>` : `<span class="tag">${c.updating ? "Updating" : "Offline"}</span>`) + (c.recording ? `<span class="tag recording">Rec</span>` : "") + (c.online && c.motion ? `<span class="tag move">Motion</span>` : "");
@@ -161,18 +170,20 @@ function drawTab() {
     t.innerHTML = `<p class="soft">Loading…</p>`; drawDetect(c.id);
   } else {
     t.innerHTML = `<div class="field"><label class="lab" for="cam-name">Name</label><input type="text" id="cam-name" maxlength="40" value="${esc(c.name)}"></div>`
+      + (c.push ? "" : `<button class="netrow" id="net" data-a="wifi"><span class="place"></span><span>Wi-Fi<small></small></span><i data-i="right"></i></button>`)
       + (k.framesize ? `<div class="field"><label class="lab" for="f-size">Resolution</label><select id="f-size" data-sel="framesize">${k.framesize.options.map(o => `<option>${o}</option>`).join("")}</select><p class="hint">The new picture can take about 20 seconds to appear. The recording has a short gap meanwhile.</p><p class="err" hidden></p></div>` : "")
       + (k.quality ? `<div class="field"><label class="lab" for="f-q">Picture detail</label><select id="f-q" data-sel="quality"><option value="10">Best</option><option value="15">High</option><option value="25">Medium</option><option value="40">Low, smoothest on weak Wi-Fi</option></select></div>` : "")
       + (k.fps ? `<div class="field"><label class="lab" for="s-fps">Frame rate limit<output></output></label><input type="range" id="s-fps" data-k="fps" min="1" max="${k.fps.max}" step="1"></div>` : "")
       + `<div id="dev"></div><dl class="kv" id="kv"></dl><div class="btns" style="margin-top:20px"><button class="btn danger" data-a="remove">Remove from page</button></div>`;
-    if (dev) startDev(c.id);
+    drawIcons(t); if (dev) startDev(c.id);
   }
   syncViewer();
 }
 function syncViewer() {
   if (!open) return; const c = cam(open), v = $("#viewer"); if (!c || v.hidden) return;
   $(".vbar h2", v).textContent = c.name;
-  $(".vbar p", v).textContent = [label(c), c.online ? `${Number(c.fps).toFixed(1)} fps` : "Offline", c.recording && "Recording", c.motion && "Motion"].filter(Boolean).join(" · ");
+  facts($(".vbar p", v), [label(c), c.online ? `${Number(c.fps).toFixed(1)} fps` : "Offline", c.recording && "Recording", c.motion && "Motion"], c, true);
+  const net = $("#net", v); if (net) { $("small", net).textContent = c.rssi ? `${signal(c.rssi).text}, ${c.rssi} dBm` : "Signal strength not known yet"; $(".place", net).replaceChildren(...(c.rssi ? [bars(c.rssi)] : [])) }
   const img = $(".stage img", v); play(img, c.online && !document.hidden ? src(c.id, "stream", { full: 1 }) : ""); img.hidden = !c.online;
   if (c.width) $(".stage", v).style.setProperty("--ar", `${c.width}/${c.height}`);
   $(".stage .dead", v).hidden = c.online; $(".stage .dead strong", v).textContent = c.updating ? "Updating firmware" : "Camera is offline"; $(".stage .dead span", v).textContent = c.updating ? STATES[c.updating] : ago(c.frame_age_s);
@@ -185,7 +196,7 @@ function syncViewer() {
   $$("[data-sel]", v).forEach(s => { if (document.activeElement === s) return; const x = val(c, s.dataset.sel); s.value = x; if (s.dataset.sel === "quality") s.value = [10, 15, 25, 40].reduce((a, b) => Math.abs(b - x) < Math.abs(a - x) ? b : a) });
   $$(".err", v).forEach(e => { const f = e.closest(".field").querySelector("[data-k],[data-sel]"), m = f && c.errors[f.dataset.k || f.dataset.sel]; e.hidden = !m; e.textContent = m || "" });
   const kv = $("#kv", v);
-  if (kv) kv.innerHTML = [["Camera ID", c.id], ["Sensor", c.sensor || "Unknown"], ["Picture", c.width ? `${c.width} × ${c.height}` : "–"], ["Settings in step", c.errors.camera || c.errors.pi || (Object.keys(c.errors).length ? "Not all" : "Yes")],
+  if (kv) kv.innerHTML = [["Camera ID", c.id], ...(c.push ? [["Wi-Fi", "Set over USB only"]] : []), ["Sensor", c.sensor || "Unknown"], ["Picture", c.width ? `${c.width} × ${c.height}` : "–"], ["Settings in step", c.errors.camera || c.errors.pi || (Object.keys(c.errors).length ? "Not all" : "Yes")],
     ...(dev ? [["Picture work on Pi", c.view_ms != null ? c.view_ms + " ms per frame" : "–"], ["Pi object check", c.pi_inference_ms ? Math.round(c.pi_inference_ms) + " ms" : "–"], ["Viewers", c.viewers ?? "–"], ["Pi processor", sys.cpu_pct != null ? sys.cpu_pct + " %" : "–"], ["Pi load", sys.load != null ? `${sys.load} on ${sys.cores} cores` : "–"], ["Pi temperature", sys.temp_c ? sys.temp_c + " °C" : "–"], ...boardRows] : [])]
     .map(([a, b]) => `<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join("");
 }
@@ -518,6 +529,80 @@ $("#sheet").addEventListener("change", e => {
   if (v === "custom") { suTested = false; suError = ""; drawSetup() } else testWiring({ wiring: v });
 });
 
+// ---------- Wi-Fi of a camera (wifi_networks.py on the Pi; the camera keeps the networks) ----------
+let wf = null, wfTimer, wfBusy = false;        // wf: { id, data }
+const WF_WHY = { password: "The password was not accepted.", missing: "The camera could not find this network. It uses 2.4 GHz networks only.", no_address: "The network gave the camera no address.",
+  no_pi: "The Pi could not reach the camera there. Both must be on the same home network.", failed: "The connection did not hold.", lost: "The camera has not come back yet. It keeps trying its saved networks by itself." };
+const WF_LAST = { ok: "Worked last time", new: "Not tried yet", password: "Password not accepted", missing: "Not found last time", no_address: "Gave no address", no_pi: "Pi not reachable from there", failed: "Connection did not hold" };
+const wfOpen = () => $("#sheet").open && $("#wf") && wf;
+const wfUrl = () => `/api/v2/cameras/${wf.id}/wifi`;
+function put(box, html) { if (box.dataset.html !== html) { box.innerHTML = html; box.dataset.html = html; $$("[data-rssi]", box).forEach(e => e.replaceWith(bars(+e.dataset.rssi))) } }
+const barsAt = r => r ? `<span data-rssi="${Number(r)}"></span>` : "";
+function wifiSheet(c) {
+  wf = { id: c.id, data: null };
+  const others = cams.filter(x => x.id !== c.id && !x.push);
+  sheet(`Wi-Fi of ${esc(c.name)}`, `<div id="wf"><div id="wf-now"><p class="soft">Loading…</p></div><div id="wf-move" aria-live="polite"></div><div id="wf-list"></div>
+    <form id="wf-add" hidden autocomplete="off"><h3>Add a network</h3><div id="wf-found"></div>
+      <div class="field"><label class="lab" for="wf-ssid">Network name</label><input type="text" id="wf-ssid" maxlength="32" autocapitalize="off" autocorrect="off" spellcheck="false" required></div>
+      <div class="field"><label class="lab" for="wf-pass">Password</label><input type="password" id="wf-pass" maxlength="63" autocomplete="new-password"><p class="hint">Leave it empty for an open network. The password goes to the camera and is not kept on the Pi. It can't be shown again.</p></div>
+      ${others.length ? `<fieldset><legend>Also save it on</legend>${others.map(x => `<label class="tick"><input type="checkbox" value="${esc(x.id)}"><span>${esc(x.name)}</span></label>`).join("")}</fieldset>` : ""}
+      <p class="err" id="wf-err" role="alert" hidden></p><div class="btns"><button class="btn main" name="use">Save and use now</button><button class="btn" name="save">Save only</button></div></form></div>`);
+  $("#wf-add").onsubmit = wfAdd; loadWifi();
+}
+async function loadWifi() {
+  clearTimeout(wfTimer); if (!wfOpen()) return;
+  const id = wf.id;
+  try { const x = await api(wfUrl()); if (wfOpen() && wf.id === id) { wf.data = x; wf.error = "" } } catch (e) { if (wf) wf.error = e.message }
+  if (wfOpen()) { drawWifi(); clearTimeout(wfTimer); wfTimer = setTimeout(loadWifi, 2000) }
+}
+function drawWifi() {
+  const d = wf.data, m = d?.move, run = m?.state === "running", lock = run || wfBusy ? "disabled" : "";
+  if (!d || d.loading) return put($("#wf-now"), `<p class="${wf.error ? "err" : "soft"}">${wf.error ? "Not available: " + esc(wf.error) : "Asking the camera…"}</p>`);
+  const s = d.rssi && signal(d.rssi);
+  put($("#wf-now"), `<div class="netnow">${barsAt(d.rssi)}<div><strong>${esc(d.network || (s ? s.text : "Not connected"))}</strong><span class="soft">${s ? `${d.network ? s.text + ", " : ""}${d.rssi} dBm${d.channel ? `, channel ${Number(d.channel)}` : ""}` : run ? "The camera is changing its network" : "The camera does not answer right now"}</span></div></div>`
+    + (s?.bars === 1 ? `<p class="hint">With a weak signal the picture gets slower. Move the camera nearer to the router, or add a network that is closer to it.</p>` : "")
+    + (d.problem ? `<p class="err">${esc(d.problem)}</p>` : "")
+    + (d.needs ? `<p style="margin-top:14px">Changing the Wi-Fi from here needs firmware ${esc(d.needs)}. This camera runs ${esc(d.version || "an older version")}. When the new version is ready, it is offered under Notifications.</p>` : ""));
+  const to = esc(m?.to);
+  put($("#wf-move"), !m || (m.state !== "running" && m.ago > 600) ? "" : run ? `<div class="join"><div class="busy"><span class="spin"></span><div><strong>Changing to ${to}</strong><span class="soft" style="margin-bottom:0">This takes up to 3 minutes. If it doesn't work, the camera goes back to its old network by itself. Keep it powered.</span></div></div></div>`
+    : m.state === "ok" ? `<div class="join"><strong>The camera now uses ${to}</strong><span class="soft" style="margin-bottom:0">The Pi reaches it there. The picture may need up to a minute to come back.</span></div>`
+    : `<div class="join"><strong>Not changed to ${to}</strong><span class="err">${WF_WHY[m.why] || WF_WHY.failed}</span>${m.why === "lost" ? "" : `<span class="soft" style="margin-bottom:0">The camera is back on ${esc(d.network || "its old network")}.</span>`}</div>`);
+  const near = Object.fromEntries((d.found || []).map(f => [f.ssid, f.rssi]));
+  put($("#wf-list"), !d.saved ? "" : `<button class="sw" role="switch" data-wf="auto" aria-checked="${!!d.auto}" ${lock}><span>Choose the network by itself<small>${d.auto ? "Changes to a saved network that is clearly stronger" : `Stays on ${esc(d.fixed)} while it works`}</small></span></button>
+    <h3>Saved networks</h3>${d.saved.map(n => { const here = n.ssid === d.network, r = here ? d.rssi : near[n.ssid];
+      return `<div class="fwcam">${barsAt(r)}<div><strong>${esc(n.ssid)}</strong><span class="soft">${here ? "In use" : WF_LAST[n.last] || ""}${n.open ? ", no password" : ""}</span></div>${here ? "" : `<button class="btn main" data-wf="use" data-ssid="${esc(n.ssid)}" ${lock}>Use now</button><button class="btn" data-wf="forget" data-ssid="${esc(n.ssid)}" ${lock}>Delete</button>`}</div>` }).join("")}`);
+  $("#wf-add").hidden = !d.saved || run;
+  if (!d.saved) return;
+  const fresh = (d.found || []).filter(f => !d.saved.some(n => n.ssid === f.ssid)).sort((a, b) => b.rssi - a.rssi);
+  put($("#wf-found"), (fresh.length ? `<div class="nets">${fresh.map(f => `<button type="button" class="net" data-pick="${esc(f.ssid)}">${barsAt(f.rssi)}<span>${esc(f.ssid)}</span>${f.open ? `<small>Open</small>` : ""}</button>`).join("")}</div>` : d.scan_age_s >= 0 && !d.scanning ? `<p class="soft">The camera sees no other network here.</p>` : "")
+    + `<div class="btns" style="margin:10px 0 18px"><button type="button" class="btn" data-wf="scan" ${d.scanning ? "disabled" : lock}>${d.scanning ? "Looking…" : "Look for networks"}</button></div>`);
+  $$("button[name]", $("#wf-add")).forEach(b => b.disabled = wfBusy);
+}
+async function wfSend(body) {
+  wfBusy = true; drawWifi();
+  try { const r = await api(wfUrl(), body); if (wfOpen()) wf.data = r.wifi; return r } finally { wfBusy = false; if (wfOpen()) { drawWifi(); clearTimeout(wfTimer); wfTimer = setTimeout(loadWifi, 2000) } }
+}
+async function wfAdd(e) {
+  e.preventDefault();
+  const use = e.submitter?.name !== "save", err = $("#wf-err"), pass = $("#wf-pass"), ssid = $("#wf-ssid").value; err.hidden = true;
+  try {
+    const r = await wfSend({ do: "add", ssid, password: pass.value, use, cameras: $$("#wf-add input:checked").map(x => x.value) });
+    const bad = Object.entries(r.others).filter(([, t]) => t);
+    if (!use) toast(`${ssid} is saved`);
+    bad.forEach(([id, t]) => toast(`Not saved on ${cam(id)?.name || id}: ${t}`));
+    if (!wfOpen()) return;
+    pass.value = ""; $("#wf-ssid").value = ""; $$("#wf-add input:checked").forEach(x => x.checked = false);
+    if (use) $("#sheet").scrollTop = 0;
+  } catch (x) { err.textContent = x.message; err.hidden = false }
+}
+$("#sheet").addEventListener("click", async e => {
+  const b = e.target.closest("[data-wf],[data-pick]"); if (!b || !wf || b.disabled) return;
+  if (b.dataset.pick !== undefined) { $("#wf-ssid").value = b.dataset.pick; return $("#wf-pass").focus() }
+  const k = b.dataset.wf, ssid = b.dataset.ssid;
+  if (k === "forget" && !b.dataset.sure) { b.dataset.sure = 1; b.textContent = "Tap again"; return }
+  try { await wfSend(k === "auto" && wf.data.auto ? { do: "use", ssid: wf.data.network } : { do: k, ...(ssid && { ssid }) }); if (k === "use") $("#sheet").scrollTop = 0 } catch (x) { toast(x.message) }
+});
+
 // ---------- alerts and new cameras (from the hub) ----------
 let alerts = [], lastAlert = null;
 const alertCam = a => cam(a.camera)?.name || a.camera;
@@ -576,6 +661,7 @@ v.addEventListener("click", async e => {
   else if (d.a === "night") toggleNight(c); else if (d.a === "mirror") set(c.id, { mirror: !val(c, "mirror") }); else if (d.a === "rotate") set(c.id, { rotate: turned(val(c, "rotate"), 90, !!val(c, "mirror") !== !!val(c, "flip")) });
   else if (d.a === "reset") set(c.id, Object.fromEntries(Object.keys(NAMES).filter(k => c.controls[k]).map(k => [k, 0])));
   else if (d.a === "remove") sheet(`Remove ${esc(c.name)}?`, `<p>It disappears from this page. The Pi keeps recording it, and nothing is deleted. You can add it again with “Add camera assets”.</p><div class="btns su-nav"><button class="btn" data-close>Cancel</button><button class="btn danger" data-remove="${esc(c.id)}">Remove</button></div>`);
+  else if (d.a === "wifi") wifiSheet(c);
   else if (d.a === "rec") recordings(c);
   else if (d.a === "photo") { const a = document.createElement("a"); a.href = `/cam/${c.id}/snapshot.jpg`; a.download = `${c.id}-${new Date().toISOString().slice(0, 19).replace(/:/g, "-")}.jpg`; a.click() }
 });

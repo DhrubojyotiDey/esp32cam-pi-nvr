@@ -16,6 +16,7 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rw_timeout;15000000")
 
 import base64
 import concurrent.futures
+import http.client
 from collections import deque
 import ipaddress
 import socket
@@ -25,6 +26,7 @@ import urllib.request
 from urllib.parse import urlparse, urlunparse
 import json
 import queue
+import re
 import signal
 import subprocess
 import sys
@@ -37,6 +39,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import camera_address
 from view import View, clean as clean_view
 
 
@@ -460,6 +463,65 @@ def _is_cam(ip, port=80):
         return False
 
 
+def _who_answers(ip, port=80):
+    """True: our camera is there. False: nobody, or something else. None: it answers too slowly to tell, so it may be busy."""
+    try:
+        s = socket.create_connection((ip, port), 2)
+    except OSError:
+        return False
+    try:
+        c = http.client.HTTPConnection(ip, port)
+        c.sock = s
+        s.settimeout(3.5)
+        c.request("GET", "/info")
+        return json.loads(c.getresponse().read(400).decode(errors="replace")).get("id") == CAM_ID
+    except (OSError, http.client.HTTPException):
+        return None
+    except (ValueError, AttributeError):
+        return False
+    finally:
+        s.close()
+
+
+def _search():
+    """Looks through the local network for this camera. Gives up as soon as the camera is to be left alone."""
+    ex = concurrent.futures.ThreadPoolExecutor(48)
+    try:
+        hosts = [str(h) for h in _local_net().hosts()]
+        for ip, ok in zip(hosts, ex.map(_is_cam, hosts)):
+            if ok or on_hold():
+                return ip if ok else None
+    except OSError:
+        pass
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    return None
+
+
+def _fixed_address(host, look):
+    """CAM_URL holds an address, but the camera may have another one since, for example on another Wi-Fi network."""
+    global _cam_ip
+    known = _cam_ip or camera_address.get(CAM_ID) or host
+    if not look:
+        return known
+    for ip in dict.fromkeys((known, camera_address.get(CAM_ID) or host, host)):
+        there = _who_answers(ip)
+        if there:
+            _cam_ip = ip
+            camera_address.put(CAM_ID, ip)
+        if there is not False or on_hold():
+            return ip
+    if camera_address.may_search(CAM_ID, 40):
+        log(f"the camera is not at {known} any more, searching the network")
+        ip = _search()
+        if ip:
+            _cam_ip = ip
+            camera_address.put(CAM_ID, ip)
+            log(f"found camera at {ip}")
+            return ip
+    return known
+
+
 def _local_net():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -470,11 +532,13 @@ def _local_net():
     return ipaddress.ip_network(ip + "/24", strict=False)
 
 
-def current_cam_url():
-    """URL to open now: the configured one if it resolves, else a discovered board."""
+def current_cam_url(look=False):
+    """URL to open now: the configured one if it resolves, else a discovered board. look: make sure that the camera is there."""
     global _cam_ip
     u = urlparse(CAM_URL)
     host, port = u.hostname, u.port or 80   # port = the stream port; identity is checked on port 80
+    if CAM_SCAN and CAM_ID and re.fullmatch(r"[0-9.]+", host or ""):
+        return urlunparse(u._replace(netloc=f"{_fixed_address(host, look)}:{port}"))
     try:
         ip = socket.getaddrinfo(host, port, socket.AF_INET)[0][4][0]   # resolve here: ffmpeg's own mDNS lookup is flaky
         _cam_ip = None
@@ -581,7 +645,9 @@ def capture_loop():
             STOP.wait(0.2)
             continue
         HOLD["active"].clear()
-        url = current_cam_url()
+        url = current_cam_url(look=True)
+        if on_hold():
+            continue
         pair_camera(url)   # the camera only streams to the Pi it is paired with
         cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
         if not cap.isOpened():

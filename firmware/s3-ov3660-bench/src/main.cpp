@@ -12,7 +12,7 @@
 // - Optional detection on core 1: Espressif esp-dl human_face_detect (MSR+MNP) or pedestrian_detect
 //   (pico) on a scaled-down decode of every Nth frame. Results appear in /status, boxes in frame pixels.
 // - :80/update  new firmware over Wi-Fi from the Pi, see wireless_update.h. Wi-Fi and settings are kept.
-// - Wi-Fi: the SSID/password the NVR firmware saved in NVS ("wifi" namespace). Never printed.
+// - :80/wifi  saved Wi-Fi networks and moving between them, see wifi_networks.h. Names and passwords are never printed.
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,13 +45,14 @@ extern "C" {                              // these two lack it
 #include "ping/ping_sock.h"
 #include "wireless_update.h"
 #include "camera_module.h"
+#include "wifi_networks.h"
 
 #ifdef BUILD_BOARD                       // built by the Pi for one board, see camera_module.h
 #define FW_BOARD   BUILD_BOARD
 #else
 #define FW_BOARD   "esp32s3cam-n16r8"   // wireless updates are accepted only for the same board type
 #endif
-#define FW_VERSION "s3-1.8"
+#define FW_VERSION "s3-1.9"
 #ifndef BUILD_DETECT
 #define BUILD_DETECT 1                   // 0 = without face and person detection, for boards with little memory
 #endif
@@ -173,7 +174,9 @@ static bool from_pi(httpd_req_t *req)
     const uint8_t *b = a.sin6_family == AF_INET6 ? (const uint8_t *)&a.sin6_addr + 12
                                                  : (const uint8_t *)&((struct sockaddr_in *)&a)->sin_addr;
     snprintf(ip, sizeof ip, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
-    return !strcmp(ip, g_hub_ip);
+    if (strcmp(ip, g_hub_ip)) return false;
+    wn_pi_seen();
+    return true;
 }
 
 static const char *fs_name(framesize_t f)
@@ -832,7 +835,7 @@ static esp_err_t settings_handler(httpd_req_t *req)
 static void http_start(void)
 {
     httpd_config_t c = HTTPD_DEFAULT_CONFIG();
-    c.server_port = 80; c.max_uri_handlers = 12; c.ctrl_port = 32768; c.core_id = 0; c.stack_size = 8192;
+    c.server_port = 80; c.max_uri_handlers = 14; c.ctrl_port = 32768; c.core_id = 0; c.stack_size = 8192;
     httpd_handle_t h = nullptr;
     if (httpd_start(&h, &c) == ESP_OK) {
         static const httpd_uri_t page[] = {{"/settings", HTTP_GET, settings_handler, nullptr},
@@ -843,6 +846,7 @@ static void http_start(void)
         httpd_uri_t u3 = {}; u3.uri = "/capture"; u3.method = HTTP_GET; u3.handler = capture_handler;
         httpd_register_uri_handler(h, &u1); httpd_register_uri_handler(h, &u2); httpd_register_uri_handler(h, &u3);
         wu_register(h);
+        wn_register(h, from_pi);
     }
     httpd_config_t c2 = HTTPD_DEFAULT_CONFIG();
     c2.server_port = 81; c2.ctrl_port = 32769; c2.core_id = 0; c2.stack_size = 8192; c2.max_open_sockets = 3;
@@ -855,11 +859,10 @@ static void http_start(void)
 }
 
 // ---- coming back by itself ----
-// Restarts the board after a minute without Wi-Fi, or a minute in which the router did not answer and no picture got
+// Restarts the board after a minute without Wi-Fi (longer with several saved networks), or a minute in which the router did not answer and no picture got
 // out. The second is for a connection that looks fine but carries nothing. A router that never answers pings is not
 // counted. While an update is on trial, wireless_update.h decides instead.
 #define LINK_LOST_S 60
-static bool g_wifi_saved = false;            // there is a Wi-Fi to connect to
 static volatile uint32_t g_router = 0;       // its address
 static volatile int g_router_seen = -1;      // when it last answered, in seconds since the start; -1 = never
 RTC_NOINIT_ATTR static char s_why[32];       // survives a restart, but holds anything after a power cut
@@ -880,18 +883,15 @@ static void link_watch(void *)               // every 5 s from a timer; calls no
 {
     static uint32_t bytes = 0;
     const int now = seconds();
-    if (g_wifi_up || !g_wifi_saved || g_updating || wu_trial) s_down = now;
+    if (g_wifi_up || !wn.n || g_updating || wu_trial) s_down = now;
     if (bytes != c_sent_bytes || !g_wifi_up || g_updating || wu_trial) { bytes = c_sent_bytes; s_sent = now; }
-    if (now - s_down >= LINK_LOST_S) restart_because("no Wi-Fi");
+    if (now - s_down >= (int)(wn_patience_ms() / 1000)) restart_because("no Wi-Fi");
     if (g_router_seen >= 0 && now - g_router_seen >= LINK_LOST_S && now - s_sent >= LINK_LOST_S) restart_because("connection stuck");
 }
-static void link_poll(void)                 // every 5 s from the main loop: connects again, and keeps asking the router
+static void link_poll(void)                 // every 5 s from the main loop: keeps asking the router
 {
     static uint32_t asked = 0;
-    static int off = 0;
     static esp_ping_handle_t ping = nullptr;
-    off = g_wifi_up ? 0 : off + 1;
-    if (off && off % 4 == 0 && g_wifi_saved) esp_wifi_connect();       // in case the request after the loss failed
     if (!g_wifi_up || g_router == asked) return;
     if (ping) { esp_ping_stop(ping); esp_ping_delete_session(ping); ping = nullptr; }
     asked = 0; g_router_seen = -1;
@@ -917,23 +917,68 @@ static void link_watch_start(void)
 }
 // ---- end of coming back by itself ----
 
-// ---- Wi-Fi from the NVR firmware's saved settings ----
+// ---- Wi-Fi: the radio for wifi_networks.h ----
+static volatile bool g_scan_done = false;
 static void on_wifi(void *, esp_event_base_t base, int32_t id, void *data)
 {
-    if (base == WIFI_EVENT && (id == WIFI_EVENT_STA_START || id == WIFI_EVENT_STA_DISCONNECTED)) {
-        if (id == WIFI_EVENT_STA_DISCONNECTED) {
-            const int reason = ((wifi_event_sta_disconnected_t *)data)->reason;
-            if (g_wifi_up) { c_wifi_down++; g_wifi_reason = reason; }      // else a failed attempt to connect
-            g_wifi_up = false;
-            printf("WIFI_DOWN %d\n", reason);
-        }
-        esp_wifi_connect();
+    if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
+        g_scan_done = true;
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        const int reason = ((wifi_event_sta_disconnected_t *)data)->reason;
+        if (g_wifi_up) { c_wifi_down++; g_wifi_reason = reason; }      // else a failed attempt to connect
+        g_wifi_up = false;
+        printf("WIFI_DOWN %d\n", reason);
+        wn_on_lost(reason);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
         g_router = e->ip_info.gw.addr;
         g_wifi_up = true;
         printf("WIFI_UP " IPSTR "\n", IP2STR(&e->ip_info.ip));
+        wn_on_ip();
     }
+}
+static void radio_join(const WnNet &net, const WnSeen *ap)
+{
+    esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(100));                  // until the old connection is gone
+    wifi_config_t wc = {};
+    memcpy(wc.sta.ssid, net.ssid, strlen(net.ssid));             // 32 characters have no room for an end
+    memcpy(wc.sta.password, net.pass, strlen(net.pass));
+    wc.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;                  // the strongest access point, not the first one found
+    wc.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    if (ap) { wc.sta.bssid_set = true; memcpy(wc.sta.bssid, ap->bssid, 6); wc.sta.channel = ap->channel; }
+    const esp_err_t e = esp_wifi_set_config(WIFI_IF_STA, &wc);
+    memset(&wc, 0, sizeof wc);
+    if (e != ESP_OK) printf("WIFI set_config: %s\n", esp_err_to_name(e));
+    esp_wifi_connect();
+}
+static bool radio_scan(void)
+{
+    g_scan_done = false;
+    return esp_wifi_scan_start(nullptr, false) == ESP_OK;
+}
+static int radio_scanned(WnSeen *out, int max)
+{
+    if (!g_scan_done) return -1;
+    wifi_ap_record_t ap;
+    int n = 0;                                       // one by one, strongest first: a list of all would need much memory
+    while (n < max && esp_wifi_scan_get_ap_record(&ap) == ESP_OK) {
+        out[n] = {};
+        strlcpy(out[n].ssid, (const char *)ap.ssid, sizeof out[n].ssid);
+        out[n].rssi = ap.rssi; out[n].channel = ap.primary; out[n].open = ap.authmode == WIFI_AUTH_OPEN;
+        memcpy(out[n].bssid, ap.bssid, 6);
+        n++;
+    }
+    esp_wifi_clear_ap_list();
+    return n;
+}
+static bool radio_link(WnLink *out)
+{
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return false;
+    out->rssi = ap.rssi; out->channel = ap.primary;
+    memcpy(out->bssid, ap.bssid, 6);
+    return true;
 }
 
 static void wifi_start(void)
@@ -946,20 +991,10 @@ static void wifi_start(void)
     esp_wifi_set_storage(WIFI_STORAGE_RAM);
     esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi, nullptr);
     esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi, nullptr);
-    wifi_config_t wc = {};
-    nvs_handle_t h;
-    size_t sl = sizeof wc.sta.ssid, pl = sizeof wc.sta.password;
-    bool ok = nvs_open("wifi", NVS_READONLY, &h) == ESP_OK;
-    if (ok) {
-        ok = nvs_get_str(h, "ssid", (char *)wc.sta.ssid, &sl) == ESP_OK &&
-             nvs_get_str(h, "pass", (char *)wc.sta.password, &pl) == ESP_OK && wc.sta.ssid[0];
-        nvs_close(h);
-    }
-    printf(ok ? "WIFI_FROM_NVS\n" : "NEED_WIFI (no saved Wi-Fi in NVS)\n");
+    wn_begin({radio_join, [] { esp_wifi_connect(); }, radio_scan, radio_scanned, radio_link,
+              [] { return g_hub_ip[0] != 0; }, [] { return wu_trial || g_updating; }}, g_id);
+    printf(wn.n ? "WIFI_FROM_NVS\n" : "NEED_WIFI (no saved Wi-Fi in NVS)\n");
     esp_wifi_set_mode(WIFI_MODE_STA);
-    if (ok) esp_wifi_set_config(WIFI_IF_STA, &wc);
-    g_wifi_saved = ok;
-    memset(&wc, 0, sizeof wc);
     esp_wifi_set_ps(WIFI_PS_NONE);
     esp_wifi_start();
 }
@@ -984,9 +1019,11 @@ extern "C" void app_main(void)
     xTaskCreatePinnedToCore(det_task, "det", 16384, nullptr, 3, nullptr, 1);
     http_start();
     uint32_t lc = 0, ls = 0;
-    while (1) {
-        vTaskDelay(pdMS_TO_TICKS(5000));
+    for (int turn = 1;; turn++) {
+        vTaskDelay(pdMS_TO_TICKS(250));
         if (g_updating) continue;
+        wn_tick(esp_timer_get_time() / 1000);
+        if (turn % 20) continue;                     // the rest every 5 s
         wu_poll();
         link_poll();
         printf("STAT cap %.1f sent %.1f fps | %s q%d %lu B | det %d runs %lu hits %lu %.0f+%.0f ms | heap %u psram %u\n",

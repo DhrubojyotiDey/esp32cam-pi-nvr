@@ -614,3 +614,14 @@ night           on=18  48 48 80 80 20 20 20 06             on=1c  48 48 80 80 20
 ```
 
 So brightness and contrast were never switched on, and brightness was also overwritten by contrast. Black and white was already right in `motion-10`: why the picture kept its colour is open.
+
+### 2026-12-27 `motion-12` and `s3-1.9`: several Wi-Fi networks, without a camera
+**Nothing of this has run on a real camera or a real router yet.** Both firmwares and the starter for the ESP32-CAM compile; the starter for the S3 was not compiled again (only a comment in it changed).
+
+| Test | Result |
+|---|---|
+| `firmware/test_wifi_networks`: the network code on a PC with a pretend radio, 21 situations (wrong password, network gone, no Pi, weak signal, lost connection, forgetting, full list, 49 days) | all passed |
+| `pi/test_wifi_networks.py`: web app and recorder with pretend cameras, 14 tests (there and back with a new address, three kinds of failure, saving on two cameras, older firmware, no password in answers or the log) | all passed |
+| The page in Chromium at 1280x850 and 390x844, light and dark, with pretend cameras: look for networks, wrong password, then the right one | works, no script errors |
+
+Still to do on the cameras: a second network there and back, a wrong password, a network without the Pi, and whether looking around disturbs the stream.
