@@ -190,5 +190,41 @@ int main() {
   fresh({A, B}); t_ms = 0xFFFFFFFF - 60000; old_firmware("Home", "password-a"); power(); run(10); ask("do=add&ssid=Upstairs&pass=password-b&use=1"); 
   for (int i = 0; i < 100; i++) { t_ms += 250; if (join_at && t_ms - join_at < 1000) { join_at = 0; if (joining >= 0) { on = joining; wn_on_ip(); } else wn_on_lost(why); } if (on >= 0) wn_pi_seen(); if (scanning && t_ms - scan_until < 1000) scan_until = 0; wn_tick(t_ms); }
   CHECK(where() == "Upstairs/6" && has("\"state\":\"ok\""));
+  t_ms = 1000;
+  TEST("the Pi was off for a while: a good network is not given up");
+  for (int fixed : {0, 1}) for (int minutes : {4, 7, 10, 13, 60}) {
+    fresh({{"Home", "password-a", -50, 1}, {"Upstairs", "password-b", -74, 6}}); old_firmware("Home", "password-a"); power(); run(10); ask("do=add&ssid=Upstairs&pass=password-b");
+    if (fixed) ask("do=use&ssid=Home");
+    run(5); pi_up = false; power(); run(minutes * 60); pi_up = true; run(3600); CHECK(where() == "Home/1" && has("\"last\":\"ok\""));
+  }
+
+  TEST("the right password refused for a minute: tried again after half an hour");
+  fresh({{"Home", "password-a", -50, 1}, {"Upstairs", "password-b", -70, 6}}); old_firmware("Home", "password-a"); power(); run(10); ask("do=add&ssid=Upstairs&pass=password-b"); ask("do=use&ssid=Home"); run(5);
+  home[0].up = false; run(1); home[0].pass = "x"; home[0].up = true; run(60); CHECK(where() == "Upstairs/6"); home[0].pass = "password-a"; run(1500); CHECK(where() == "Upstairs/6");
+  run(5400); CHECK(where() == "Home/1");
+
+  TEST("a network that worked but has no Pi any more: tried ever more rarely");
+  fresh({{"Home", "password-a", -80, 1}, {"Upstairs", "password-b", -50, 6}}); old_firmware("Home", "password-a"); power(); run(10); ask("do=add&ssid=Upstairs&pass=password-b&use=1"); run(20);
+  CHECK(where() == "Upstairs/6"); ask("do=auto"); home[1].pi = false; power(); run(400); CHECK(where() == "Home/1");
+  { int away = 0; for (int s = 0; s < 24 * 3600; s++) { run(1); away += where() != "Home/1"; } printf("  away for %d s in 24 h\n", away); CHECK(away < 1200 && where() == "Home/1"); }
+
+  TEST("address and loss between two ticks");
+  fresh({A}); old_firmware("Home", "password-a"); power(); run(10); wn_offline(); for (int i = 0; i < 40 && wn.state != WN_JOIN; i++) run(0.25);
+  join_at = 0; joining = -1; on = -1; wn_on_ip(); wn_on_lost(200); run(40); CHECK(where() == "Home/1" && wn_is_online());
+
+  TEST("a stronger network that gives no address does not keep taking the camera away");
+  fresh({{"Home", "password-a", -76, 1}, {"Broken", "password-x", -50, 3, true, true, false}}); old_firmware("Home", "password-a"); power(); run(10); ask("do=add&ssid=Broken&pass=password-x");
+  { int away = 0; for (int s = 0; s < 4 * 3600; s++) { run(1); away += on < 0; } printf("  away for %d s in 4 h\n", away); CHECK(away < 200 && where() == "Home/1"); }
+
+  TEST("the connection is lost in the second before a move");
+  for (int k = 0; k < 8; k++) {
+    fresh({A, B}); old_firmware("Home", "password-a"); power(); run(10); ask("do=add&ssid=Upstairs&pass=password-b&use=1");
+    run(k * 0.25); home[0].up = false; run(60); CHECK(where() == "Upstairs/6"); home[0].up = true; run(20); CHECK(ask("do=use&ssid=Home") == ""); run(20); CHECK(where() == "Home/1");
+  }
+
+  TEST("a short loss while an update arrives");
+  fresh({A, B}); old_firmware("Home", "password-a"); power(); run(10); ask("do=add&ssid=Upstairs&pass=password-b"); held = true;
+  home[0].up = false; run(1); home[0].up = true; run(6); CHECK(where() == "Home/1");
+
   printf("ALL PASSED\n");
 }

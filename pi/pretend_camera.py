@@ -8,9 +8,9 @@ from urllib.parse import parse_qs
 
 
 class Camera:
-    def __init__(self, cid, port, air, network, fw="s3-1.9", join=0.2):
+    def __init__(self, cid, port, air, network, fw="s3-2.0", join=0.2, trial=20):
         """air: {network: (address, password, signal)}. A network without an address is one where the Pi can't reach it."""
-        self.id, self.port, self.air, self.fw, self.join = cid, port, air, fw, join
+        self.id, self.port, self.air, self.fw, self.join, self.trial = cid, port, air, fw, join, trial
         self.saved = [{"ssid": network, "pass": air[network][1], "last": "ok"}]
         self.now, self.fixed, self.scan_until, self.found_at = network, "", 0, 0
         self.move = {"state": "none", "why": "new", "auto": False, "to": ""}
@@ -104,7 +104,7 @@ class Camera:
         if why == "no_pi":
             self.move["state"], self.reached = "checking", threading.Event()
             self.now = n["ssid"]
-            if self.reached.wait(self.join * 10):
+            if self.reached.wait(self.trial):
                 why = "ok"
         n["last"] = why
         if why != "ok":

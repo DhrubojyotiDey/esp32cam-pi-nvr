@@ -52,7 +52,7 @@ extern "C" {                              // these two lack it
 #else
 #define FW_BOARD   "esp32s3cam-n16r8"   // wireless updates are accepted only for the same board type
 #endif
-#define FW_VERSION "s3-1.9"
+#define FW_VERSION "s3-2.0"
 #ifndef BUILD_DETECT
 #define BUILD_DETECT 1                   // 0 = without face and person detection, for boards with little memory
 #endif
@@ -559,6 +559,7 @@ static esp_err_t stream_handler(httpd_req_t *req)
     uint8_t *buf = nullptr; size_t cap = 0; uint32_t seq = 0;
     char hdr[ROOM];
     int packets = TCP_SND_BUF / TCP_MSS, video = 0;
+    from_pi(req);                                    // anyone may watch, but the Pi's recorder counts for wifi_networks.h
     bool ok = send_all(fd, (const uint8_t *)HEAD, sizeof HEAD - 1);
     g_clients++;
     int64_t next = 0;
@@ -1021,8 +1022,8 @@ extern "C" void app_main(void)
     uint32_t lc = 0, ls = 0;
     for (int turn = 1;; turn++) {
         vTaskDelay(pdMS_TO_TICKS(250));
+        wn_tick(esp_timer_get_time() / 1000);        // also during an update, to come back after a short loss
         if (g_updating) continue;
-        wn_tick(esp_timer_get_time() / 1000);
         if (turn % 20) continue;                     // the rest every 5 s
         wu_poll();
         link_poll();

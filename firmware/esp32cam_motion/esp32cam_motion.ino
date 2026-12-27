@@ -67,7 +67,7 @@ extern "C" {
 #include "camera_module.h"
 
 // ---------------- SETTINGS ----------------
-#define FW_VERSION        "motion-12"
+#define FW_VERSION        "motion-13"
 #ifdef BUILD_BOARD                                // built by the Pi for one board, see camera_module.h
 #define FW_BOARD          BUILD_BOARD
 #else
@@ -1795,7 +1795,7 @@ void loop() {
     delay(5);
     return;
   }
-  if (g_updating) { delay(50); return; }       // the update itself restarts the board
+  if (g_updating) { wn_tick(millis()); delay(50); return; }       // the update itself restarts the board
   wu_poll();
 
   static uint32_t down_since = 0, last = 0, cam0 = 0, sent0 = 0;

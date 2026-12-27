@@ -41,6 +41,9 @@
 #define WN_WEAK_DBM     (-72)      // weaker than this ...
 #define WN_WEAK_MS      30000      // ... for so long: look around
 #define WN_BETTER_DB    10         // and move if something is so much stronger
+#define WN_BLOCK_MS     (30 * 60000UL)        // a network that worked before is given another chance after this time, ...
+#define WN_BLOCK_STEPS  5                     // ... doubled for each failure in a row, so many times at most
+#define WN_LINK_MS      10000      // no connection for so long although none was reported lost: it is lost
 #define WN_LOOK_MIN_MS  (5 * 60000UL)         // pause between two looks; doubles while nothing better is found
 #define WN_LOOK_MAX_MS  (60 * 60000UL)
 
@@ -73,6 +76,7 @@ static struct {
   // saved
   WnNet net[WN_MAX]; int n;
   char prefer[33];                 // the fixed network; empty = choose by itself
+  struct { uint32_t at; uint8_t fails; bool away; } bad[WN_MAX];      // when it was refused or had no Pi, how often; away = left because the Pi was gone
   // now
   WnState state; WnWhy why;
   uint32_t since, now;             // when this state began; the time of the last tick
@@ -84,7 +88,7 @@ static struct {
   bool begin_switch; uint32_t begin_at;
   WnSeen found[WN_FOUND]; int found_n; bool found_any; uint32_t found_at;
   // signal
-  float rssi; WnLink link; uint32_t sampled, weak_since, looked, look_wait, on_since; bool link_ok;
+  float rssi; WnLink link; uint32_t sampled, linked_at, weak_since, looked, look_wait, old_wait, keep_wait, on_since; bool link_ok;
   // last move, for the page
   WnMove move; char move_to[33], old_prefer[33]; uint8_t move_why; bool move_auto;
   // from other tasks
@@ -127,7 +131,7 @@ static void wn_save_last(const WnNet& net) {
 static void wn_load() {
   static WnBlob b;
   size_t len = sizeof(b); nvs_handle_t h;
-  wn.n = 0; wn.prefer[0] = 0;
+  wn.n = 0; wn.prefer[0] = 0; memset(wn.bad, 0, sizeof(wn.bad));
   if (nvs_open("wifinets", NVS_READONLY, &h) == ESP_OK) {
     if (nvs_get_blob(h, "list", &b, &len) == ESP_OK && len == sizeof(b) && b.version == 1 && b.n <= WN_MAX) {
       wn.n = b.n;
@@ -165,7 +169,18 @@ static int wn_best_ap(const char* ssid) {               // the strongest access 
   return best;
 }
 
-static bool wn_usable(int i) { return wn.net[i].last != WN_PASSWORD && wn.net[i].last != WN_NO_PI; }
+// A refused password or a missing Pi is final for a network that never worked. One that did work may have been refused by a
+// weak signal or a router that was starting, and the Pi may have been off.
+static bool wn_usable(int i) {
+  if (wn.net[i].last != WN_PASSWORD && wn.net[i].last != WN_NO_PI) return true;
+  const int f = wn.bad[i].fails;
+  return wn.net[i].proven && wn.now - wn.bad[i].at > (WN_BLOCK_MS << (f > WN_BLOCK_STEPS ? WN_BLOCK_STEPS : f > 0 ? f - 1 : 0));
+}
+static void wn_failed(int i, WnResult r, bool away) {
+  if (r != WN_PASSWORD && r != WN_NO_PI) return;
+  wn.bad[i].at = wn.now; wn.bad[i].away = away;
+  if (!away && wn.bad[i].fails < 100) wn.bad[i].fails++;
+}
 
 // Everything saved, best first: in range before not in range (hidden, or missed by the look around), the fixed one first,
 // networks that failed for a lasting reason last.
@@ -208,13 +223,16 @@ static void wn_offline() {                              // start over: the same 
 }
 
 static void wn_result(int net, WnResult r) {
-  if (net < 0 || wn.net[net].last == r) return;
+  if (net < 0) return;
+  wn_failed(net, r, wn.state != WN_JOIN);
+  if (wn.net[net].last == r) return;
   wn.net[net].last = r;
   wn_save();
 }
 
 static void wn_start_move(int to, bool by_itself) {
-  wn.target = to; wn.back = wn.cur;
+  wn.target = to; wn.back = wn.cur; wn.keep_wait = 0;
+  wn.old_wait = wn.look_wait;
   wn.move = WN_MOVING; wn.move_auto = by_itself; wn.move_why = WN_OK;
   strlcpy(wn.move_to, wn.net[to].ssid, sizeof(wn.move_to));
 }
@@ -223,6 +241,8 @@ static void wn_start_move(int to, bool by_itself) {
 static void wn_go_back(WnResult why) {
   printf("Wi-Fi: the move failed (%s), going back\n", WN_RESULTS[why]);
   wn.net[wn.target].last = why;
+  wn_failed(wn.target, why, false);
+  wn.keep_wait = wn.old_wait;                           // or a useless network would take the camera away every few minutes
   if (!wn.move_auto) strlcpy(wn.prefer, wn.old_prefer, sizeof(wn.prefer));
   wn_save();
   wn.move = WN_BACK; wn.move_why = why;
@@ -242,7 +262,8 @@ static void wn_joined() {
   printf("Wi-Fi: connected, saved network %d of %d%s\n", wn.cur + 1, wn.n, wn.trial ? ", waiting for the Pi" : "");
   wn.pi = false; wn.ev_pi = false;
   wn.rssi = 0; wn.weak_since = 0; wn.sampled = 0; wn.link_ok = false;
-  wn.on_since = wn.looked = wn.now; wn.look_wait = WN_LOOK_MIN_MS;
+  wn.on_since = wn.looked = wn.linked_at = wn.now;
+  wn.look_wait = wn.keep_wait ? wn.keep_wait : WN_LOOK_MIN_MS; wn.keep_wait = 0;
   wn.step = 0; wn.quick = false; wn.offline_since = 0; wn.qn = wn.qi = 0;
   if (wn.trial) wn.move = WN_CHECKING;
   wn_enter(WN_ON);
@@ -294,7 +315,7 @@ static void wn_scan_done() {
     if (k < 0) continue;
     const WnSeen& s = wn.found[k];
     const bool here = i == wn.cur, fixed = !strcmp(wn.net[i].ssid, wn.prefer);
-    if (wn.why == WN_AWAY) { if (here || wn.net[i].last == WN_PASSWORD) continue; }
+    if (wn.why == WN_AWAY) { if (here || (wn.net[i].last == WN_PASSWORD && !wn_usable(i))) continue; }
     else if (!wn_usable(i) && !here) continue;
     else if (wn.prefer[0] && !here && !fixed) continue;                       // a fixed network: no others
     else if (wn.prefer[0] && !here) { to = i; ap = k; break; }               // it is back
@@ -303,7 +324,7 @@ static void wn_scan_done() {
   }
   if (to < 0) return;
   if (wn.why == WN_AWAY) { wn_result(wn.cur, WN_NO_PI); wn_join(to, ap); return; }
-  if (to != wn.cur) wn_start_move(to, true);
+  if (to != wn.cur) wn_start_move(to, true); else wn.keep_wait = wn.look_wait;
   wn_join(to, ap);
 }
 
@@ -321,14 +342,22 @@ static void wn_online() {
     if (wn.trial) { wn.trial = false; wn.target = wn.back = -1; wn.move = WN_MOVED; printf("Wi-Fi: the Pi is here, staying\n"); }
     if (!net.proven || net.last != WN_OK) { net.proven = 1; net.last = WN_OK; wn_save(); }
     wn_save_last(net);
+    wn.bad[wn.cur].fails = 0;
+    for (int i = 0; i < wn.n; i++) if (wn.bad[i].away) {                      // the Pi may just have been off: worth a try
+      wn.bad[i].away = false;
+      if (wn.net[i].proven && wn.net[i].last == WN_NO_PI) { wn.net[i].last = WN_OK; wn_save(); }
+    }
   }
   if (wn.trial && wn.now - wn.since > WN_TRIAL_MS) { wn_go_back(WN_NO_PI); return; }
   if (wn.now - wn.sampled >= 2000 || !wn.link_ok) {
     wn.sampled = wn.now;
     wn.link_ok = wn.radio.link(&wn.link);
     if (wn.link_ok) wn.rssi = wn.rssi ? wn.rssi * 0.8f + wn.link.rssi * 0.2f : wn.link.rssi;
+    if (wn.link_ok) wn.linked_at = wn.now;
+    else if (wn.now - wn.linked_at > WN_LINK_MS) { if (wn.trial) wn_go_back(WN_FAILED); else wn_offline(); return; }
     if (!wn.link_ok || wn.rssi >= WN_WEAK_DBM) wn.weak_since = 0; else if (!wn.weak_since) wn.weak_since = wn.now | 1;
   }
+  if (wn.begin_switch && wn.target < 0) wn.begin_switch = false;             // overtaken by a lost connection
   if (wn.begin_switch) {
     if ((int32_t)(wn.now - wn.begin_at) < 0) return;    // the answer to the Pi goes out first
     wn.begin_switch = false;
@@ -510,7 +539,8 @@ static const char* wn_command(const char* body) {
     else if (i == wn.cur) err = "The camera is using this network. Switch to another one first";
     else {
       if (!strcmp(wn.prefer, ssid)) wn.prefer[0] = 0;
-      for (int k = i; k + 1 < wn.n; k++) wn.net[k] = wn.net[k + 1];
+      for (int k = i; k + 1 < wn.n; k++) { wn.net[k] = wn.net[k + 1]; wn.bad[k] = wn.bad[k + 1]; }
+      memset(&wn.bad[wn.n - 1], 0, sizeof(wn.bad[0]));
       memset(&wn.net[--wn.n], 0, sizeof(WnNet));
       if (wn.cur > i) wn.cur--;
       if (!wn_save()) err = "The camera could not save this";
@@ -525,7 +555,7 @@ static const char* wn_command(const char* body) {
     else if (i < 0 && wn.n >= WN_MAX) err = "The camera has no room for another network. Delete one first";
     else {
       const int at = i >= 0 ? i : wn.n++;
-      memset(&wn.net[at], 0, sizeof(WnNet));
+      memset(&wn.net[at], 0, sizeof(WnNet)); memset(&wn.bad[at], 0, sizeof(wn.bad[0]));
       strlcpy(wn.net[at].ssid, ssid, sizeof(ssid)); strlcpy(wn.net[at].pass, pass, sizeof(pass));
       if (!wn_save()) { err = "The camera could not save this"; if (i < 0) wn.n--; }
       else if (wn_field(body, "use", use, sizeof(use)) && use[0] == '1') err = wn_use(at);

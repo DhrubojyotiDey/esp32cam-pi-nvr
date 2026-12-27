@@ -60,7 +60,7 @@ class Networks(unittest.TestCase):
     def setUp(self):
         air = {"Home": ("127.0.0.11", "homehome", -71), "Upstairs": ("127.0.0.12", SECRET, -48), "Neighbour": (None, "xxxxxxxx", -80), "Guest": ("127.0.0.13", "", -60)}
         self.a = Camera(A, PORT, air, "Home")
-        self.b = Camera(B, PORT, {"Home": ("127.0.0.21", "homehome", -55)}, "Home", fw="motion-12")
+        self.b = Camera(B, PORT, {"Home": ("127.0.0.21", "homehome", -55)}, "Home", fw="motion-13")
         wifi._CAMS.clear(), fw._HOSTS.clear(), fw._LAST_SCAN.clear()
         for f in (W / "address").glob("*"):
             f.unlink()
@@ -76,7 +76,7 @@ class Networks(unittest.TestCase):
         self.assertNotIn('"pass": ', text)
         return r.status, json.loads(text)
 
-    def wait(self, cid, good, most=8):
+    def wait(self, cid, good, most=30):
         end = time.time() + most
         while time.time() < end:
             x = self.call(cid)[1]
@@ -108,6 +108,7 @@ class Networks(unittest.TestCase):
         self.assertTrue(self.call(A, {"do": "auto"})[1]["wifi"]["auto"])
 
     def test_failures_go_back_and_say_why(self):
+        self.a.trial = 1
         for ssid, password, why in (("Upstairs", "wrong password", "password"), ("Nowhere", "12345678", "missing"), ("Neighbour", "xxxxxxxx", "no_pi")):
             self.assertEqual(self.call(A, {"do": "add", "ssid": ssid, "password": password, "use": True})[0], 200)
             x = self.moved()
@@ -124,7 +125,7 @@ class Networks(unittest.TestCase):
         self.assertTrue(x["others"][B])
 
     def test_old_firmware_shows_its_signal_only(self):
-        for cam, cid, version, needs in ((self.a, A, "s3-1.8", "s3-1.9"), (self.b, B, "motion-11", "motion-12")):
+        for cam, cid, version, needs in ((self.a, A, "s3-1.8", "s3-2.0"), (self.b, B, "motion-11", "motion-13")):
             cam.fw, cam.old = version, True
             x = self.wait(cid, lambda x: not x["loading"])
             self.assertEqual((x["needs"], x["rssi"], "saved" in x), (needs, cam.air["Home"][2], False))
@@ -197,6 +198,16 @@ class Recorder(unittest.TestCase):
             self.assertEqual(self.at(), "127.0.0.11")
         self.assertEqual(len(self.searches), 1)
         self.assertFalse(camera_address.may_search(A, 40))               # the web app shares the limit
+
+    def test_the_pause_grows_while_a_camera_stays_away(self):
+        now, mark, pauses = time.time(), W / "address" / f"{A}.searched", []
+        for _ in range(8):
+            pause = next(s for s in range(0, 400, 10) if (mark.exists() and os.utime(mark, (now - s - 1, now - s - 1))) or camera_address.may_search(A, 40))
+            pauses.append(pause)
+        self.assertEqual(pauses, [0, 40, 40, 80, 160, 300, 300, 300])
+        camera_address.put(A, "127.0.0.12")
+        os.utime(mark, (now - 41, now - 41))
+        self.assertTrue(camera_address.may_search(A, 40))
 
     def test_no_search_while_firmware_is_sent(self):
         cam_nvr.HOLD["until"] = time.monotonic() + 60

@@ -457,7 +457,7 @@ def _is_cam(ip, port=80):
     """Camera identity check on port 80 (/info), which is never blocked by the video stream."""
     try:
         with urllib.request.urlopen(f"http://{ip}:{port}/info", timeout=1.2) as r:
-            info = json.loads(r.read(400).decode(errors="replace"))
+            info = json.loads(r.read(4096).decode(errors="replace"))
         return info.get("type") == "esp32cam" and (not CAM_ID or info.get("id") == CAM_ID)
     except Exception:
         return False
@@ -474,7 +474,7 @@ def _who_answers(ip, port=80):
         c.sock = s
         s.settimeout(3.5)
         c.request("GET", "/info")
-        return json.loads(c.getresponse().read(400).decode(errors="replace")).get("id") == CAM_ID
+        return json.loads(c.getresponse().read(4096).decode(errors="replace")).get("id") == CAM_ID
     except (OSError, http.client.HTTPException):
         return None
     except (ValueError, AttributeError):

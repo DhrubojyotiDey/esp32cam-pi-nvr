@@ -1,6 +1,6 @@
 """Signal strength and saved Wi-Fi networks of the cameras, for the web app.
 
-The networks and their passwords are kept by the camera itself (firmware/common/wifi_networks.h, from motion-12 and s3-1.9).
+The networks and their passwords are kept by the camera itself (firmware/common/wifi_networks.h, from motion-13 and s3-2.0).
 The Pi passes a password on once and forgets it: it is not stored, not logged and can't be read back from the camera.
 Cameras are asked rarely, and only while somebody looks at the page. During a move the Pi looks for the camera all the
 time, because a camera keeps a new network only after the Pi has reached it there.
@@ -18,7 +18,7 @@ EVERY, EVERY_OPEN, EVERY_MOVE = 30, 10, 2          # seconds between questions: 
 MOVE_MOST = 240                                    # joining, the camera's own 120 s trial and the way back
 SEARCH_AFTER, SEARCH_EVERY = 20, 40                # a camera may get a new address with its new network
 STALE = 100                                        # an older signal strength is not shown
-FIRST_VERSION = {"s3": "s3-1.9", "motion": "motion-12"}
+FIRST_VERSION = {"s3": "s3-2.0", "motion": "motion-13"}
 
 _LOCK = threading.Lock()
 _CAMS = {}                                         # cid -> what is known, see _new()
