@@ -713,3 +713,13 @@ Single turns range from 1.1 to 1.7 % in every condition, so none of them is the 
 The recorders were not restarted. Pi idle 39 % before and 40 % after.
 
 **Nightly clean-up, `merge_all.sh --list 2026-12-26` on the Pi, nothing changed:** all three cameras answered "has more than one picture size, keeping its segments unmerged", and there was no "would delete" line. The oldest recording and snapshot are from 10 December, so the first snapshots would go on 11 January (older than 30 full days) and the first unmerged recordings on 10 February (60). The `merge_daily.sh` on the Pi is the version of 10 December without the check for picture sizes: it would have joined 26 December into a file that does not play properly and deleted the segments. So the unit must not be repaired by hand; use `install_cleanup.sh`, which also brings the current scripts.
+
+### 2026-12-27 The watchdog of `s3-2.1` on the board, and 30 minutes to compare with
+`/set?try_watchdog=1&save=0`, IST:
+```
+19:54:17 command given; uptime 4008, starts 2, reset_reason 1
+19:56:47 last picture (after 150 s)
+19:57:02 /status answers: uptime 13, reset_reason 7, starts 3, last_starts "7 after 4155s,1 after ?,3 after ?"
+19:57:03 first picture in the recorder, by itself; 19:57:33 21.3 fps, min_heap 31855
+```
+30 minutes undisturbed in the dark, 19:22:17 to 19:52:18, -40 dBm: 852 of 43,966 pictures dropped as damaged (1.9 %), no "mjpeg error" in the recorder's log. `fps_camera` 23.9 and 23.1, `fps_sent` 21.8 and 22.5, recorder 22.0 pictures/s on average, `min_heap` 31855.
