@@ -328,6 +328,35 @@ class Test(unittest.TestCase):
             st, out = call("POST", "/check", {"camera": cid}); self.assertEqual(st, 400); self.assertIn(word, out["error"])
         self.assertEqual(asked, []); self.assertEqual(self.one("cam-n")["history"], [])
 
+    def test_maixduino_pushes_its_pictures_and_still_takes_updates(self):
+        """The MaixDuino has no stream server for the recorder, but from maixlink-2 on its ESP32 answers /update.
+        It is asked only once the hub has noted where its pictures come from (camera_address), never by a search."""
+        import camera_address
+        camera_address.DIR = W / "addr"
+        m = self.cam("maixduino-gc0328", "127.0.0.6", board="maixduino")
+        f = W / "conf" / "maixduino-gc0328.env"
+        f.write_text("CAM_ID=maixduino-gc0328\nPUSH_MODE=1\nSTREAM_PORT=9002\n")
+        fw.refresh()
+        self.assertIn("USB", self.one("maixduino-gc0328")["note"])          # address not known yet
+        self.assertEqual(call("POST", "/check", {"camera": "maixduino-gc0328"})[0], 400)
+        camera_address.put("maixduino-gc0328", "127.0.0.6")
+        fw.refresh()
+        page = self.one("maixduino-gc0328")
+        self.assertTrue(page["can_update"], page["note"])
+        self.assertIsNotNone(m.key)                                          # paired for updates
+        fid = call("POST", "/files", raw=image("maixduino", "maixlink-3"))[1]["file"]["id"]
+        self.assertEqual(self.one("maixduino-gc0328")["update"]["version"], "maixlink-3")
+        self.assertEqual(call("POST", "/update", {"file": fid, "cameras": ["maixduino-gc0328"]})[0], 202)
+        job = self.finish()
+        self.assertEqual(job["cameras"]["maixduino-gc0328"]["state"], "done", job)
+        self.assertEqual(m.version, "maixlink-3")
+        (W / "addr" / "maixduino-gc0328").unlink()
+        m.version = "v1"                                                     # an old firmware without the service: USB only again
+        m.behaviour = "old"
+        fw._HOSTS.clear()
+        fw.refresh()
+        self.assertIn("USB", self.one("maixduino-gc0328")["note"])
+
 
 if __name__ == "__main__":
     unittest.main()

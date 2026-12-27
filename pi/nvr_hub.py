@@ -513,6 +513,9 @@ class Handler(BaseHTTPRequestHandler):
  def local_stream(self):
   cid=self.headers.get("X-Camera-Id","maixduino-gc0328")
   if cid not in workers():return self.reply(404,{"error":"local camera is not registered"})
+  try:   # where the pictures come from: the firmware updates (fw_update.py) ask the MaixDuino's ESP32 there
+   import camera_address;camera_address.put(cid,self.client_address[0])
+  except Exception:pass
   self.connection.settimeout(15)   # a board that vanishes must not hold a thread forever
   n=ok=bad=resync=0;err=""
   def readn(k):

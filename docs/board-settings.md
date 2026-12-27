@@ -6,7 +6,7 @@ What to set for a USB upload, board by board, and which version is the newest. L
 |---|---|---|---|
 | [Generic ESP32-CAM](#generic-esp32-cam) | Arduino IDE | `firmware/camera_starter` | over Wi-Fi from the Pi page |
 | [ESP32-S3 camera](#esp32-s3-camera) | Arduino IDE | `firmware/camera_starter` | over Wi-Fi from the Pi page |
-| [MaixDuino](#maixduino) | `kflash`, `esptool` | MaixPy and `maixlink` | USB only |
+| [MaixDuino](#maixduino) | `kflash`, `esptool` | MaixPy and `maixlink` | USB; from `maixlink-2` also Wi-Fi for the ESP32 and the camera program ([maixduino-updates.md](maixduino-updates.md)) |
 
 The two camera boards use the same folder. The **starter** goes on once by USB; the Pi then installs the camera firmware ("Add camera assets", see [new-cameras.md](new-cameras.md)). You need USB again only to start a board from scratch.
 
@@ -89,7 +89,7 @@ Connecting: with two USB sockets, use the one marked UART or COM. Click Upload. 
 
 - **K210:** `python kflash.py -p COM15 -b 1500000 -B maixduino maixpy_fastjpeg_v11.bin`. Write at address 0 only (the default): the detection model is at 0x500000 and must stay. To go back, use the same command with the stock `maixpy_v0.6.3_2_gd8901fd22_minimum.bin`. How it is built: [maixpy-fastjpeg/README.md](../firmware/maixpy-fastjpeg/README.md).
 - **ESP32:** the exact upload command used on our board was not written down, so check it before relying on this page. Wi-Fi is typed in with `provision.py` in the project folder, and is not in any file. To go back: write the full 4 MB backup of the stock firmware at address 0, while the K210 is held in reset.
-- The program itself is `boot.py`, `maixcam.py` and `maixlink.py` from `maixduino/`, in the board's `/flash` folder. All three are needed: without `maixlink.py` the board restarts again and again.
+- The program itself is `boot.py`, `maixcam.py` and `maixlink.py` from `maixduino/`, in the board's `/flash` folder. All three are needed: without `maixlink.py` the board restarts again and again. From `maixlink-2` also `appupdate.py`; the first `maixlink-2` goes in by USB as described in [maixduino-updates.md](maixduino-updates.md).
 - Programs that open the ports must keep DTR and RTS off, or the board is held in reset. If the board stays silent after plugging it in, press RESET.
 
 ## If an upload fails

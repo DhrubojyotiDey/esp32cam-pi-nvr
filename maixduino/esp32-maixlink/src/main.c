@@ -21,6 +21,10 @@
  * - UART0: STAT line every 2 s; commands "WIFI <ssid>\t<pass>", "HUB <ip>
  *   <port> <camid>", "HUB DEFAULT", "HUB?". The SSID/password are never
  *   printed or logged.
+ * - maixlink-2 (2026-12-27): wireless updates from the paired Pi on port 80
+ *   (ota.h, same interface as the ESP32 cameras) and the K210 camera program
+ *   carried inside this firmware and handed to the K210 over UART0 (k210app.h).
+ *   GET /info answers anyone with the id, version and camera-program state.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +48,16 @@
 #include "maixlink_proto.h"
 #include "esp_system.h"
 #include "soc/gpio_reg.h"
+#include "esp_http_server.h"
+#include "lwip/inet.h"
+#include "ota.h"
+#include "k210app.h"
+
+/* Wireless updates (2026-12-27). Raise the number with every change: the Pi offers only higher numbers. */
+#define FW_BOARD   "maixduino"
+#define FW_VERSION "maixlink-2"
+static const char fw_tag[] = OTA_FILE_TAG(FW_BOARD, FW_VERSION);
+static volatile int64_t last_fwd_us;
 
 /* ---- restart diary (2026-12-20): why does the feed stagger on a charger? ----
  * NVS namespace "diag": "boots" (u32) and "hist", the last 16 boots. Each record holds this
@@ -255,6 +269,12 @@ static void handle_chunk(const uint8_t *b, int n)
     ml_chunk_hdr_t h;
     memcpy(&h, b, sizeof h);
     if (memcmp(h.magic, "MLK1", 4) != 0) { bad_chunk(ML_ERR_BAD_MAGIC); return; }
+    if (h.flags & ML_F_APPGET) { k210app_request(h.check); return; }
+    if (h.flags & ML_F_APPINFO) {
+        if (h.len <= 64 && h.len <= n - ML_HDR_LEN && esp_rom_crc32_le(0, b + ML_HDR_LEN, h.len) == h.check)
+            k210app_info(b + ML_HDR_LEN, h.len);
+        return;
+    }
     if (h.flags & ML_F_POLL) { c_polls++; return; }
     if (h.len > ML_PAYLOAD_MAX || h.len > n - ML_HDR_LEN) { bad_chunk(ML_ERR_BAD_LEN); return; }
     const uint8_t *pl = b + ML_HDR_LEN;
@@ -454,6 +474,11 @@ static void net_task(void *arg)
     int s = -1;
     int backoff = 250;
     while (1) {
+        if (ota_busy()) {                    /* an update is arriving: leave the Wi-Fi link to it */
+            if (s >= 0) { close(s); s = -1; link_up = 0; }
+            vTaskDelay(pdMS_TO_TICKS(200));
+            continue;
+        }
         if (!wifi_up || hub_dirty) {
             if (s >= 0) { close(s); s = -1; link_up = 0; if (!wifi_up) set_err(ML_ERR_WIFI_DOWN); }
             hub_dirty = 0;
@@ -512,6 +537,7 @@ static void net_task(void *arg)
             continue;
         }
         c_forwarded++;
+        last_fwd_us = esp_timer_get_time();
     }
 }
 
@@ -659,6 +685,7 @@ static void stat_task(void *arg)
         cnt = rq_count; t = tail;
         taskEXIT_CRITICAL(&ring_mux);
         uint64_t used = wpos - t;
+        if (!k210app_uart_busy())            /* else a camera-program block is on UART0 */
         printf("STAT spi_KBps %.1f %s_KBps %.1f rec %lu drop %lu bad %lu reconn %lu heap %u wifi %s"
                " | link %d queued %d ring %lu/%luK wd %lu polls %lu err %u\n",
                (s - ls) / 1024.0 / dt, MAIXLINK_UDP ? "udp" : "tcp", (nb - ln) / 1024.0 / dt,
@@ -741,6 +768,72 @@ static void diag_print(void)
     printf("DIAG END\n");
 }
 
+/* ------------------------------------------------------- wireless updates */
+static bool from_pi(httpd_req_t *req)
+{
+    struct sockaddr_in6 a; socklen_t l = sizeof a;
+    if (getpeername(httpd_req_to_sockfd(req), (struct sockaddr *)&a, &l) != 0) return false;
+    uint32_t ip;
+    if (a.sin6_family == AF_INET) ip = ((struct sockaddr_in *)&a)->sin_addr.s_addr;
+    else if (a.sin6_family == AF_INET6) memcpy(&ip, &a.sin6_addr.un.u32_addr[3], 4);   /* IPv4-mapped */
+    else return false;
+    struct in_addr pi;
+    return inet_pton(AF_INET, hub.host, &pi) == 1 && pi.s_addr == ip;
+}
+
+static void stop_camera(void) { /* net_task sees ota_busy() and closes the stream to the hub */ }
+
+static bool healthy(void)
+{
+    return link_up && last_fwd_us && esp_timer_get_time() - last_fwd_us < 10000000LL && k210app_matches();
+}
+
+static esp_err_t info_handler(httpd_req_t *req)
+{
+    char k[200], j[480];
+    k210app_json(k, sizeof k);
+    snprintf(j, sizeof j, "{\"id\":\"%s\",\"board\":\"%s\",\"fw\":\"%s\",\"reset_reason\":%d,\"uptime_s\":%u,\"ip\":\"%s\","
+             "\"link_up\":%d,\"forwarded\":%lu,\"update\":\"%s\",\"camera_program\":%s}",
+             hub.camid, FW_BOARD, FW_VERSION, (int)esp_reset_reason(), (unsigned)(esp_timer_get_time() / 1000000), ipstr,
+             link_up, (unsigned long)c_forwarded, ota_last(), k);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, j, HTTPD_RESP_USE_STRLEN);
+}
+
+static void upd_task(void *arg)
+{
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        ota_poll();
+        k210app_tick();
+    }
+}
+
+static void updates_start(void)
+{
+    ota_cfg_t c = { .board = FW_BOARD, .version = FW_VERSION, .id = hub.camid,
+                    .from_pi = from_pi, .stop_camera = stop_camera, .healthy = healthy };
+    ota_begin(&c);
+    k210app_begin();
+    httpd_config_t hc = HTTPD_DEFAULT_CONFIG();
+    hc.server_port = 80;
+    hc.ctrl_port = 32769;
+    hc.max_uri_handlers = 6;
+    hc.max_open_sockets = 3;
+    hc.lru_purge_enable = true;
+    hc.core_id = 0;
+    httpd_handle_t srv = NULL;
+    if (httpd_start(&srv, &hc) == ESP_OK) {
+        ota_register(srv);
+        const httpd_uri_t info = { .uri = "/info", .method = HTTP_GET, .handler = info_handler };
+        httpd_register_uri_handler(srv, &info);
+    } else {
+        printf("HTTP server did not start: no wireless updates\n");
+    }
+    printf("%s\n", fw_tag);
+}
+
 /* ------------------------------------------------------------------ main */
 void app_main(void)
 {
@@ -773,6 +866,7 @@ void app_main(void)
     esp_netif_create_default_wifi_sta();
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+    updates_start();                  /* before the ring, so the HTTP server gets its memory */
 
     for (nseg = 0; nseg < MAX_SEGS; nseg++) {
         if (nseg >= MIN_SEGS && heap_caps_get_free_size(MALLOC_CAP_8BIT) < HEAP_RESERVE + SEG) break;
@@ -783,8 +877,8 @@ void app_main(void)
     ring_size = (uint64_t)nseg * SEG;
 
     xTaskCreatePinnedToCore(spi_task, "spi", 4096, NULL, 12, NULL, 1);
-    printf("MAIXLINK %d.%d %s spi ready (mosi %d miso %d sclk %d cs %d rdy %d) RING %lu heap %u\n",
-           ML_FW_MAJOR, ML_FW_MINOR, MAIXLINK_UDP ? "udp" : "tcp", PIN_MOSI, PIN_MISO, PIN_SCLK, PIN_CS,
+    printf("MAIXLINK %d.%d %s %s spi ready (mosi %d miso %d sclk %d cs %d rdy %d) RING %lu heap %u\n",
+           ML_FW_MAJOR, ML_FW_MINOR, FW_VERSION, MAIXLINK_UDP ? "udp" : "tcp", PIN_MOSI, PIN_MISO, PIN_SCLK, PIN_CS,
            PIN_RDY, (unsigned long)ring_size, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
     printf("HUB %s %u %s\n", hub.host, MAIXLINK_UDP ? ML_UDP_PORT : hub.port, hub.camid);
 
@@ -829,4 +923,5 @@ void app_main(void)
     xTaskCreatePinnedToCore(net_task, "net", 4096, NULL, 10, &net_task_h, 0);
     xTaskCreatePinnedToCore(uart_task, "uart", 3072, NULL, 4, NULL, 0);
     xTaskCreatePinnedToCore(stat_task, "stat", 3072, NULL, 3, NULL, 0);
+    xTaskCreatePinnedToCore(upd_task, "upd", 3072, NULL, 3, NULL, 0);
 }

@@ -351,6 +351,8 @@ def _scan(cid):
 
 def look(cid, cam, scan=True):
     """Current state of a camera, None when it does not answer."""
+    if cam.get("push"):                                # its address comes from the hub, which notes where its pictures come from
+        scan = False
     unnamed = None
     for host in dict.fromkeys(h for h in (_HOSTS.get(cid), camera_address.get(cid), cam["host"], cid + ".local") if h):
         st = _is(cid, host)
@@ -382,9 +384,10 @@ def refresh(only=None):
     """Reads every camera's version. Also what lets a new version on trial know that the Pi can reach it."""
     with _BOARD_LOCK:
         for cid, cam in cameras().items():
-            if cam["push"] or (only and cid != only):
+            if only and cid != only:
                 continue
-            st = look(cid, cam)
+            # A camera that pushes its pictures (the MaixDuino) is asked only once the hub knows its address.
+            st = None if cam["push"] and not camera_address.get(cid) else look(cid, cam)
             try:
                 if st:
                     give_key(cid, st)
@@ -711,7 +714,8 @@ def overview():
                  stored=[{"file": f["id"], "version": f["version"], "added": f["added"],
                           "running": f["build"] == c["build"] if c["build"] else f["version"] == c["version"]}
                          for f in sorted(mine, key=lambda f: num(f["version"]), reverse=True)])
-        if cam["push"]:
+        if cam["push"] and (not st or "nonce" not in st):
+            # The MaixDuino from maixlink-2 on answers like the other cameras (maixduino/esp32-maixlink/src/ota.h)
             c["note"] = "This camera can only be updated by USB"
         elif not rec:
             c["note"] = "Not checked yet"
@@ -852,12 +856,14 @@ def check(cid):
     cam = cameras().get(cid) if isinstance(cid, str) else None
     if not cam:
         raise Problem("Camera not found", 404)
-    if cam["push"]:
+    if cam["push"] and not camera_address.get(cid):
         raise Problem("This camera can only be updated by USB")
     if running():
         raise Problem("An update is running. Check again when it has finished", 409)
     refresh(cid)
     st = (_STATE.get(cid) or {}).get("st")
+    if st is None and cam["push"]:                     # its pictures arrive, but nothing answers updates there
+        raise Problem("This camera can only be updated by USB")
     if st is None:
         raise Problem("The camera is offline, so its version can't be checked now", 503)
     c = next(c for c in overview()["cameras"] if c["id"] == cid)

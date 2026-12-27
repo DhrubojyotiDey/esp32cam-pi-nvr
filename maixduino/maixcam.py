@@ -417,10 +417,24 @@ def run(max_frames=0, yolo_every=None, dual=None, lcd_every=None, jpeg_q=None, a
     seen = {}
     yolo_n = 0
     items_full, items_tile = [], []
+    # 2026-12-27: camera-program updates from the ESP32 (appupdate.py, which only changes by USB).
+    upd = None
+    if link:
+        try:
+            import appupdate
+            upd = appupdate
+        except ImportError:
+            pass
+    feed = wdt.feed if wdt else None
     while True:
         t0 = time.ticks_ms()
         if wdt:
             wdt.feed()
+        if upd and fid % 5 == 0:
+            try:
+                upd.poll(link, feed)
+            except Exception as e:
+                log('appupdate', e)
         img = sensor.snapshot()
         t1 = time.ticks_ms()
         try:
