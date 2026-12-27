@@ -599,7 +599,7 @@ The parts of `main.cpp` for the stream and for coming back, in a small test prog
 | `video` switched on and off during a stream | the packets change from TOS 0x00 to 0x80 and back |
 
 ### 2026-12-27 OV2640: brightness and contrast without effect (`motion-10`)
-On the camera, brightness and contrast at both ends changed nothing: average brightness 66, spread 33 each time. Night mode made the picture brighter (68 to 97), but it was reported to stay in colour.
+On the camera, brightness and contrast at both ends changed nothing: average brightness 66, spread 33 each time. Night mode made the picture brighter (68 to 97).
 
 Espressif's `ov2640.c` with our `cam_apply()`, compiled on a PC with a pretend camera. `on` is the byte that says what counts: 04 = brightness and contrast, 02 = saturation, 18 = black and white.
 
@@ -613,4 +613,7 @@ contrast +2     on=02  48 48 80 80 20 28 0c 06             on=06  48 48 80 80 20
 night           on=18  48 48 80 80 20 20 20 06             on=1c  48 48 80 80 20 20 20 06
 ```
 
-So brightness and contrast were never switched on, and brightness was also overwritten by contrast. Black and white was already right in `motion-10`: why the picture kept its colour is open.
+So brightness and contrast were never switched on, and brightness was also overwritten by contrast. Black and white was already right in `motion-10`: at night the camera's own picture (`/snap`) had colour 0.0. The Pi's picture was tinted because the Pi added the warmth chosen on its page.
+
+### 2026-12-27 S3 with a better signal (`s3-1.7`)
+After the owner moved the camera: -43 dBm, 21.2 of 23.2 pictures/s sent, 1056 kB/s, `send_wait` 76, ping 13 ms on average and 90 at most, with 32 packets. At -60 dBm it had been 7 to 14 pictures/s and 131 ms.
