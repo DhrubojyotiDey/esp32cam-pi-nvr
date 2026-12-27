@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""What makes the S3 send damaged pictures? Counts them under three conditions, in turns, and puts everything back.
+"""What makes the S3 send damaged pictures? Counts them with different settings, in turns, and puts everything back.
 
-Run it on the Pi:  python3 tools/broken_by_setting.py <camera address>        (about 10 minutes)
+Run it on the Pi:  python3 tools/broken_by_setting.py <camera address> [condition ...]        (about 70 s per condition, three times)
 
-  normal   as always: person detection on every 3rd picture, and once a second the sensor's gain is read
-  quiet    detection only on every 300th picture, so the gain is read only about every 11 seconds as well
+  normal   as always
+  quiet    detection only on every 300th picture, so the sensor's gain is hardly read either
   bus      like "quiet", but one register of the sensor is read and written back unchanged 5 times per second
+  frozen   exposure, gain and white balance stay as they are, instead of following the light
+  bars     the sensor's own colour bars instead of the scene. The recording shows them, too
 
-Person detection is as good as off during the last two. Nothing is saved on the camera and no picture is fetched: from
-s3-2.1 on the camera counts the damaged pictures it drops (`bad` in /status).
+Without conditions: normal, frozen and bars. (normal, quiet and bus made no difference on 2026-12-27: 1.6, 1.3 and 1.4 %.)
+Person detection is as good as off during quiet, bus and bars. Nothing is saved on the camera and no picture is fetched:
+from s3-2.1 on the camera counts the damaged pictures it drops (`bad` in /status).
 """
 import http.client, json, sys, time
 
-NORMAL, QUIET = "/set?save=0&every=3", "/set?save=0&every=300"
+BACK = "/set?save=0&every=3&aec=1&agc=1&awb=1&colorbar=0"
+CONDITIONS = {"normal": "", "quiet": "&every=300", "bus": "&every=300", "frozen": "&aec=0&agc=0&awb=0", "bars": "&colorbar=1"}
 SAME = "/set?save=0&reg=3a18:0:0"            # upper bits of the gain limit; mask 0 = keep them all
 
 
@@ -35,14 +39,21 @@ def main():
     total = {}
     status = lambda: json.loads(get(address, "/status"))
     before = status()
-    if before["every"] != 3:
-        sys.exit(f"every is {before['every']}, not 3: somebody is testing something")
+    names = sys.argv[2:] or ["normal", "frozen", "bars"]
+    if unknown := set(names) - CONDITIONS.keys():
+        sys.exit(f"unknown: {', '.join(unknown)}")
+    usual = {"every": 3, "aec": 1, "agc": 1, "awb": 1}
+    if other := {k: before[k] for k, v in usual.items() if before[k] != v}:
+        sys.exit(f"not as usual: {other}. Somebody is testing something")
     if "bad" not in before:
         sys.exit(f"{before['fw']} does not count damaged pictures, s3-2.1 or newer does")
     try:
         for turn in range(turns):
-            for name in ("normal", "quiet", "bus"):
-                get(address, NORMAL if name == "normal" else QUIET)
+            for name in names:
+                get(address, BACK)
+                if CONDITIONS[name]:
+                    time.sleep(3)                # let exposure and colours settle before they are frozen
+                    get(address, "/set?save=0" + CONDITIONS[name])
                 time.sleep(2)
                 a, fail, end = status(), 0, time.time() + seconds
                 while time.time() < end:
@@ -58,22 +69,23 @@ def main():
                 bad = s["bad"] - a["bad"]
                 n = s["frames"] - a["frames"] + bad          # "frames" are the good ones
                 print(f"{turn + 1} {name:7} {bad:3} of {n} damaged = {100 * bad / max(n, 1):.1f} %, {fail} failed; every {s['every']}, "
-                      f"det {s['det']}, fps_camera {s['fps_camera']}, det_fps {s['det_fps']}, rssi {s['rssi']}", flush=True)
+                      f"fps_camera {s['fps_camera']}, light {s['light']}, gain {s['gain']}, picture {s['jpeg_kb']} KB, rssi {s['rssi']}", flush=True)
                 sums = total.setdefault(name, [0, 0])
                 sums[0] += bad
                 sums[1] += n
     finally:
         for _ in range(10):
             try:
-                get(address, NORMAL)
-                if json.loads(get(address, "/status"))["every"] == 3:
-                    print("detection is back on every 3rd picture")
+                get(address, BACK)
+                s = json.loads(get(address, "/status"))
+                if all(s[k] == v for k, v in usual.items()):
+                    print("everything is back as it was")
                     break
             except (OSError, ValueError, http.client.HTTPException):
                 pass
             time.sleep(3)
         else:
-            print("NOT PUT BACK: open", NORMAL, "on the camera, or restart it")
+            print("NOT PUT BACK: open", BACK, "on the camera, or restart it")
     for name, (bad, n) in total.items():
         print(f"{name}: {bad} of {n} = {100 * bad / max(n, 1):.1f} %")
 

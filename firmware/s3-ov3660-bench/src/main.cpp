@@ -327,8 +327,19 @@ extern "C" void IRAM_ATTR __wrap_ll_cam_send_event(void *cam, int event, BaseTyp
     __real_ll_cam_send_event(cam, event, woken);
 }
 
-static uint8_t *g_bad = nullptr;              // in g_mux
-static size_t g_bad_len = 0, g_bad_cap = 0;
+struct Kept {                                 // a copy of a picture, in g_mux
+    uint8_t *data = nullptr; size_t len = 0, cap = 0;
+    void keep(const uint8_t *d, size_t n) {
+        if (n > cap) {
+            heap_caps_free(data);
+            data = (uint8_t *)heap_caps_malloc(n + 16 * 1024, MALLOC_CAP_SPIRAM);
+            cap = data ? n + 16 * 1024 : 0;
+        }
+        len = data ? n : 0;
+        if (len) memcpy(data, d, n);
+    }
+};
+static Kept g_bad, g_before;
 
 static bool picture_good(const uint8_t *data, size_t len)
 {
@@ -341,16 +352,11 @@ static bool picture_good(const uint8_t *data, size_t len)
     const int64_t t = esp_timer_get_time();
     const bool good = g_filter->good(data, len);
     if (g_filter->checked != before) g_check_ms = (esp_timer_get_time() - t) / 1000.0f;
-    if (!good) {                                 // keep the last one for /capture?bad=1
+    if (!good) {                                 // keep it and the good one before it, for /capture?bad=1 and ?before=1
         printf("BAD picture dropped, %u bytes\n", (unsigned)len);
         xSemaphoreTake(g_mux, portMAX_DELAY);
-        if (len > g_bad_cap) {
-            heap_caps_free(g_bad);
-            g_bad = (uint8_t *)heap_caps_malloc(len + 16 * 1024, MALLOC_CAP_SPIRAM);
-            g_bad_cap = g_bad ? len + 16 * 1024 : 0;
-        }
-        g_bad_len = g_bad ? len : 0;
-        if (g_bad) memcpy(g_bad, data, len);
+        g_bad.keep(data, len);
+        if (g_cur >= 0) g_before.keep(g_jpg[g_cur], g_jpg_len[g_cur]);
         xSemaphoreGive(g_mux);
     }
     return good;
@@ -714,12 +720,19 @@ static esp_err_t capture_handler(httpd_req_t *req)
 {
     uint8_t *buf = nullptr; size_t cap = 0; uint32_t seq = 0;
     size_t n = 0;
-    char q[24], v[4];
-    if (httpd_req_get_url_query_str(req, q, sizeof q) == ESP_OK && httpd_query_key_value(q, "bad", v, sizeof v) == ESP_OK) {
-        xSemaphoreTake(g_mux, portMAX_DELAY);    // the last picture that was dropped as damaged
-        if (g_bad_len && (buf = (uint8_t *)heap_caps_malloc(g_bad_len, MALLOC_CAP_SPIRAM))) memcpy(buf, g_bad, n = g_bad_len);
-        xSemaphoreGive(g_mux);
-        if (!n) return send_json(req, "{\"ok\":false,\"error\":\"none dropped so far\"}", "404 Not Found");
+    char q[24], v[4], nr[12];
+    if (httpd_req_get_url_query_str(req, q, sizeof q) == ESP_OK) {
+        // The last picture that was dropped as damaged, or the good one before it. X-Bad: how many were dropped until then.
+        const Kept *k = httpd_query_key_value(q, "bad", v, sizeof v) == ESP_OK ? &g_bad :
+                        httpd_query_key_value(q, "before", v, sizeof v) == ESP_OK ? &g_before : nullptr;
+        if (k) {
+            xSemaphoreTake(g_mux, portMAX_DELAY);
+            if (k->len && (buf = (uint8_t *)heap_caps_malloc(k->len, MALLOC_CAP_SPIRAM))) memcpy(buf, k->data, n = k->len);
+            snprintf(nr, sizeof nr, "%lu", (unsigned long)(g_filter ? g_filter->bad : 0));
+            xSemaphoreGive(g_mux);
+            if (!n) return send_json(req, "{\"ok\":false,\"error\":\"none dropped so far\"}", "404 Not Found");
+            httpd_resp_set_hdr(req, "X-Bad", nr);
+        }
     }
     for (int i = 0; i < 400 && !n; i++) { n = take_frame(&seq, &buf, &cap, nullptr, nullptr); if (!n) vTaskDelay(pdMS_TO_TICKS(5)); }
     if (!n) { httpd_resp_send_500(req); return ESP_FAIL; }

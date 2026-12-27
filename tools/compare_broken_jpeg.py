@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Compares each damaged picture of tools/catch_broken_jpeg.py with the good one before it. Prints numbers only.
+"""Compares each damaged picture with the good one before it. Prints numbers only.
 
-    python3 tools/compare_broken_jpeg.py broken/          (every *_bad.jpg with its *_before.jpg; about 10 s per pair on the Pi)
+    python3 tools/compare_broken_jpeg.py <camera address> [pairs]     from s3-2.2 on: takes the next 8 (or so many) damaged
+                                                                      pictures from the camera; none is written to disk
+    python3 tools/compare_broken_jpeg.py broken/                      the *_bad.jpg and *_before.jpg of catch_broken_jpeg.py
 
 Both pictures show nearly the same scene, so their numbers (DCT coefficients) can be laid side by side. Behind the place
 where the damage begins, the ratio "bad to good" tells what happened in the camera:
@@ -10,7 +12,7 @@ where the damage begins, the ratio "bad to good" tells what happened in the came
   0, with nothing in common              the data makes no sense: bits were lost or changed
   1, but only the average is different   the picture itself became brighter or got another colour
 """
-import glob, os, sys
+import glob, http.client, json, os, sys, time
 
 import numpy as np
 
@@ -63,8 +65,7 @@ def coefficients(j):
     return np.array(out), ends, f"full, {j.n - pos} bits left"
 
 
-def read(path):
-    d = open(path, "rb").read()
+def read(d):
     j = Jpeg(d)
     i, tables, order, h = 2, b"", [], {}
     while d[i + 1] != 0xDA:
@@ -87,14 +88,43 @@ def alike(b, g):
     return s / max((g * g).sum(), 1), s / max(((b * b).sum() * (g * g).sum()) ** .5, 1)
 
 
-def main():
-    folder = sys.argv[1]
+def from_folder(folder):
     for bad in sorted(glob.glob(os.path.join(folder, "*_bad.jpg"))):
         good = bad.replace("_bad.jpg", "_before.jpg")
-        name = os.path.basename(bad)[:-8]
-        if not os.path.exists(good):
-            print(f"\n{name}: no good picture beside it")
+        if os.path.exists(good):
+            yield os.path.basename(bad)[:-8], open(bad, "rb").read(), open(good, "rb").read()
+
+
+def from_camera(address, pairs):
+    def get(path):
+        con = http.client.HTTPConnection(address, timeout=10)
+        try:
+            con.request("GET", path)
+            r = con.getresponse()
+            return r.status, r.getheader("X-Bad"), r.read()
+        finally:
+            con.close()
+
+    seen = json.loads(get("/status")[2])["bad"]
+    end = time.time() + 60 * pairs
+    while pairs and time.time() < end:
+        time.sleep(.5)
+        try:
+            s = json.loads(get("/status")[2])
+            if s["bad"] == seen:
+                continue
+            seen = s["bad"]
+            (_, a, bad), (ok, b, good) = get("/capture?bad=1"), get("/capture?before=1")
+        except (OSError, ValueError, http.client.HTTPException):
             continue
+        if ok == 200 and a and a == b:               # else another one came in between
+            seen, pairs = int(a), pairs - 1
+            yield f"no. {a} (held back only for their size so far: {s['bad_size']}, light {s['light']}, gain {s['gain']})", bad, good
+
+
+def main():
+    where = sys.argv[1]
+    for name, bad, good in from_folder(where) if os.path.isdir(where) else from_camera(where, int((sys.argv + [8])[2])):
         try:
             (db, jb, tb), (dg, jg, tg) = read(bad), read(good)
             b, eb, wb = coefficients(jb)
@@ -140,4 +170,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(line_buffering=True)
     main()
