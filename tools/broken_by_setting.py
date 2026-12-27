@@ -7,11 +7,10 @@ Run it on the Pi:  python3 tools/broken_by_setting.py <camera address>        (a
   quiet    detection only on every 300th picture, so the gain is read only about every 11 seconds as well
   bus      like "quiet", but one register of the sensor is read and written back unchanged 5 times per second
 
-Person detection is as good as off during the last two. Nothing is saved on the camera. No picture is kept.
+Person detection is as good as off during the last two. Nothing is saved on the camera and no picture is fetched: from
+s3-2.1 on the camera counts the damaged pictures it drops (`bad` in /status).
 """
-import http.client, json, statistics, sys, time
-
-from catch_broken_jpeg import check
+import http.client, json, sys, time
 
 NORMAL, QUIET = "/set?save=0&every=3", "/set?save=0&every=300"
 SAME = "/set?save=0&reg=3a18:0:0"            # upper bits of the gain limit; mask 0 = keep them all
@@ -34,43 +33,35 @@ def main():
     address = sys.argv[1]
     turns, seconds = 3, 65
     total = {}
-    before = json.loads(get(address, "/status"))
+    status = lambda: json.loads(get(address, "/status"))
+    before = status()
     if before["every"] != 3:
         sys.exit(f"every is {before['every']}, not 3: somebody is testing something")
-    sizes = []
+    if "bad" not in before:
+        sys.exit(f"{before['fw']} does not count damaged pictures, s3-2.1 or newer does")
     try:
         for turn in range(turns):
             for name in ("normal", "quiet", "bus"):
                 get(address, NORMAL if name == "normal" else QUIET)
                 time.sleep(2)
-                n = bad = fail = big = 0
-                last, end = None, time.time() + seconds
+                a, fail, end = status(), 0, time.time() + seconds
                 while time.time() < end:
-                    t = time.time()
-                    try:
-                        if name == "bus":
+                    if name == "bus":
+                        try:
                             get(address, SAME)
-                        b = get(address, "/capture")
-                    except (OSError, http.client.HTTPException):
-                        fail += 1
-                        time.sleep(1)
-                        continue
-                    if b != last:
-                        last = b
-                        n += 1
-                        large = len(sizes) >= 20 and len(b) > 1.25 * statistics.median(sizes[-50:])
-                        if large or check(b):
-                            bad += 1
-                            big += large
-                        else:
-                            sizes.append(len(b))
-                    time.sleep(max(0, .2 - (time.time() - t)))
-                s = json.loads(get(address, "/status"))
-                print(f"{turn + 1} {name:7} {bad:3} of {n} damaged ({big} much too large), {fail} failed; every {s['every']}, "
+                        except (OSError, http.client.HTTPException):
+                            fail += 1
+                    time.sleep(.2)
+                s = status()
+                if s["uptime_s"] < a["uptime_s"]:
+                    sys.exit("the camera restarted meanwhile")
+                bad = s["bad"] - a["bad"]
+                n = s["frames"] - a["frames"] + bad          # "frames" are the good ones
+                print(f"{turn + 1} {name:7} {bad:3} of {n} damaged = {100 * bad / max(n, 1):.1f} %, {fail} failed; every {s['every']}, "
                       f"det {s['det']}, fps_camera {s['fps_camera']}, det_fps {s['det_fps']}, rssi {s['rssi']}", flush=True)
-                a = total.setdefault(name, [0, 0])
-                a[0] += bad
-                a[1] += n
+                sums = total.setdefault(name, [0, 0])
+                sums[0] += bad
+                sums[1] += n
     finally:
         for _ in range(10):
             try:
