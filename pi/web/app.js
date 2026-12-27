@@ -12,6 +12,13 @@ const turnButtons = () => `<div class="field"><div class="lab">Rotate</div><div 
 // Mirror and flip apply after the rotation. With one of them on, the picture turns the other way round, so reverse the step.
 const turned = (from, by, one) => (from + (one ? -by : +by) + 360) % 360;
 const icon = n => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[n]}"/></svg>`;
+// Makes an element. Text is always set as text, so it can't be read as HTML.
+const el = (tag, { dataset, ...props } = {}, ...inside) => {
+  const e = Object.assign(document.createElement(tag), props);
+  Object.assign(e.dataset, dataset);
+  e.append(...inside);
+  return e;
+};
 const drawIcons = r => $$("i[data-i]", r).forEach(e => e.innerHTML = icon(e.dataset.i));
 const NAMES = { brightness: "Brightness", contrast: "Contrast", saturation: "Saturation", warmth: "Warmth", tint: "Color", sharpness: "Sharpness", denoise: "Noise reduction" };
 const PRESETS = [["Normal", {}], ["Dark", { brightness: -50, contrast: 50 }], ["Light", { brightness: 50 }], ["Vivid", { saturation: 50, contrast: 50 }], ["Warm", { warmth: 50 }], ["Cold", { warmth: -50 }],
@@ -386,12 +393,25 @@ function drawSetup() {
     // While a search runs, nothing from the search before is shown.
     const found = suBusy ? [] : su?.boards || [], gone = suBusy ? [] : removed.filter(x => !found.some(f => f.id === x.id));
     const last = !suBusy && su?.job?.state !== "running" && Date.now() / 1000 - su?.job?.finished < 3600 ? Object.entries(su.job.cameras).filter(([, j]) => j.state === "failed") : [];
-    box.innerHTML = `${note}${last.map(([id, j]) => `<p class="err">${esc(cam(id)?.name || j.name || id)}: ${esc(stateText(j))}</p>`).join("")}${found.map(x => `<button class="fwcam su-board" data-board="${esc(x.id)}" ${wait}><div><strong>${esc(cam(x.id)?.name || x.id)}</strong><span class="soft">${esc([x.facts[0]?.value, x.camera.sensor, x.address].filter(Boolean).join(" · "))}</span></div><i>${icon("right")}</i></button>`).join("")}
-      ${su && !found.length && !suBusy ? `<p>No new board found.</p>` : ""}
-      ${gone.length ? `<h3>Removed from this page</h3>${gone.map(x => `<div class="fwcam"><div><strong>${esc(x.name)}</strong><span class="soft">Still recording on the Pi</span></div><button class="btn" data-restore="${esc(x.id)}">Put back</button></div>`).join("")}` : ""}
-      <h3>Your camera is not listed?</h3><ol class="su-list"><li>Put the starter firmware on it once by USB.</li><li>Join its Wi-Fi network <strong>ESP32CAM-Setup</strong> with your phone and choose your home Wi-Fi. It then shows you its own address.</li><li>Come back here and search again.</li></ol>
-      <div class="btns"><button class="btn" data-su-scan ${wait}>Search again</button></div>`;
-    for (const x of gone) if (!x.online || !x.recording) $(`[data-restore="${x.id}"]`, box).closest(".fwcam").querySelector(".soft").textContent = x.online ? "Not recording" : "Offline, no picture";
+    const row = (name, info) => el("div", {}, el("strong", {}, name), el("span", { className: "soft" }, info));
+    const button = (text, data, more) => el("button", { className: "btn", ...more, dataset: data }, text);
+    box.replaceChildren(
+      ...(suBusy ? [el("p", { className: "soft busy", role: "status" }, el("i", { className: "spin", ariaHidden: "true" }), suBusy)] : []),
+      ...(suError ? [el("p", { className: "err", role: "alert" }, suError)] : []),
+      ...last.map(([id, j]) => el("p", { className: "err" }, `${cam(id)?.name || j.name || id}: ${stateText(j)}`)),
+      ...found.map(x => el("button", { className: "fwcam su-board", dataset: { board: x.id } },
+        row(cam(x.id)?.name || x.id, [x.facts[0]?.value, x.camera.sensor, x.address].filter(Boolean).join(" · ")), el("i", { dataset: { i: "right" } }))),
+      ...(su && !found.length && !suBusy ? [el("p", {}, "No new board found.")] : []),
+      ...(gone.length ? [el("h3", {}, "Removed from this page")] : []),
+      ...gone.map(x => el("div", { className: "fwcam" },
+        row(x.name, !x.online ? "Offline, no picture" : x.recording ? "Still recording on the Pi" : "Not recording"), button("Put back", { restore: x.id }))),
+      el("h3", {}, "Your camera is not listed?"),
+      el("ol", { className: "su-list" },
+        el("li", {}, "Put the starter firmware on it once by USB."),
+        el("li", {}, "Join its Wi-Fi network ", el("strong", {}, "ESP32CAM-Setup"), " with your phone and choose your home Wi-Fi. It then shows you its own address."),
+        el("li", {}, "Come back here and search again.")),
+      el("div", { className: "btns" }, button("Search again", { suScan: "" }, { disabled: !!suBusy })));
+    drawIcons(box);
   } else if (suStep === 1) {
     const own = suPick.wiring === "custom", f = b.firmware.choices.find(o => o.value === suPick.firmware);
     box.innerHTML = `${head}<h3>Check the hardware</h3>${suImage(b)}${b.camera.problem ? `<p class="err">${esc(b.camera.problem)}</p>` : ""}${b.problem ? `<p class="err">${esc(b.problem)}</p>` : ""}
