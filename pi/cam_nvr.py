@@ -726,14 +726,15 @@ def capture_loop():
                 break
             now = time.time()
             source, frame = frame, change_view(frame)
-            boxes = motion.detect(frame) if MOTION_ENABLED else []
+            moved = motion.detect(frame) if MOTION_ENABLED or PERSON_CHECK else []
+            boxes = moved if MOTION_ENABLED else []      # else motion is only a reason to look for a person
             events.update(frame, boxes, now)
             with S.lock:
                 S.raw, S.raw_ts, S.boxes, S.source = frame, now, boxes, source
                 S.frame_ai_boxes = None
                 S.mark_frame(now)
             S.fresh.set()
-            PI_AI.offer(frame, boxes or ([(0, 0, frame.shape[1], frame.shape[0])] if motion.flood else []))
+            PI_AI.offer(frame, moved or ([(0, 0, frame.shape[1], frame.shape[0])] if motion.flood else []))
             credit, counted = min(2.0, credit + max(0.0, now - counted) * STREAM_FPS), now
             if S.viewers > 0 and credit >= 1:
                 credit -= 1

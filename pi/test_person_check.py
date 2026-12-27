@@ -44,7 +44,7 @@ class Rules(unittest.TestCase):
         self.assertTrue(c.wants(63, MOVE))
 
     def test_what_does_not_count(self):
-        for items in ([], person(.44), person(h=100), person(x=600, y=400), person(label="dog")):
+        for items in ([], person(.44), person(h=80), person(x=600, y=400), person(label="dog")):
             c = PersonCheck()
             for t in (1, 2, 3, 4):
                 c.wants(t, MOVE)
@@ -103,6 +103,38 @@ class FromPictureToAlert(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(urllib.request.Request(cam_nvr.HUB_URL + "/api/v1/person", b"x", {"X-Camera-Id": "nobody"}))
         self.assertEqual(e.exception.code, 400)
+
+
+class Capture(unittest.TestCase):
+    def test_motion_is_searched_but_not_shown_when_it_is_switched_off(self):
+        offered, shown, kept = [], [], (cam_nvr.PI_AI.offer, cam_nvr.Events.update, cam_nvr.MOTION_ENABLED, cam_nvr.cv2.VideoCapture, cam_nvr.pair_camera, cam_nvr.current_cam_url)
+
+        class Camera:
+            n = 0
+            def __init__(self, *a): pass
+            def isOpened(self): return True
+            def release(self): pass
+            def read(self):
+                Camera.n += 1
+                time.sleep(.005)
+                f = np.full((768, 1024, 3), 90, np.uint8)
+                if Camera.n > 60: f[200:600, 300 + Camera.n:400 + Camera.n] = 220
+                if Camera.n == 90: raise EOFError
+                return True, f
+        cam_nvr.PI_AI.offer = lambda frame, boxes=(): offered.append(list(boxes))
+        cam_nvr.Events.update = lambda self, frame, boxes, now: shown.append(list(boxes))
+        cam_nvr.MOTION_ENABLED, cam_nvr.cv2.VideoCapture = False, Camera
+        cam_nvr.pair_camera, cam_nvr.current_cam_url = lambda url: None, lambda look=True: "http://x/"
+        fps, cam_nvr.MOTION_FPS = cam_nvr.MOTION_FPS, 0
+        try:
+            with self.assertRaises(EOFError):
+                cam_nvr.capture_loop()
+        finally:
+            cam_nvr.PI_AI.offer, cam_nvr.Events.update, cam_nvr.MOTION_ENABLED, cam_nvr.cv2.VideoCapture, cam_nvr.pair_camera, cam_nvr.current_cam_url = kept
+            cam_nvr.MOTION_FPS = fps
+        self.assertFalse(any(offered[:60]))
+        self.assertTrue(any(offered[60:]))
+        self.assertFalse(any(shown))
 
 
 class Flood(unittest.TestCase):

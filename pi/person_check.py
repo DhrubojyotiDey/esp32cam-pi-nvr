@@ -8,7 +8,7 @@ the camera's .env file). This file holds the rules; tools/person_check_recording
 from collections import deque
 
 PERSON_CONF = 0.45       # how sure the detector must be. A person close to the camera and cut off by its edge gets 0.4 to 0.6
-MIN_HEIGHT = 0.25        # of the picture. Smaller finds were false alarms in the recordings
+MIN_HEIGHT = 0.12        # of the picture. With a wide lens somebody a few metres away has 0.22 to 0.27 (2026-12-27)
 NEEDED, WINDOW = 2, 4.0  # so many pictures with a person within so many seconds
 QUICK, SLOW = 0.5, 2.0   # seconds between two looks: at first, and when nobody was found in ...
 PATIENCE = 12            # ... this many looks in a row, such as a curtain that keeps moving
