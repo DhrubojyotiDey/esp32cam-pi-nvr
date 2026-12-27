@@ -45,6 +45,7 @@ extern "C" {                              // these two lack it
 #include "ping/ping_sock.h"
 #include "wireless_update.h"
 #include "camera_module.h"
+#include "jpeg_check.h"
 #include "wifi_networks.h"
 
 #ifdef BUILD_BOARD                       // built by the Pi for one board, see camera_module.h
@@ -52,7 +53,7 @@ extern "C" {                              // these two lack it
 #else
 #define FW_BOARD   "esp32s3cam-n16r8"   // wireless updates are accepted only for the same board type
 #endif
-#define FW_VERSION "s3-2.0"
+#define FW_VERSION "s3-2.1"
 #ifndef BUILD_DETECT
 #define BUILD_DETECT 1                   // 0 = without face and person detection, for boards with little memory
 #endif
@@ -71,6 +72,8 @@ static int g_fb = 3;
 static int g_det = BUILD_DETECT ? 2 : 0;     // 0 off, 1 face, 2 person
 static int g_every = 3;   // run detection on every Nth new frame
 static int g_dscale = 2;  // decode scale for detection: 1, 2, 4, 8
+static int g_score = 70;  // how sure the detection must be to report a person, in percent; 70 is the library's own limit
+#define LOW_SCORE 20      // what /detect and det_best still show
 static int g_sat = 2, g_con = 1, g_ae = -2;   // base picture, on top of which g_look works
 static CamLook g_look = {};                   // brightness ... vflip from /settings
 static int g_night_mode = 0;                  // 0 automatic, 1 on, 2 off
@@ -88,7 +91,7 @@ static uint32_t c_post_ok = 0, c_post_fail = 0;   // colour tuning chosen on 202
 
 struct Saved { const char *key; int *value; };
 static const Saved SAVED[] = {
-    {"q", &g_q}, {"xclk", &g_xclk_mhz}, {"det", &g_det}, {"every", &g_every}, {"dscale", &g_dscale},
+    {"q", &g_q}, {"xclk", &g_xclk_mhz}, {"det", &g_det}, {"every", &g_every}, {"dscale", &g_dscale}, {"score", &g_score},
     {"sat", &g_sat}, {"con", &g_con}, {"ae", &g_ae}, {"night", &g_night_mode}, {"fps", &g_fps}, {"packets", &g_packets}, {"video", &g_video},
     {"l_bri", &g_look.brightness}, {"l_con", &g_look.contrast}, {"l_sat", &g_look.saturation},
     {"l_sharp", &g_look.sharpness}, {"l_noise", &g_look.denoise}, {"l_hm", &g_look.hmirror}, {"l_vf", &g_look.vflip},
@@ -310,6 +313,35 @@ static void night_check(int light)
     apply_look();
 }
 
+// ---- damaged pictures ----
+// Now and then the camera driver writes two pictures into one. Such a picture is dropped, see jpeg_check.h.
+static PictureFilter *g_filter = nullptr;    // in PSRAM: internal memory is short
+static float g_check_ms = 0;                 // how long the last check took
+
+// What the camera's interrupts report, before the driver works on it: ends of a picture, and pieces of 1 KB.
+static volatile uint32_t c_vsync = 0, c_pieces = 0;
+extern "C" void __real_ll_cam_send_event(void *cam, int event, BaseType_t *woken);
+extern "C" void IRAM_ATTR __wrap_ll_cam_send_event(void *cam, int event, BaseType_t *woken)
+{
+    if (event) c_vsync = c_vsync + 1; else c_pieces = c_pieces + 1;    // CAM_VSYNC_EVENT = 1, CAM_IN_SUC_EOF_EVENT = 0
+    __real_ll_cam_send_event(cam, event, woken);
+}
+
+static bool picture_good(const uint8_t *data, size_t len)
+{
+    if (!g_filter) {
+        void *p = heap_caps_malloc(sizeof(PictureFilter), MALLOC_CAP_SPIRAM);
+        if (!p) return true;
+        g_filter = new (p) PictureFilter();
+    }
+    const uint32_t before = g_filter->checked;
+    const int64_t t = esp_timer_get_time();
+    const bool good = g_filter->good(data, len);
+    if (g_filter->checked != before) g_check_ms = (esp_timer_get_time() - t) / 1000.0f;
+    if (!good) printf("BAD picture dropped, %u bytes\n", (unsigned)len);
+    return good;
+}
+
 // ---- capture task (core 0): newest frame into g_jpg ----
 static void store_frame(const uint8_t *data, size_t len, int w, int h)
 {
@@ -353,7 +385,9 @@ static void cap_task(void *)
         }
         camera_fb_t *fb = esp_camera_fb_get();
         if (!fb) { c_cap_fail++; continue; }
-        if (!g_raw) store_frame(fb->buf, fb->len, fb->width, fb->height);
+        if (!g_raw) {
+            if (picture_good(fb->buf, fb->len)) store_frame(fb->buf, fb->len, fb->width, fb->height);
+        }
         else {
             int n = 0;
             if (jpeg_enc_process(g_enc, fb->buf, fb->len, g_enc_buf, g_enc_cap, &n) == JPEG_ERR_OK && n > 0)
@@ -405,6 +439,38 @@ static void post_task(void *)
 }
 
 // ---- detection task (core 1) ----
+// The highest score of the last 30 to 60 s, also below the limit g_score: shows how close a person was to being reported.
+static float det_best(float add = -1)
+{
+    static float now = 0, before = 0;
+    static int64_t since = 0;
+    const int64_t t = esp_timer_get_time();
+    if (t - since > 30000000) { before = t - since > 60000000 ? 0 : now; now = 0; since = t; }
+    if (add > now) now = add;
+    return now > before ? now : before;
+}
+
+// A picture for the detection from outside, see detect_handler. One at a time.
+static uint8_t *g_test = nullptr;             // in g_mux
+static size_t g_test_len = 0;
+static char g_test_out[900];
+static SemaphoreHandle_t g_test_done;
+static size_t test_take(uint8_t **test, uint16_t *w, uint16_t *h)
+{
+    xSemaphoreTake(g_mux, portMAX_DELAY);
+    *test = g_test; g_test = nullptr;
+    const size_t n = g_test_len;
+    xSemaphoreGive(g_mux);
+    if (*test && (!jpeg_size(*test, n, w, h) || *w < 64 || *h < 64 || *w > 2560 || *h > 2560 || (*w | *h) % 8)) *w = 0;
+    return n;
+}
+static void test_answer(uint8_t **test, const char *out)
+{
+    strlcpy(g_test_out, out, sizeof g_test_out);
+    heap_caps_free(*test); *test = nullptr;
+    xSemaphoreGive(g_test_done);
+}
+
 static void det_task(void *)
 {
 #if BUILD_DETECT
@@ -413,15 +479,21 @@ static void det_task(void *)
 #endif
     uint8_t *jb = nullptr, *rgb = nullptr; size_t jcap = 0, rgb_cap = 0;
     uint32_t seq = 0, seen = 0;
+    uint8_t *test = nullptr;                          // a picture from /detect instead of one from the camera
     while (1) {
         park_for_update(&g_det_parked);
+        if (test) test_answer(&test, "{\"ok\":false,\"error\":\"the picture could not be read\"}");      // came back here early
         int det = g_det;
-        if (!det) vTaskDelay(pdMS_TO_TICKS(1000));    // still watch the light for night mode
         uint16_t w = 0, h = 0;
-        size_t n = take_frame(&seq, &jb, &jcap, &w, &h);
-        if (!n) { vTaskDelay(pdMS_TO_TICKS(2)); continue; }
-        int every = g_every < 1 ? 1 : g_every;
-        if (det && ++seen % every) continue;
+        size_t n = test_take(&test, &w, &h);
+        if (test) { if (!w) continue; if (!det) det = 2; }
+        else {
+            if (!det) vTaskDelay(pdMS_TO_TICKS(1000));    // still watch the light for night mode
+            n = take_frame(&seq, &jb, &jcap, &w, &h);
+            if (!n) { vTaskDelay(pdMS_TO_TICKS(2)); continue; }
+            int every = g_every < 1 ? 1 : g_every;
+            if (det && ++seen % every) continue;
+        }
         int ds = g_dscale >= 8 ? 8 : g_dscale >= 4 ? 4 : g_dscale >= 2 ? 2 : 1;
         // esp_new_jpeg (SIMD decoder, as esp-dl uses) scaled to w/ds x h/ds; sizes must be multiples of 8.
         int ow = (w / ds) & ~7, oh = (h / ds) & ~7;
@@ -429,7 +501,7 @@ static void det_task(void *)
         if (need > rgb_cap) {
             heap_caps_free(rgb);
             rgb = (uint8_t *)heap_caps_aligned_alloc(16, need, MALLOC_CAP_SPIRAM); rgb_cap = rgb ? need : 0;
-            if (!rgb) { c_det_err++; continue; }
+            if (!rgb) { if (!test) c_det_err++; continue; }
         }
         int64_t t0 = esp_timer_get_time();
         jpeg_dec_config_t jcfg = {};
@@ -437,19 +509,21 @@ static void det_task(void *)
         if (ds > 1) { jcfg.scale.width = ow; jcfg.scale.height = oh; }
         jcfg.rotate = JPEG_ROTATE_0D;
         jpeg_dec_handle_t jd = nullptr;
-        if (jpeg_dec_open(&jcfg, &jd) != JPEG_ERR_OK) { c_det_err++; continue; }
+        if (jpeg_dec_open(&jcfg, &jd) != JPEG_ERR_OK) { if (!test) c_det_err++; continue; }
         jpeg_dec_io_t io = {};
-        io.inbuf = jb; io.inbuf_len = n;
+        io.inbuf = test ? test : jb; io.inbuf_len = n;
         jpeg_dec_header_info_t hi = {};
         bool ok = jpeg_dec_parse_header(jd, &io, &hi) == JPEG_ERR_OK;
         if (ok) { io.outbuf = rgb; ok = jpeg_dec_process(jd, &io) == JPEG_ERR_OK; }
         jpeg_dec_close(jd);
-        if (!ok) { c_det_err++; continue; }
+        if (!ok) { if (!test) c_det_err++; continue; }
         struct { uint16_t width, height; } jo = { (uint16_t)(ds > 1 ? ow : hi.width), (uint16_t)(ds > 1 ? oh : hi.height) };
         int64_t t1 = esp_timer_get_time();
-        uint32_t light = 0, px = 0;
-        for (size_t i = 1; i < (size_t)jo.width * jo.height * 3; i += 3 * 61, px++) light += rgb[i];   // green stands for brightness
-        if (px) night_check(light / px);
+        if (!test) {
+            uint32_t light = 0, px = 0;
+            for (size_t i = 1; i < (size_t)jo.width * jo.height * 3; i += 3 * 61, px++) light += rgb[i];   // green stands for brightness
+            if (px) night_check(light / px);
+        }
         if (!det) continue;
 #if BUILD_DETECT
         dl::image::img_t img;
@@ -462,10 +536,29 @@ static void det_task(void *)
             res = &face->run(img);
         } else {
             if (face) { delete face; face = nullptr; }
-            if (!ped) ped = new PedestrianDetect();
+            if (!ped) { ped = new PedestrianDetect(); ped->set_score_thr(LOW_SCORE / 100.0f); }
             res = &ped->run(img);
         }
         int64_t t2 = esp_timer_get_time();
+        if (test) {
+            char out[900]; int o = snprintf(out, sizeof out, "{\"ok\":true,\"w\":%u,\"h\":%u,\"decode_ms\":%.1f,\"det_ms\":%.1f,\"det_score\":%d,\"boxes\":[",
+                                            w, h, (t1 - t0) / 1000.0f, (t2 - t1) / 1000.0f, g_score);
+            int k = 0;
+            for (auto &r : *res) {
+                if (o > (int)sizeof out - 80 || r.box.size() < 4) break;
+                o += snprintf(out + o, sizeof out - o, "%s{\"score\":%.2f,\"box\":[%d,%d,%d,%d]}", k++ ? "," : "",
+                              r.score, r.box[0] * ds, r.box[1] * ds, r.box[2] * ds, r.box[3] * ds);
+            }
+            snprintf(out + o, sizeof out - o, "]}");
+            test_answer(&test, out);
+            continue;
+        }
+        if (det == 2) {                               // the model reports from LOW_SCORE on, to see how close it was
+            float best = 0;
+            for (auto &r : *res) if (r.score > best) best = r.score;
+            det_best(best);
+            res->remove_if([](const dl::detect::result_t &r) { return r.score * 100 < g_score; });
+        }
         last_decode_ms = (t1 - t0) / 1000.0f; last_det_ms = (t2 - t1) / 1000.0f;
         c_det_runs++;
         char js[512]; int o = snprintf(js, sizeof js, "[");
@@ -611,7 +704,10 @@ static esp_err_t capture_handler(httpd_req_t *req)
 static uint32_t c_wifi_down = 0;            // connections to the router lost since the start
 static int g_wifi_reason = 0;               // why the last one was lost (wifi_err_reason_t)
 static volatile bool g_wifi_up = false;
+static volatile bool g_try_watchdog = false;
 static const char *g_restart_why = "";      // when the firmware itself restarted the board, see link_watch
+static uint32_t g_starts = 0;               // since the first upload of s3-2.1, see remember_start
+static char g_last_starts[160] = "";
 static const char *wifi_mode(void)          // what was agreed with the router
 {
     wifi_phy_mode_t m;
@@ -651,18 +747,19 @@ static esp_err_t status_handler(httpd_req_t *req)
     esp_wifi_sta_get_rssi(&rssi);
     uint8_t channel = 0; wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
     esp_wifi_get_channel(&channel, &second);
-    const size_t max = 3072;                    // the Pi reads up to 4096
+    const size_t max = 3900;                    // the Pi reads up to 4096
     char *out = (char *)malloc(max);
     if (!out) { httpd_resp_send_500(req); return ESP_FAIL; }
     int n = snprintf(out, max,
         "{\"id\":\"%s\",\"fw\":\"" FW_VERSION "\",\"board\":\"%s\",\"chip\":\"ESP32-S3\",\"sensor\":\"%s\",\"rssi\":%d,"
         "\"fps_camera\":%.1f,\"fps_sent\":%.1f,\"jpeg_kb\":%.1f,\"night\":%s,\"gain\":%d,\"light\":%d,\"free_heap\":%u,\"uptime_s\":%lld,"
         "\"wifi\":\"%s\",\"channel\":%u,\"wifi_down\":%lu,\"wifi_reason\":%d,\"send_kBps\":%.0f,\"send_wait\":%.0f,\"packets\":%d,\"video\":%d,"
-        "\"reset_reason\":%d,\"restart_why\":\"%s\",\"min_heap\":%u,\"max_block\":%u,"
+        "\"reset_reason\":%d,\"restart_why\":\"%s\",\"starts\":%lu,\"last_starts\":\"%s\",\"min_heap\":%u,\"max_block\":%u,"
         "\"size\":\"%s\",\"w\":%u,\"h\":%u,\"q\":%d,\"xclk\":%d,\"fb\":%d,\"cap_fps\":%.2f,\"sent_fps\":%.2f,"
         "\"frames\":%lu,\"sent\":%lu,\"cap_fail\":%lu,\"bytes\":%lu,\"clients\":%d,"
+        "\"bad\":%lu,\"checked\":%lu,\"check_ms\":%.1f,\"vsync\":%lu,\"pieces\":%lu,"
         "\"det\":%d,\"every\":%d,\"dscale\":%d,\"bgr\":%d,\"det_runs\":%lu,\"det_hits\":%lu,\"det_err\":%lu,"
-        "\"det_fps\":%.2f,\"decode_ms\":%.1f,\"det_ms\":%.1f,\"boxes\":%s,"
+        "\"det_fps\":%.2f,\"decode_ms\":%.1f,\"det_ms\":%.1f,\"det_score\":%d,\"det_best\":%.2f,\"boxes\":%s,"
         "\"sat\":%d,\"con\":%d,\"bri\":%d,\"sharp\":%d,\"awb\":%d,\"awb_gain\":%d,\"wbmode\":%d,\"aec\":%d,"
         "\"aec2\":%d,\"ae_level\":%d,\"aec_value\":%d,\"agc\":%d,\"agc_gain\":%d,\"gainceiling\":%d,\"lenc\":%d,"
         "\"bpc\":%d,\"wpc\":%d,\"raw_gma\":%d,\"denoise\":%d,\"hmirror\":%d,\"vflip\":%d,"
@@ -670,13 +767,14 @@ static esp_err_t status_handler(httpd_req_t *req)
         g_id, g_board ? g_board->name : "", g_sensor, rssi, fc, fsent, c_last_bytes / 1024.0f, g_night.on ? "true" : "false",
         g_night.gain, g_light, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (long long)(now / 1000000),
         wifi_mode(), channel, (unsigned long)c_wifi_down, g_wifi_reason, kbps, wait, g_packets, g_video,
-        (int)esp_reset_reason(), g_restart_why,
+        (int)esp_reset_reason(), g_restart_why, (unsigned long)g_starts, g_last_starts,
         (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
         fs_name(g_fs), w, h, g_q, g_xclk_mhz, g_fb, fc, fsent, (unsigned long)c_cap, (unsigned long)c_sent,
-        (unsigned long)c_cap_fail, (unsigned long)c_last_bytes, g_clients, g_det, g_every, g_dscale, g_bgr,
+        (unsigned long)c_cap_fail, (unsigned long)c_last_bytes, g_clients, (unsigned long)(g_filter ? g_filter->bad : 0),
+        (unsigned long)(g_filter ? g_filter->checked : 0), g_check_ms, (unsigned long)c_vsync, (unsigned long)c_pieces, g_det, g_every, g_dscale, g_bgr,
         (unsigned long)c_det_runs, (unsigned long)c_det_hits, (unsigned long)c_det_err, fd, last_decode_ms,
-        last_det_ms, det,
+        last_det_ms, g_score, det_best(), det,
         s ? s->status.saturation : 0, s ? s->status.contrast : 0, s ? s->status.brightness : 0,
         s ? s->status.sharpness : 0, s ? s->status.awb : 0, s ? s->status.awb_gain : 0, s ? s->status.wb_mode : 0,
         s ? s->status.aec : 0, s ? s->status.aec2 : 0, s ? s->status.ae_level : 0, s ? s->status.aec_value : 0,
@@ -687,15 +785,26 @@ static esp_err_t status_handler(httpd_req_t *req)
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
         (long long)(now / 1000000));
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_send(req, out, n);
+    httpd_resp_send(req, out, n < max ? n : max - 1);
     free(out);
     return ESP_OK;
 }
 
 // /set?size=VGA&q=12&xclk=20&fb=3   restarts the camera
-// /set?det=0|1|2&every=3&dscale=2&bgr=0
+// /set?det=0|1|2&every=3&dscale=2&bgr=0&score=70
+// /set?try_watchdog=1&save=0   stops the main loop for 5 minutes. The watchdog must reset the board after about 2.5.
 // /set?sat=&con=&bri=&sharp=&denoise=&awb=&awb_gain=&wbmode=&aec=&aec2=&ae_level=&aec_value=&agc=&agc_gain=
 //      &gainceiling=&lenc=&bpc=&wpc=&raw_gma=&hmirror=&vflip=&special=&reg=0xADDR:0xMASK:0xVAL
+static bool query_int(const char *q, const char *key, int lo, int hi, int *val)
+{
+    char v[12];
+    if (httpd_query_key_value(q, key, v, sizeof v) != ESP_OK || !v[0]) return false;
+    const int n = cam_limit(atoi(v), lo, hi);
+    if (n == *val) return false;
+    *val = n;
+    return true;
+}
+
 static esp_err_t set_handler(httpd_req_t *req)
 {
     char q[512], v[32];
@@ -708,7 +817,9 @@ static esp_err_t set_handler(httpd_req_t *req)
     if (httpd_query_key_value(q, "det", v, sizeof v) == ESP_OK) { g_det = atoi(v); c_det_runs = c_det_hits = 0; }
     if (httpd_query_key_value(q, "every", v, sizeof v) == ESP_OK) g_every = atoi(v);
     if (httpd_query_key_value(q, "dscale", v, sizeof v) == ESP_OK) g_dscale = atoi(v);
+    query_int(q, "score", LOW_SCORE, 95, &g_score);
     if (httpd_query_key_value(q, "bgr", v, sizeof v) == ESP_OK) g_bgr = atoi(v);
+    if (httpd_query_key_value(q, "try_watchdog", v, sizeof v) == ESP_OK && atoi(v) == 1 && from_pi(req)) g_try_watchdog = true;
     if (restart) {
         g_reinit = true;
         for (int i = 0; i < 500 && g_reinit; i++) vTaskDelay(pdMS_TO_TICKS(10));
@@ -779,15 +890,6 @@ static esp_err_t ai_handler(httpd_req_t *req)
     return send_json(req, out);
 }
 
-static bool query_int(const char *q, const char *key, int lo, int hi, int *val)
-{
-    char v[12];
-    if (httpd_query_key_value(q, key, v, sizeof v) != ESP_OK || !v[0]) return false;
-    const int n = cam_limit(atoi(v), lo, hi);
-    if (n == *val) return false;
-    *val = n;
-    return true;
-}
 
 // GET /settings -> current values, GET /settings?framesize=VGA&brightness=1&... -> change and save them
 static esp_err_t settings_handler(httpd_req_t *req)
@@ -833,10 +935,39 @@ static esp_err_t settings_handler(httpd_req_t *req)
     return send_json(req, out);
 }
 
+// POST /detect with a JPEG as body, only from the paired Pi: runs the person detection on it and answers with everything
+// it saw, from a score of LOW_SCORE percent on. The camera's own pictures wait meanwhile. Nothing is kept or reported.
+static esp_err_t detect_handler(httpd_req_t *req)
+{
+    if (!from_pi(req)) return send_json(req, "{\"ok\":false,\"error\":\"only the paired Pi may do this\"}", "403 Forbidden");
+    if (!BUILD_DETECT) return send_json(req, "{\"ok\":false,\"error\":\"built without detection\"}", "501 Not Implemented");
+    const size_t n = req->content_len;
+    if (n < 100 || n > 400 * 1024) return send_json(req, "{\"ok\":false,\"error\":\"send a JPEG of up to 400 KB\"}", "400 Bad Request");
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
+    if (!buf) return send_json(req, "{\"ok\":false,\"error\":\"no memory\"}", "503 Service Unavailable");
+    for (size_t got = 0; got < n;) {
+        const int r = httpd_req_recv(req, (char *)buf + got, n - got);
+        if (r <= 0) { heap_caps_free(buf); return ESP_FAIL; }
+        got += r;
+    }
+    xSemaphoreTake(g_test_done, 0);
+    xSemaphoreTake(g_mux, portMAX_DELAY);
+    g_test = buf; g_test_len = n;
+    xSemaphoreGive(g_mux);
+    if (xSemaphoreTake(g_test_done, pdMS_TO_TICKS(10000)) != pdTRUE) {
+        xSemaphoreTake(g_mux, portMAX_DELAY);
+        buf = g_test; g_test = nullptr;      // null if the detection has it after all; then it also frees it
+        xSemaphoreGive(g_mux);
+        heap_caps_free(buf);
+        return send_json(req, "{\"ok\":false,\"error\":\"the detection does not answer\"}", "503 Service Unavailable");
+    }
+    return send_json(req, g_test_out);
+}
+
 static void http_start(void)
 {
     httpd_config_t c = HTTPD_DEFAULT_CONFIG();
-    c.server_port = 80; c.max_uri_handlers = 14; c.ctrl_port = 32768; c.core_id = 0; c.stack_size = 8192;
+    c.server_port = 80; c.max_uri_handlers = 16; c.ctrl_port = 32768; c.core_id = 0; c.stack_size = 8192;
     httpd_handle_t h = nullptr;
     if (httpd_start(&h, &c) == ESP_OK) {
         static const httpd_uri_t page[] = {{"/settings", HTTP_GET, settings_handler, nullptr},
@@ -846,6 +977,8 @@ static void http_start(void)
         httpd_uri_t u2 = {}; u2.uri = "/set"; u2.method = HTTP_GET; u2.handler = set_handler;
         httpd_uri_t u3 = {}; u3.uri = "/capture"; u3.method = HTTP_GET; u3.handler = capture_handler;
         httpd_register_uri_handler(h, &u1); httpd_register_uri_handler(h, &u2); httpd_register_uri_handler(h, &u3);
+        httpd_uri_t u4 = {}; u4.uri = "/detect"; u4.method = HTTP_POST; u4.handler = detect_handler;
+        httpd_register_uri_handler(h, &u4);
         wu_register(h);
         wn_register(h, from_pi);
     }
@@ -869,12 +1002,19 @@ static volatile int g_router_seen = -1;      // when it last answered, in second
 RTC_NOINIT_ATTR static char s_why[32];       // survives a restart, but holds anything after a power cut
 RTC_NOINIT_ATTR static uint32_t s_why_set;
 static const uint32_t WHY_SET = 0x57485953;
+RTC_NOINIT_ATTR static uint32_t s_ran, s_ran_check;   // how long this run has lasted, in seconds, for the start after it
 static int s_down, s_sent;                   // when Wi-Fi was last there, and when picture data last left
 
 static int seconds(void) { return (int)(esp_timer_get_time() / 1000000); }
-static void restart_because(const char *why)
+
+// watchdog.c: resets the chip if dog_feed() is not called for that long. link_watch does it while the main loop runs.
+#define HANGS_S 90
+extern "C" void dog_start(int seconds);
+extern "C" void dog_feed(void);
+static volatile int g_main_seen = 0;         // when the main loop last came round, in seconds since the start
+
+static void restart_because(const char *why) // prints nothing: a task that hangs with the console would stop it
 {
-    printf("RESTART: %s\n", why);
     strlcpy(s_why, why, sizeof s_why);
     s_why_set = WHY_SET;
     esp_unregister_shutdown_handler((shutdown_handler_t)esp_wifi_stop);   // would wait for ever if Wi-Fi itself is stuck
@@ -884,6 +1024,8 @@ static void link_watch(void *)               // every 5 s from a timer; calls no
 {
     static uint32_t bytes = 0;
     const int now = seconds();
+    s_ran = now; s_ran_check = ~(uint32_t)now;
+    if (now - g_main_seen < LINK_LOST_S) dog_feed();
     if (g_wifi_up || !wn.n || g_updating || wu_trial) s_down = now;
     if (bytes != c_sent_bytes || !g_wifi_up || g_updating || wu_trial) { bytes = c_sent_bytes; s_sent = now; }
     if (now - s_down >= (int)(wn_patience_ms() / 1000)) restart_because("no Wi-Fi");
@@ -905,12 +1047,36 @@ static void link_poll(void)                 // every 5 s from the main loop: kee
     if (esp_ping_new_session(&c, &cb, &ping) != ESP_OK) { ping = nullptr; return; }
     if (esp_ping_start(ping) == ESP_OK) asked = router;
 }
+// Keeps the reasons of the last starts in flash, the newest first: reset reason, why if the firmware did it itself, and
+// how long the run before had lasted ("?" after a power cut). Written once per start.
+static void remember_start(void)
+{
+    char was[sizeof g_last_starts] = "", ran[12] = "?";
+    nvs_handle_t h;
+    if (nvs_open("starts", NVS_READWRITE, &h) != ESP_OK) return;
+    size_t l = sizeof was;
+    if (nvs_get_str(h, "last", was, &l) != ESP_OK) was[0] = 0;
+    nvs_get_u32(h, "n", &g_starts);
+    if (esp_reset_reason() != ESP_RST_POWERON && s_ran == ~s_ran_check) snprintf(ran, sizeof ran, "%lus", (unsigned long)s_ran);
+    s_ran_check = s_ran;                      // not valid until link_watch has run
+    int n = snprintf(g_last_starts, sizeof g_last_starts, "%d%s%s after %s", (int)esp_reset_reason(), *g_restart_why ? " " : "",
+                     g_restart_why, ran);
+    for (char *p = strtok(was, ","); p; p = strtok(nullptr, ",")) {     // as many of the older ones as fit
+        if (n + strlen(p) + 2 > sizeof g_last_starts) break;
+        n += snprintf(g_last_starts + n, sizeof g_last_starts - n, ",%s", p);
+    }
+    nvs_set_u32(h, "n", ++g_starts);
+    nvs_set_str(h, "last", g_last_starts);
+    nvs_commit(h); nvs_close(h);
+}
 static void link_watch_start(void)
 {
     static char why[sizeof s_why];
     if (esp_reset_reason() == ESP_RST_SW && s_why_set == WHY_SET) { strlcpy(why, s_why, sizeof why); g_restart_why = why; }
     s_why_set = 0;
+    remember_start();
     s_down = s_sent = seconds();
+    g_main_seen = s_down;
     esp_timer_create_args_t a = {};
     a.callback = link_watch; a.name = "link";
     esp_timer_handle_t t;
@@ -1002,9 +1168,11 @@ static void wifi_start(void)
 
 extern "C" void app_main(void)
 {
+    dog_start(HANGS_S);
     if (nvs_flash_init() != ESP_OK) printf("NVS init failed (left as is)\n");
     g_mux = xSemaphoreCreateMutex();
     g_sensor_mux = xSemaphoreCreateMutex();
+    g_test_done = xSemaphoreCreateBinary();
     puts(WU_FILE_TAG(FW_BOARD, FW_VERSION));     // the Pi looks for this text in the .bin file
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
@@ -1022,6 +1190,8 @@ extern "C" void app_main(void)
     uint32_t lc = 0, ls = 0;
     for (int turn = 1;; turn++) {
         vTaskDelay(pdMS_TO_TICKS(250));
+        g_main_seen = seconds();
+        if (g_try_watchdog) { g_try_watchdog = false; printf("WATCHDOG_TEST\n"); vTaskDelay(pdMS_TO_TICKS(300000)); }
         wn_tick(esp_timer_get_time() / 1000);        // also during an update, to come back after a short loss
         if (g_updating) continue;
         if (turn % 20) continue;                     // the rest every 5 s
