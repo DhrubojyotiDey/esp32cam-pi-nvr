@@ -2,6 +2,7 @@
 """Does the frame rate depend on motion? Reads only; run it on the Pi.
 
   fps_report.py past [hours]     from the recordings and the motion events in them
+  fps_report.py past 10:20 10:40 the same for a part of today
   fps_report.py live [seconds]   asks the recorders and the cameras once a second, and watches one stream like a browser does
 
 Recordings carry the time each picture arrived (since the recorder of 2026-12-26 17:54), so the past can be measured too.
@@ -34,8 +35,8 @@ def row(name, v):
     return f"    {name:<22}{len(v):>7} s   mean {mean(v):5.1f}   middle {median(v):5.1f}   slowest 10 % below {pick(.1):3d}   fastest 10 % above {pick(.9):3d}" if v else f"    {name:<22}      none"
 
 
-def past(hours):
-    since = time.time() - hours * 3600
+def past(since, until):
+    print(f"{datetime.fromtimestamp(since):%d %b %H:%M:%S} to {datetime.fromtimestamp(until):%H:%M:%S}")
     for cid, env in cameras():
         root = Path(env.get("STORAGE_DIR", f"/storage/cam/{cid}"))
         print(f"\n== {cid}   record {env.get('RECORD_FPS')} stream {env.get('STREAM_FPS')} motion {env.get('MOTION_ENABLED', '1')}")
@@ -47,7 +48,7 @@ def past(hours):
                 t = datetime.fromisoformat(e["t"]).timestamp()
             except (ValueError, KeyError):
                 continue
-            if t < since - 600:
+            if t < since - 600 or t > until + 600:
                 continue
             if e.get("event") == "motion_start": starts.append(t)
             if e.get("event") == "motion_end": ends.append((t - e.get("seconds", 0), t))
@@ -72,7 +73,8 @@ def past(hours):
             for p, s in pk:
                 k = int(t0 + p - pk[0][0]); n[k] += 1; b[k] += s
             for k in range(int(t0) + 1, max(n)):              # seconds without a picture count as 0
-                fps[k], size[k] = n[k], b[k]
+                if since <= k < until:
+                    fps[k], size[k] = n[k], b[k]
         if not fps:
             print("    no recordings"); continue
         live = {t: v for t, v in fps.items() if v > 1}        # 1 a second is the repeated picture of a lost camera
@@ -86,6 +88,11 @@ def past(hours):
             pairs.append(f"    {datetime.fromtimestamp(h * 3600):%d %H}h  motion {mean(a) if a else 0:5.1f} ({len(a):4d} s)   still {mean(c) if c else 0:5.1f} ({len(c):4d} s)"
                          f"   recorded kB/s {mean(size[t] for t in live if t // 3600 == h) / 1024:6.0f}")
         print("  by hour (the light changes, so compare inside one hour)"); print("\n".join(pairs))
+        if until - since <= 3600:
+            print("  minute by minute: mean fps, slowest second, seconds with motion, recorded kB/s")
+            for m in sorted({t // 60 for t in fps}):
+                s = [t for t in fps if t // 60 == m]
+                print(f"    {datetime.fromtimestamp(m * 60):%H:%M}  {mean(fps[t] for t in s):5.1f}  {min(fps[t] for t in s):3d}  {sum(moving(t) for t in s):3d}  {mean(size[t] for t in s) / 1024:6.0f}")
         for name, at in (("motion starts", starts), ("an AI detection", seen)):
             alone = [t for i, t in enumerate(at) if i == 0 or t - at[i - 1] > 30]
             if alone:
@@ -141,5 +148,10 @@ def live(seconds):
 
 
 if __name__ == "__main__":
-    mode, n = (sys.argv + ["past", "0"])[1], float(sys.argv[2]) if len(sys.argv) > 2 else 0
-    past(n or 15) if mode == "past" else live(n or 300)
+    mode, args = (sys.argv + ["past"])[1], sys.argv[2:]
+    if mode == "live":
+        live(float(args[0]) if args else 300)
+    elif len(args) == 2:
+        past(*(datetime.combine(datetime.now(), datetime.strptime(a, "%H:%M").time()).timestamp() for a in args))
+    else:
+        past(time.time() - float(args[0] if args else 15) * 3600, time.time())
