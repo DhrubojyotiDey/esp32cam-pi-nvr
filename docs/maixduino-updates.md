@@ -18,17 +18,18 @@ From `maixlink-2`. Two parts can be updated over Wi-Fi. The other two stay USB-o
 - The K210 (`appupdate.py`) checks every block (CRC-32) and every file (SHA-256) before it changes anything. It writes `name.new` files, keeps the old ones as `name.bak`, and records each step in `/flash/app_state.json`. A power cut at any point leaves either the old or the new program, never a mix.
 - The new program is on trial until the ESP32 reports frames forwarded. After 2 starts without that, or 10 minutes, the K210 restores the `.bak` files and refuses that version.
 - `/flash/app_manual` (empty file) switches the K210 side off.
-- `GET http://<maixduino>/info` shows the firmware, the slot, the last reset reason, and what the K210 reports.
+- `GET http://<maixduino>/info` shows the firmware, the slot (`app0`/`app1`), the last reset reason, and what the K210 reports.
 
 ## Once, by USB
 The first `maixlink-2` needs USB, because it changes the ESP32's flash layout and adds `appupdate.py` and a new `boot.py` to the K210. Wi-Fi settings and the restart diary are kept (the settings area stays where it was).
-1. Back up the ESP32: `esptool --chip esp32 -p <ESP32 port> read_flash 0 0x400000 esp32_before_maixlink2.bin`. Copy the K210's `/flash` files except `wifi.cfg`.
+1. Back up the ESP32 without its settings area (0x9000-0xF000 holds the Wi-Fi password, and the flash doesn't touch it):
+   `esptool --chip esp32 -p <ESP32 port> read_flash 0 0x9000 esp32_before_0000.bin` and `esptool ... read_flash 0xF000 0x3F1000 esp32_before_F000.bin`. Copy the K210's `/flash` files except `wifi.cfg`.
 2. Hold the K210 in reset, then write the four files in `maixduino/esp32-maixlink/release/maixlink-2/` (checksums in `SHA256SUMS`):
    `esptool --chip esp32 -p <ESP32 port> -b 115200 write_flash --flash_mode dio --flash_size 4MB 0x1000 bootloader.bin 0x8000 partition-table.bin 0x10000 ota_data_initial.bin 0x20000 esp32_maixlink.bin`
 3. Put `boot.py`, `appupdate.py`, `maixcam.py` and `maixlink.py` from `maixduino/` on the K210's `/flash`.
 4. Press RESET. On its first start the K210 may take the same program once more from the ESP32 (about a minute); that is expected.
 
-Way back: write the step 1 backup at address 0 (`esptool ... write_flash 0 esp32_before_maixlink2.bin`) and put the old `/flash` files back.
+Way back: `esptool ... write_flash 0 esp32_before_0000.bin 0xF000 esp32_before_F000.bin` (the settings area stays as it is), and put the old `/flash` files back.
 
 ## Building
-`idf.py build` with ESP-IDF 5.2.1 (as used for the cloud build: `IDF_COMPONENT_MANAGER=0 idf.py -DEXTRA_COMPONENT_DIRS=$PWD/src build`), or `pio run -e maixlink`. Raise `FW_VERSION` in `src/main.c` with every change. Tests: `python3 maixduino/test_appupdate.py` (K210 side against a simulated ESP32) and `python3 pi/test_fw_update.py`.
+`idf.py build` with ESP-IDF 5.2.1 (as used for the cloud build: `IDF_COMPONENT_MANAGER=0 idf.py -DEXTRA_COMPONENT_DIRS=$PWD/src build`), or `pio run -e maixlink`. Raise `FW_VERSION` in `src/main.c` with every change. Tests: `python3 maixduino/test_appupdate.py`, `python3 pi/test_hub_address.py` (K210 side against a simulated ESP32) and `python3 pi/test_fw_update.py`.

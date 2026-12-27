@@ -32,7 +32,7 @@ static const char *state_name(int s)
 
 static void send_task(void *arg)
 {
-    static uint8_t hdr[14];
+    static uint8_t blk[14 + K210APP_BLOCK];   /* header + one block */
     while (1) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         const uint32_t off = want_off;
@@ -40,12 +40,15 @@ static void send_task(void *arg)
         busy_until_us = esp_timer_get_time() + 3000000;
         const uint32_t n = bundle_len - off < K210APP_BLOCK ? bundle_len - off : K210APP_BLOCK;
         const uint32_t crc = esp_rom_crc32_le(0, bundle_start + off, n);   /* == zlib.crc32 */
+        uint8_t *hdr = blk;
         hdr[0] = 0xA5; hdr[1] = 'M'; hdr[2] = 'X'; hdr[3] = 'B';
         memcpy(hdr + 4, &off, 4);
         hdr[8] = n & 0xff; hdr[9] = n >> 8;
         memcpy(hdr + 10, &crc, 4);
-        uart_write_bytes(UART_NUM_0, hdr, sizeof hdr);
-        uart_write_bytes(UART_NUM_0, bundle_start + off, n);
+        memcpy(blk + 14, bundle_start + off, n);
+        /* One write: the driver holds its TX lock for the whole block, and printf goes through the same
+         * driver (main.c switches the console to it), so no log line can land inside a block. */
+        uart_write_bytes(UART_NUM_0, blk, 14 + n);
         uart_wait_tx_done(UART_NUM_0, pdMS_TO_TICKS(500));
         n_blocks++;
     }

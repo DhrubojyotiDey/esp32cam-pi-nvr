@@ -53,12 +53,15 @@ def log(*a):
 
 # ---- state -----------------------------------------------------------------------------------------------
 def _load():
-    try:
-        f = open(STATE)
-        s = ujson.loads(f.read())
-        f.close()
-    except Exception:
-        s = {}
+    s = {}
+    for p in (STATE, STATE + '.tmp'):           # .tmp: the power went between _save's remove and rename
+        try:
+            f = open(p)
+            s = ujson.loads(f.read())
+            f.close()
+            break
+        except Exception:
+            s = {}
     for k, v in (('id', ''), ('prev', ''), ('files', []), ('last', 'unknown'), ('starts', 0), ('rejected', [])):
         if k not in s:
             s[k] = v
@@ -161,7 +164,14 @@ def _roll_back(s):
 
 
 def _trial_over(t):
-    log('trial time over, restarting')
+    """No proof that pictures reach the Pi within TRIAL_S: the next start brings the old program back."""
+    log('trial time over, restarting to bring the old program back')
+    try:
+        if _st and _st['last'] == 'trial':
+            _st['starts'] = MAX_STARTS
+            _save(_st)
+    except Exception:
+        pass
     import machine
     machine.reset()
 

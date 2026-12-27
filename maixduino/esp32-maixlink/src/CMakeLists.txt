@@ -17,6 +17,6 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)    # not during ESP-IDF's first pass, which 
 endif()
 idf_component_register(SRCS "main.c" "ota.c" "k210app.c"
                        INCLUDE_DIRS "."
-                       PRIV_REQUIRES driver esp_wifi esp_netif esp_event nvs_flash esp_http_server app_update
+                       PRIV_REQUIRES driver vfs esp_wifi esp_netif esp_event nvs_flash esp_http_server app_update
                                      esp_timer mbedtls esp_app_format lwip
                        EMBED_FILES "k210_app.bin")

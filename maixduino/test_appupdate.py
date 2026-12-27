@@ -56,7 +56,8 @@ def _install_fakes():
     fpioa = types.ModuleType("fpioa_manager")
     fpioa.fm = types.SimpleNamespace(register=lambda *a, **k: None, fpioa=types.SimpleNamespace(UART2_RX=1))
     t = types.ModuleType("utime")
-    t.ticks_ms = lambda: int(time.monotonic() * 1000)
+    t.offset = 0                                   # tests move the clock forward with this
+    t.ticks_ms = lambda: int(time.monotonic() * 1000) + t.offset
     t.ticks_diff = lambda a, b: a - b
     t.sleep_ms = lambda ms: None
     t.sleep_us = lambda us: None
@@ -121,7 +122,7 @@ class Test(unittest.TestCase):
         self.u = appupdate
         appupdate._p = lambda n: str(self.d / n)
         appupdate.STATE, appupdate.DL, appupdate.MANUAL = str(self.d / "app_state.json"), str(self.d / "app.dl"), str(self.d / "app_manual")
-        appupdate.CONFIRM_S = 0
+        FAKE_TIME.offset = 0
         UART.data.clear(); Timer.made.clear()
         for n in ("maixcam.py", "maixlink.py"):
             (self.d / n).write_text("# old " + n + "\n")
@@ -146,7 +147,8 @@ class Test(unittest.TestCase):
         self.u.boot()
         esp = Esp32(self.bundle)
         self.run_offer(esp)
-        self.assertEqual((self.d / "maixcam.py").read_bytes()[:16], b"# new maixcam\nx ")
+        self.assertEqual((self.d / "maixcam.py").read_bytes(), b"# new maixcam\n" + b"x = 1\n" * 3000)   # whole file, LF only
+        self.assertEqual((self.d / "maixlink.py").read_bytes(), b"# new maixlink\n")
         self.assertNotIn(b"\r\n", (self.d / "maixcam.py").read_bytes())
         self.assertEqual((self.d / "maixcam.py.bak").read_text(), "# old maixcam.py\n")
         st = self.state()
@@ -174,6 +176,10 @@ class Test(unittest.TestCase):
         self.u.poll(link)
         self.assertEqual(self.state()["last"], "trial")
         UART.data += b"STAT spi_KBps 300.0 tcp_KBps 290.0 rec 140 drop 0 bad 0 reconn 1 heap 1 wifi x | link 1 queued 0\n"
+        self.u.poll(link)
+        self.assertEqual(self.state()["last"], "trial")                  # enough pictures, but not yet for 60 s
+        FAKE_TIME.offset = self.u.CONFIRM_S * 1000 + 1000
+        UART.data += b"STAT spi_KBps 300.0 tcp_KBps 290.0 rec 180 drop 0 bad 0 reconn 1 heap 1 wifi x | link 1 queued 0\n"
         self.u.poll(link)
         self.assertEqual(self.state()["last"], "ok")
         self.assertTrue(Timer.made[0].stopped)
@@ -250,6 +256,24 @@ class Test(unittest.TestCase):
         for _ in range(struct.unpack_from("<H", real, 4)[0]):
             n = real[o]; names.append(real[o + 1:o + 1 + n].decode()); o += 1 + n + 4 + 32
         self.assertEqual(names, ["maixcam.py", "maixlink.py"])          # never boot.py, appupdate.py or the Wi-Fi file
+
+
+    def test_power_cut_inside_a_state_save_keeps_the_record(self):
+        self.u.boot(); self.run_offer(Esp32(self.bundle))
+        st = self.state()
+        os.rename(self.d / "app_state.json", self.d / "app_state.json.tmp")   # removed, not yet renamed
+        self.assertEqual(self.u._load()["id"], st["id"])
+        self.u.boot()
+        self.assertEqual(self.state()["last"], "trial")
+
+    def test_trial_timer_brings_the_old_program_back_on_the_next_start(self):
+        self.u.boot(); self.run_offer(Esp32(self.bundle))
+        self.u.boot()
+        with self.assertRaises(Reset):
+            Timer.made[0].kw["callback"](None)                           # 10 minutes and no proof
+        self.u.boot()
+        self.assertEqual(self.state()["last"], "rolled_back")
+        self.assertEqual((self.d / "maixcam.py").read_text(), "# old maixcam.py\n")
 
 
 if __name__ == "__main__":

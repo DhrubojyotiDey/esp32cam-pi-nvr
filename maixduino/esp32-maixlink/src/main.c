@@ -36,6 +36,8 @@
 #include "driver/spi_slave.h"
 #include "driver/gpio.h"
 #include "driver/uart.h"
+#include "esp_vfs_dev.h"
+#include "esp_ota_ops.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -790,12 +792,13 @@ static bool healthy(void)
 
 static esp_err_t info_handler(httpd_req_t *req)
 {
-    char k[200], j[480];
+    char k[200], j[500];
+    const esp_partition_t *run = esp_ota_get_running_partition();
     k210app_json(k, sizeof k);
     snprintf(j, sizeof j, "{\"id\":\"%s\",\"board\":\"%s\",\"fw\":\"%s\",\"reset_reason\":%d,\"uptime_s\":%u,\"ip\":\"%s\","
-             "\"link_up\":%d,\"forwarded\":%lu,\"update\":\"%s\",\"camera_program\":%s}",
+             "\"link_up\":%d,\"forwarded\":%lu,\"slot\":\"%s\",\"update\":\"%s\",\"camera_program\":%s}",
              hub.camid, FW_BOARD, FW_VERSION, (int)esp_reset_reason(), (unsigned)(esp_timer_get_time() / 1000000), ipstr,
-             link_up, (unsigned long)c_forwarded, ota_last(), k);
+             link_up, (unsigned long)c_forwarded, run ? run->label : "?", ota_last(), k);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, j, HTTPD_RESP_USE_STRLEN);
@@ -883,6 +886,7 @@ void app_main(void)
     printf("HUB %s %u %s\n", hub.host, MAIXLINK_UDP ? ML_UDP_PORT : hub.port, hub.camid);
 
     uart_driver_install(UART_NUM_0, 1024, 0, 0, NULL, 0);
+    esp_vfs_dev_uart_use_driver(UART_NUM_0);   /* printf through the driver too, so a log line never splits a K210 block */
 
     esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_event, NULL);
     esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_event, NULL);

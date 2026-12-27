@@ -430,7 +430,7 @@ def run(max_frames=0, yolo_every=None, dual=None, lcd_every=None, jpeg_q=None, a
         t0 = time.ticks_ms()
         if wdt:
             wdt.feed()
-        if upd and fid % 5 == 0:
+        if upd and fid % 5 == 0 and (sender is None or sender.job is None):   # never while the sender thread uses SPI
             try:
                 upd.poll(link, feed)
             except Exception as e:
