@@ -351,11 +351,48 @@ class Test(unittest.TestCase):
         self.assertEqual(job["cameras"]["maixduino-gc0328"]["state"], "done", job)
         self.assertEqual(m.version, "maixlink-3")
         (W / "addr" / "maixduino-gc0328").unlink()
-        m.version = "v1"                                                     # an old firmware without the service: USB only again
-        m.behaviour = "old"
         fw._HOSTS.clear()
         fw.refresh()
-        self.assertIn("USB", self.one("maixduino-gc0328")["note"])
+        self.assertEqual(self.one("maixduino-gc0328")["note"], "Offline")   # it ran maixlink-3: silent means off, not USB-only
+
+    def maixduino(self):
+        import camera_address
+        camera_address.DIR = W / "addr"
+        self.addCleanup(lambda: [p.unlink() for p in (W / "addr").glob("*")])   # the next test starts with no address known
+        m = self.cam("maixduino-gc0328", "127.0.0.6", board="maixduino")
+        (W / "conf" / "maixduino-gc0328.env").write_text("CAM_ID=maixduino-gc0328\nPUSH_MODE=1\nSTREAM_PORT=9002\n")
+        return m, camera_address
+
+    def test_maixduino_with_wireless_updates_is_offline_not_usb_only(self):
+        """Once it reported maixlink-2, a silent MaixDuino is "Offline" (503 on check), not "USB only"."""
+        m, addr = self.maixduino()
+        m.version = "maixlink-2"
+        addr.put("maixduino-gc0328", "127.0.0.6")
+        fw.refresh()
+        self.assertTrue(self.one("maixduino-gc0328")["can_update"])
+        addr.put("maixduino-gc0328", "127.0.0.250")                          # switched off: nothing answers there
+        fw._HOSTS.clear()
+        fw.refresh()
+        self.assertEqual(self.one("maixduino-gc0328")["note"], "Offline")
+        self.assertEqual(call("POST", "/check", {"camera": "maixduino-gc0328"})[0], 503)
+        (W / "addr" / "maixduino-gc0328").unlink()                          # the hub forgot its address too
+        fw.refresh()
+        self.assertEqual(self.one("maixduino-gc0328")["note"], "Offline")
+        self.assertEqual(call("POST", "/check", {"camera": "maixduino-gc0328"})[0], 503)
+
+    def test_maixduino_is_never_looked_up_by_name(self):
+        """A push camera is asked only at the addresses the Pi knows, never at its env host or <id>.local."""
+        m, addr = self.maixduino()
+        asked = []
+        real = fw._is
+        fw._is = lambda cid, host, **k: (asked.append(host), real(cid, host, **k))[1]
+        try:
+            fw.refresh()
+            addr.put("maixduino-gc0328", "127.0.0.6")
+            fw.refresh()
+        finally:
+            fw._is = real
+        self.assertEqual(set(asked), {"127.0.0.6"})
 
 
 if __name__ == "__main__":

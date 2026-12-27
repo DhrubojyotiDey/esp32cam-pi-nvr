@@ -349,12 +349,22 @@ def _scan(cid):
     return None
 
 
+def wireless_seen(cid):
+    """A push camera (the MaixDuino) that once reported firmware with update support (maixlink-2 or newer).
+    When such a camera is silent it is offline, not USB-only."""
+    noted = _versions()["cameras"].get(cid, {})
+    v = noted.get("version", "")
+    return noted.get("board") == "maixduino" and v.startswith("maixlink-") and fw_build.number(v) >= [2]
+
+
 def look(cid, cam, scan=True):
     """Current state of a camera, None when it does not answer."""
-    if cam.get("push"):                                # its address comes from the hub, which notes where its pictures come from
-        scan = False
+    hosts = (_HOSTS.get(cid), camera_address.get(cid), cam["host"], cid + ".local")
+    if cam.get("push"):                                # its address comes from the hub, which notes where its pictures come from;
+        scan = False                                   # no .local lookup either (an unknown name costs ~5 s under _BOARD_LOCK)
+        hosts = hosts[:2]
     unnamed = None
-    for host in dict.fromkeys(h for h in (_HOSTS.get(cid), camera_address.get(cid), cam["host"], cid + ".local") if h):
+    for host in dict.fromkeys(h for h in hosts if h):
         st = _is(cid, host)
         if st:
             _HOSTS[cid] = host
@@ -714,7 +724,9 @@ def overview():
                  stored=[{"file": f["id"], "version": f["version"], "added": f["added"],
                           "running": f["build"] == c["build"] if c["build"] else f["version"] == c["version"]}
                          for f in sorted(mine, key=lambda f: num(f["version"]), reverse=True)])
-        if cam["push"] and (not st or "nonce" not in st):
+        if cam["push"] and not st and wireless_seen(cid):
+            c["note"] = "Offline"                      # it ran maixlink-2 or newer before: no need for the cable
+        elif cam["push"] and (not st or "nonce" not in st):
             # The MaixDuino from maixlink-2 on answers like the other cameras (maixduino/esp32-maixlink/src/ota.h)
             c["note"] = "This camera can only be updated by USB"
         elif not rec:
@@ -856,16 +868,17 @@ def check(cid):
     cam = cameras().get(cid) if isinstance(cid, str) else None
     if not cam:
         raise Problem("Camera not found", 404)
+    offline = Problem("The camera is offline, so its version can't be checked now", 503)
     if cam["push"] and not camera_address.get(cid):
-        raise Problem("This camera can only be updated by USB")
+        raise offline if wireless_seen(cid) else Problem("This camera can only be updated by USB")
     if running():
         raise Problem("An update is running. Check again when it has finished", 409)
     refresh(cid)
     st = (_STATE.get(cid) or {}).get("st")
-    if st is None and cam["push"]:                     # its pictures arrive, but nothing answers updates there
+    if st is None and cam["push"] and not wireless_seen(cid):   # its pictures arrive, but nothing answers updates there
         raise Problem("This camera can only be updated by USB")
     if st is None:
-        raise Problem("The camera is offline, so its version can't be checked now", 503)
+        raise offline
     c = next(c for c in overview()["cameras"] if c["id"] == cid)
     if not c["can_update"]:
         raise Problem(c["note"])
