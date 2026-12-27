@@ -49,6 +49,13 @@ def test_neutral_view_is_free_and_values_are_checked():
         raise AssertionError(bad)
 
 
+def test_colour_table_gives_the_same_picture():
+    for v in ({"warmth": 50}, {"brightness": -40, "contrast": 60, "tint": -30}, {"saturation": 20, "warmth": 50}):
+        view = View(v)
+        assert (view.colour_lut is None) == ("saturation" in v)
+        assert np.abs(view.apply(frame).astype(int) - cv2.transform(frame, view.matrix)).max() <= 1, v
+
+
 def test_board_does_what_it_can():
     board, pi = webapp.split({"contrast": -100, "warmth": 30, "night": "on"}, {"contrast": True, "night": True})
     assert board["contrast"] == -2 and board["night"] == 1 and pi["contrast"] == 0 and pi["warmth"] == 30 and pi["night"] == 0

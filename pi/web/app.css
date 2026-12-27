@@ -185,3 +185,7 @@ dialog h2{font-size:20px}
 #wf fieldset{border:0;margin:0 0 16px;padding:0}#wf legend{font-weight:600;padding:0;margin-bottom:4px}
 .tick{display:flex;align-items:center;gap:12px;min-height:44px}.tick input{width:22px;height:22px;accent-color:var(--accent);margin:0;flex:none}
 #wf-err{margin:0 0 12px;font-size:14px}
+.fwver strong,.fwver span{display:block}.fwver span{font-size:13px}#fwbox .btns{margin:10px 0}#fwbox .join{margin:12px 0 0}#fwbox .err{display:block;font-size:14px;margin:8px 0}
+#fwbox .btn .spin{width:14px;height:14px;margin-right:8px;vertical-align:-2px}
+summary{cursor:pointer;padding:12px 0;font-weight:600}details h3{font-size:15px;margin:16px 0 4px}
+.fwhist{list-style:none;margin:0;padding:0}.fwhist li{display:grid;grid-template-columns:1fr auto;gap:2px 12px;padding:10px 0;border-bottom:1px solid var(--line);font-size:13px}.fwhist strong{font-size:15px}.fwhist li>:nth-child(3){grid-column:1/-1}

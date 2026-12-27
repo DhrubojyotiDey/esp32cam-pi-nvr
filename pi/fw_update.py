@@ -9,7 +9,8 @@ on the page. "Update" sends one to one camera or to all cameras of that type, on
 stops at the first failure, so a bad version can never reach every camera. The recorder of the camera is paused while the
 file is sent, which also leaves the camera's whole Wi-Fi link to it, and the job ends when the picture is back.
 
-New versions come with the web app or from the owner's GitHub repository, which is looked through every few hours.
+New versions come with the web app or from the owner's GitHub repository, which is looked through every few hours and when
+somebody presses "Check for updates". versions.json keeps the version and the update history of every camera, see _note().
 
 There is no password (the owner's decision, 2026-12-26): whoever is in the home network can add, delete and install firmware.
 Other web sites can't, because their pages may not send these content types to the Pi.
@@ -56,6 +57,7 @@ CHIPS = {0: "ESP32", 9: "ESP32-S3"}
 STARTERS = {"starter-esp32": "ESP32", "starter-esp32s3": "ESP32-S3"}   # new boards, see setup_camera.py
 
 _LOCK = threading.RLock()                                             # files on disk and the values below
+_SEARCH_LOCK = threading.Lock()                                       # one search on GitHub at a time
 _BOARD_LOCK = threading.Lock()                                        # one conversation with the cameras at a time
 _STATE, _HOSTS = {}, {}
 _JOB = {}
@@ -184,6 +186,76 @@ def delete_file(fid):
             raise Problem("File not found", 404)
         _write("files.json", rest)
         (DIR / (fid + ".bin")).unlink(missing_ok=True)
+
+
+# ------------------------------------------------------------------ versions.json: what every camera runs and ran
+KEEP = 30                                                             # entries per camera
+
+
+def _versions():
+    v = _read("versions.json", {})
+    v = v if isinstance(v, dict) else {}
+    return {"cameras": v.get("cameras", {}), "checked": v.get("checked", {})}
+
+
+def _note(cid, version, board, build, how, text="", at=None):
+    """Adds to a camera's history. how = update, setup, failed or seen (it runs another version than the Pi had noted,
+    so it was not installed from here)."""
+    with _LOCK:
+        v = _versions()
+        c = v["cameras"].setdefault(cid, {"history": []})
+        at = at or time.time()
+        if how != "failed":
+            c.update(version=version, board=board, build=build, since=at)
+        c["history"] = ([{"version": version, "at": at, "how": how, "text": text}] + c["history"])[:KEEP]
+        try:
+            _write("versions.json", v)
+        except OSError as e:                                          # an update must not fail because of its history
+            log(f"{cid}: history not saved: {e}")
+
+
+def _seen(cid, st):
+    """Notes a version that came by USB, or before the Pi kept this record."""
+    if not st or not st.get("version") or st.get("trial") or st.get("board") in STARTERS:
+        return
+    if running() and cid in _JOB["cameras"]:                          # _run() notes that itself
+        return
+    old = _versions()["cameras"].get(cid, {})
+    if old.get("version") == st["version"] and (not st.get("build") or old.get("build") in (st["build"], "")):
+        if st.get("build") and not old.get("build"):                  # taken over from the log, which has no build
+            with _LOCK:
+                v = _versions()
+                v["cameras"][cid].update(build=st["build"], board=st.get("board", ""))
+                _write("versions.json", v)
+        return
+    last = (old.get("history") or [{}])[0]                            # an update that we gave up on, but that worked in the end?
+    late = last.get("how") == "failed" and last["version"] == st["version"]
+    _note(cid, st["version"], st.get("board", ""), st.get("build", ""), "update" if late else "seen")
+
+
+def _from_log():
+    """Fills an empty versions.json with the updates in the log file, which is older than it."""
+    if isinstance(_read("versions.json", None), dict):
+        return
+    job = {}
+    for name in (LOG_FILE.with_name(LOG_FILE.name + ".1"), LOG_FILE):
+        try:
+            lines = name.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (.*)", line)
+            if not m:
+                continue
+            if n := re.match(r"--- (setup|update) of (.+) to (\S+) \(([a-z0-9-]+)\)", m[2]):
+                job = {"how": n[1], "cameras": n[2].split(", "), "version": n[3], "board": n[4], "runs": {}}
+            elif n := re.match(r"([a-z0-9-]+): \d+ s after sending: answers with ([^\s,]+),", m[2]):
+                job.get("runs", {})[n[1]] = n[2]                      # firmware from GitHub can be newer than the planned one
+            elif (n := re.match(r"([a-z0-9-]+): (done|failed)\b ?(.*)", m[2])) and n[1] in job.get("cameras", ()):
+                if n[3] != "Already had this version":
+                    done = n[2] == "done"
+                    _note(n[1], done and job["runs"].get(n[1]) or job["version"], job["board"], "", job["how"] if done else "failed", n[3],
+                          time.mktime(time.strptime(m[1], "%Y-%m-%d %H:%M:%S")))
 
 
 # ------------------------------------------------------------------ talking to a camera
@@ -319,6 +391,7 @@ def refresh(only=None):
             except (OSError, http.client.HTTPException, Problem) as e:
                 log(f"{cid}: could not hand over the update key: {e}")
             _STATE[cid] = {"seen": time.time(), "st": st}
+            _seen(cid, st)
 
 
 # ------------------------------------------------------------------ firmware made for one board, see fw_build.py
@@ -541,8 +614,11 @@ def _run(cids, info, resume=None):
                     _step(cid, "restarting")
                     _result(cid, cams[cid], info, since)
                 missing = _back(cid, cams[cid]) if held or resume == cid and _recorder(cams[cid], "/health") else ""
+                if sent:
+                    _note(cid, info["version"], info["board"], info["build"], "setup" if _JOB.get("setup") else "update", missing)
                 _step(cid, "done", missing or ("" if sent else "Already had this version"))
             except Problem as e:
+                _note(cid, info["version"], info["board"], info["build"], "failed", str(e))
                 _step(cid, "failed", str(e))
                 ok = False
                 break
@@ -605,7 +681,7 @@ def start_update(fid, want):
             raise Problem("File not found", 404)
         known = {c["id"]: c for c in overview()["cameras"]}
         if want == "all":
-            cids = [c for c, x in known.items() if x["board"] == info["board"] and x["build"] != info["build"] and x["online"]]
+            cids = [c for c, x in known.items() if x["update"] and x["update"]["file"] == fid]         # never puts an older version on a camera
             if not cids:
                 raise Problem("No connected camera needs this file", 409)
         else:
@@ -617,14 +693,24 @@ def start_update(fid, want):
 
 # ------------------------------------------------------------------ for the page
 def overview():
-    have, out, plans = files(), [], _plans()
+    have, out, plans, known = files(), [], _plans(), _versions()
+    num = fw_build.number
     for cid, cam in cameras().items():
         rec = _STATE.get(cid) or {}
         st = rec.get("st")
         c = {"id": cid, "name": cam["name"], "online": bool(rec) and st is not None, "version": (st or {}).get("version", ""),
              "board": (st or {}).get("board", ""), "build": (st or {}).get("build", ""), "last": (st or {}).get("last", ""),
              "can_update": False, "update": None, "note": ""}
-        newest = next((f for f in have if f["board"] == c["board"]), None)
+        noted = known["cameras"].get(cid, {})
+        if not c["board"] and c["version"] in ("", noted.get("version")):                  # offline: what it ran last
+            c.update({k: noted.get(k, "") for k in ("version", "board", "build")})
+        mine = [f for f in have if c["board"] and f["board"] == c["board"]]
+        newest = max(mine, key=lambda f: (num(f["version"]), f["added"]), default=None)
+        c.update(since=noted.get("since") if noted.get("version") == c["version"] else None, history=noted.get("history", []),
+                 checked=known["checked"].get(c["board"]),
+                 stored=[{"file": f["id"], "version": f["version"], "added": f["added"],
+                          "running": f["build"] == c["build"] if c["build"] else f["version"] == c["version"]}
+                         for f in sorted(mine, key=lambda f: num(f["version"]), reverse=True)])
         if cam["push"]:
             c["note"] = "This camera can only be updated by USB"
         elif not rec:
@@ -642,12 +728,11 @@ def overview():
         else:
             c["can_update"] = True
             p = plans.get(c["board"])
-            if p and not finished(p) and fw_build.number(fw_build.version(p["family"])) > fw_build.number(c["version"]):
-                c["update"] = {"file": "build:" + c["board"], "version": fw_build.version(p["family"])}
-            elif newest and newest["build"] != c["build"]:
-                c["update"] = {"file": newest["id"], "version": newest["version"]}
-            if c["update"]:                            # worth a notification? The same or an older version is only offered in the list
-                c["update"]["newer"] = fw_build.number(c["update"]["version"]) > fw_build.number(c["version"])
+            # Only what is newer than the camera's own version is an update. All others are in "stored".
+            if p and not finished(p) and num(fw_build.version(p["family"])) > num(c["version"]):
+                c["update"] = {"file": "build:" + c["board"], "version": fw_build.version(p["family"]), "newer": True}
+            elif newest and num(newest["version"]) > num(c["version"]):
+                c["update"] = {"file": newest["id"], "version": newest["version"], "newer": True}
         out.append(c)
     with _LOCK:
         job = json.loads(json.dumps(_JOB)) or None
@@ -697,10 +782,12 @@ def _route(method, path, headers, rfile):
     if method != "POST" or sub not in ("/files", "/files/delete", "/update", "/check"):
         raise Problem("Not found", 404)
     if sub == "/check":
-        _json(headers, rfile)
-        if not running():
-            refresh()
-        return 200, overview()
+        cid = _json(headers, rfile).get("camera")
+        if cid is None:
+            if not running():
+                refresh()
+            return 200, overview()
+        return 200, {**check(cid), **overview()}
     if sub == "/files":
         # A browser asks the Pi before a page of another web site may send this type, and the Pi doesn't allow it.
         if _get(headers, "Content-Type").split(";")[0].strip() != "application/octet-stream":
@@ -724,23 +811,60 @@ def updating(cid):
     return c["state"] if c and c["state"] not in ("waiting", "done", "failed", "skipped") else None
 
 
-def look_for_new():
-    """Fetches newer finished firmware for the connected cameras from GitHub. A version is fetched once, so a deleted one
-    stays deleted. Nothing is installed by this."""
-    plans, seen = _plans(), _read("github.json", {})
-    for board in sorted({(s.get("st") or {}).get("board", "") for s in list(_STATE.values())} & set(plans)):
-        have = [f["version"] for f in files() if f["board"] == board] + seen.get(board, []) \
+def _fetch_newer(board, again=False):
+    """Fetches the newest finished firmware for a board type from GitHub if it is newer than all we have. A version is
+    fetched once, so a deleted one stays deleted, except with again. False when GitHub could not be asked."""
+    wrong = []
+
+    def note(text):
+        if not (text.startswith("GitHub /git/trees/") and "404" in text):      # a branch that is gone is no reason to doubt the rest
+            wrong.append(text)
+        log(text)
+    with _SEARCH_LOCK:
+        seen = _read("github.json", {})
+        have = [f["version"] for f in files() if f["board"] == board] + (seen.get(board, []) if not again else []) \
             + [s["st"]["version"] for s in list(_STATE.values()) if (s.get("st") or {}).get("board") == board]
-        got = fw_build.search(plans[board], log, above=max(have, key=fw_build.number))
-        if not got:
-            continue
-        seen.setdefault(board, []).append(got[0])
-        try:
-            if inspect(got[1])["board"] == board:
-                add_file(got[1])
-        except Problem as e:
-            log(f"{board} {got[0]} from GitHub can't be used: {e}")
-        _write("github.json", seen)
+        got = fw_build.search(_plans().get(board) or {"board": board}, note, above=max(have, key=fw_build.number, default="0"))
+        if got:
+            seen[board] = list(dict.fromkeys(seen.get(board, []) + [got[0]]))
+            try:
+                if inspect(got[1])["board"] == board:
+                    add_file(got[1])
+            except Problem as e:
+                log(f"{board} {got[0]} from GitHub can't be used: {e}")
+            _write("github.json", seen)
+        if got or not wrong:
+            with _LOCK:
+                v = _versions()
+                v["checked"][board] = time.time()
+                _write("versions.json", v)
+        return bool(got or not wrong)
+
+
+def look_for_new():
+    """Looks for newer firmware for the connected cameras. Nothing is installed by this."""
+    for board in sorted({(s.get("st") or {}).get("board", "") for s in list(_STATE.values())} & set(_plans())):
+        _fetch_newer(board)
+
+
+def check(cid):
+    """"Check for updates" of one camera: asks it for its version, then GitHub for a newer one."""
+    cam = cameras().get(cid) if isinstance(cid, str) else None
+    if not cam:
+        raise Problem("Camera not found", 404)
+    if cam["push"]:
+        raise Problem("This camera can only be updated by USB")
+    if running():
+        raise Problem("An update is running. Check again when it has finished", 409)
+    refresh(cid)
+    st = (_STATE.get(cid) or {}).get("st")
+    if st is None:
+        raise Problem("The camera is offline, so its version can't be checked now", 503)
+    c = next(c for c in overview()["cameras"] if c["id"] == cid)
+    if not c["can_update"]:
+        raise Problem(c["note"])
+    record(f"{cid}: somebody checks for updates, it runs {st['version']}")
+    return {"github": _fetch_newer(st["board"], again=True)}
 
 
 def _search_loop():
@@ -768,6 +892,7 @@ def start():
     """Starts the background check. Picks up an update that was running when the Pi or the service restarted."""
     DIR.mkdir(parents=True, exist_ok=True)
     import_bundled()
+    _from_log()
     old = _read("job.json", {})
     _JOB.clear()
     _JOB.update(old)
@@ -779,8 +904,10 @@ def start():
         elif waiting:
             threading.Thread(target=_run, args=(waiting, _JOB["file"], waiting[0]), daemon=True).start()
         else:
-            for c in _JOB["cameras"].values():
+            for cid, c in _JOB["cameras"].items():
                 if c["state"] not in ("done", "failed"):
+                    if c["state"] in ("pausing", "sending"):
+                        _note(cid, _JOB["file"]["version"], _JOB["file"]["board"], "", "failed", "The Pi restarted during the update")
                     c.update(state="failed", text="The Pi restarted during the update. The camera keeps its old version", percent=None)
             _JOB.update(state="failed", finished=time.time())
             _write("job.json", _JOB)

@@ -103,6 +103,35 @@ class Doorbell:
         self._mtime = None
         self.cfg = dict(DEFAULTS)
         self.reload()
+        self._restore()
+
+    def _restore(self):
+        """Takes the last alerts from the cameras' event logs, so a restart does not empty the page's list."""
+        found = []
+        for cid in self.cameras():
+            f = Path(self.cfg.get("SNAP_ROOT", DEFAULTS["SNAP_ROOT"])) / cid / "events.jsonl"
+            try:
+                with open(f, "rb") as h:
+                    h.seek(max(0, f.stat().st_size - (1 << 20)))       # motion is logged there too; the last MB is plenty
+                    lines = h.read().decode("utf-8", "replace").splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                if '"doorbell_alert"' not in line:
+                    continue
+                try:
+                    r = json.loads(line)
+                    when, conf = str(r["t"]), float(r["conf"])
+                    photo = Path(r["photo"]).name if r.get("photo") else None
+                except (ValueError, KeyError, TypeError):              # the first line can be cut off
+                    continue
+                found.append({"t": when, "camera": cid, "conf": conf, "title": "Person at the door", "photo": photo,
+                              "message": "%s saw a person at %s (confidence %.2f)" % (cid, when[11:19], conf)})
+        for a in sorted(found, key=lambda a: a["t"])[-self.alerts.maxlen:]:
+            self.alerts.append({"id": self.next_id, **a})
+            self.next_id += 1
+        if self.alerts:
+            self.stats["last_alert"] = self.alerts[-1]["t"]
 
     # ---------------------------------------------------------------- config
     def reload(self):
@@ -168,6 +197,21 @@ class Doorbell:
             _log("observe error:", e)
             return False
 
+    def person(self, cid, conf, jpeg):
+        """A person that has been confirmed already, by the recorder's own check. Returns True when an alert was started."""
+        self.reload()
+        if cid not in self.cameras():
+            return False
+        now = self.clock()
+        with self.lock:
+            last = self.last_alert.get(cid)
+            if last is not None and now - last < self._f("COOLDOWN_S"):
+                return False
+            self.last_alert[cid] = now
+        photo = jpeg if jpeg and jpeg[:2] == b"\xff\xd8" else None
+        threading.Thread(target=self._alert, args=(cid, conf, photo, now), daemon=True).start()
+        return True
+
     # ---------------------------------------------------------------- alert
     def _save_photo(self, cid, photo, now):
         if not photo:
@@ -219,7 +263,7 @@ class Doorbell:
                 with self.lock:
                     self.stats["send_errors"] += 1
                     self.stats["last_error"] = err or "not sent"
-        self._event(cid, {"conf": round(conf, 3), "photo": str(path) if path else None,
+        self._event(cid, {"t": rec["t"], "conf": round(conf, 3), "photo": str(path) if path else None,
                           "pushed": ok, "error": err})
         _log("alert", cid, "conf=%.2f" % conf, "photo=%s" % (path.name if path else None),
              "" if ok is None else ("pushed" if ok else "push FAILED " + (err or "")))

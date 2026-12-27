@@ -224,6 +224,110 @@ class Test(unittest.TestCase):
         self.assertEqual(call("POST", "/files/delete", {"file": ids[6]})[0], 200)
         self.assertEqual(len(list((W / "fw").glob("*.bin"))), 6)
 
+    # ---- versions: what is offered, the history, "Check for updates"
+    def one(self, cid="cam-a"):
+        return next(c for c in call("GET", "")[1]["cameras"] if c["id"] == cid)
+
+    def add(self, version, build=None):
+        d = image(version=version)
+        if build:
+            d = bytearray(d[:-32]); d[0xB0:0xD0] = hashlib.sha256(build).digest(); d = bytes(d) + hashlib.sha256(d).digest()
+        return call("POST", "/files", raw=d)[1]["file"]["id"]
+
+    def github(self, answer):
+        """Replaces the search. answer = (version, file), None (nothing newer) or text of an error"""
+        asked, old = [], fw.fw_build.search
+        def search(p, log, above):
+            asked.append(above)
+            if isinstance(answer, str): log(answer); return None
+            return answer if answer and fw.fw_build.number(answer[0]) > fw.fw_build.number(above) else None
+        fw.fw_build.search = search; self.addCleanup(setattr, fw.fw_build, "search", old); return asked
+
+    def test_only_newer_versions_are_offered(self):
+        a = self.cam("cam-a", "127.0.0.1"); a.version, a.build = "v10", image(version="v10")[0xB0:0xB8].hex(); fw.refresh()
+        same, other, older = self.add("v10"), self.add("v10", b"other"), self.add("v9")
+        c = self.one(); self.assertIsNone(c["update"])
+        self.assertEqual({x["file"]: x["running"] for x in c["stored"]}, {same: True, other: False, older: False})
+        self.assertEqual(c["stored"][-1]["version"], "v9")
+        self.assertEqual(call("POST", "/update", {"file": older, "cameras": "all"})[0], 409)
+        new = self.add("v11"); self.add("v2")                                          # added later, but older
+        c = self.one(); self.assertEqual(c["update"], {"file": new, "version": "v11", "newer": True})
+        self.assertEqual([x["version"] for x in c["stored"]], ["v11", "v10", "v10", "v9", "v2"])
+        self.assertEqual(call("POST", "/update", {"file": older, "cameras": ["cam-a"]})[0], 202)      # going back on purpose
+        self.finish(); self.assertEqual((a.version, self.one()["version"]), ("v9", "v9"))
+
+    def test_history(self):
+        a = self.cam("cam-a", "127.0.0.1"); fw.refresh(); fw.refresh()
+        f = self.add("v2"); call("POST", "/update", {"file": f, "cameras": ["cam-a"]}); self.finish(); fw.refresh()
+        a.behaviour = "bad"; f = self.add("v3"); call("POST", "/update", {"file": f, "cameras": ["cam-a"]}); self.finish(); fw.refresh()
+        what = lambda: [(h["version"], h["how"]) for h in self.one()["history"]]
+        self.assertEqual(what(), [("v3", "failed"), ("v2", "update"), ("v1", "seen")])
+        c = self.one(); self.assertEqual((c["version"], c["since"]), ("v2", c["history"][1]["at"])); self.assertTrue(c["history"][0]["text"])
+        a.version, a.build = "v5", "55" * 8; fw.refresh()                              # by USB
+        a.trial, a.version, a.boot = 1, "v6", time.time() + .3; time.sleep(.35); fw.refresh()       # not kept yet
+        self.assertEqual(what()[0], ("v5", "seen")); a.trial, a.version = 0, "v5"
+        fw._STATE.clear(); fw.start(); fw.refresh()
+        self.assertEqual(what(), [("v5", "seen"), ("v3", "failed"), ("v2", "update"), ("v1", "seen")])
+        a.boot = time.time() + 99; fw.refresh(); c = self.one()
+        self.assertEqual((c["online"], c["version"], c["board"], c["update"]), (False, "v5", "cam", None)); self.assertTrue(c["since"])
+
+    def test_history_of_late_and_interrupted_updates(self):
+        a = self.cam("cam-a", "127.0.0.1"); fw.refresh()
+        fw._note("cam-a", "v2", "cam", "", "failed", "The camera did not come back"); a.version, a.build = "v2", "22" * 8; fw.refresh()
+        self.assertEqual(self.one()["history"][0]["how"], "update")
+        fw._write("job.json", {"state": "running", "started": 1, "finished": None, "file": {"id": "x", "board": "cam", "version": "v3"},
+                               "cameras": {"cam-a": {"state": "sending", "text": "", "percent": 5}}})
+        fw.start(); h = self.one()["history"][0]
+        self.assertEqual((h["version"], h["how"]), ("v3", "failed")); self.assertIn("restarted", h["text"])
+        (fw.DIR / "versions.json").write_text("[]"); fw.refresh(); self.assertEqual(self.one()["history"][0]["version"], "v2")
+        (fw.DIR / "versions.json").write_text('{"cam'); fw.refresh(); self.assertEqual(self.one()["version"], "v2")
+
+    def test_history_from_the_log(self):
+        old, fw.LOG_FILE = fw.LOG_FILE, W / "old.log"; self.addCleanup(setattr, fw, "LOG_FILE", old)
+        fw.LOG_FILE.write_text("""2026-12-27 08:20:00 --- setup of cam-a to v1 (cam). Pi: load 3.0, 60 C
+2026-12-27 08:20:09 cam-a: 6 s after sending: answers with v1.1, on trial: True, last update: trial, up for 3 s
+2026-12-27 08:20:20 cam-a: resuming 
+2026-12-27 08:20:22 cam-a: done 
+2026-12-27 08:20:22 --- done after 22 s. Pi: load 3.0, 60 C
+2026-12-27 09:00:00 --- update of cam-a, cam-b, cam-c to v2 (cam). Pi: load 3.0, 60 C
+2026-12-27 09:01:00 cam-a: done 
+2026-12-27 09:01:01 cam-b: sending 
+2026-12-27 09:01:30 cam-b: failed The connection broke while sending
+2026-12-27 09:01:30 --- failed after 90 s. Pi: load 3.0, 60 C
+2026-12-27 09:05:00 --- update of cam-a to v2 (cam). Pi: load 3.0, 60 C
+2026-12-27 09:05:09 cam-a: done Already had this version
+""")
+        fw._from_log(); v = fw._versions()["cameras"]
+        self.assertEqual([(h["version"], h["how"]) for h in v["cam-a"]["history"]], [("v2", "update"), ("v1.1", "setup")])
+        self.assertEqual((v["cam-b"]["history"][0]["how"], v["cam-b"].get("version"), "cam-c" in v), ("failed", None, False))
+        self.assertEqual(v["cam-a"]["since"], time.mktime((2026, 12, 27, 9, 1, 0, 0, 0, -1)))
+        a = self.cam("cam-a", "127.0.0.1"); a.version = "v2"; fw.refresh(); fw._from_log()       # the same version: nothing new to note
+        self.assertEqual((len(self.one()["history"]), fw._versions()["cameras"]["cam-a"]["build"]), (2, a.build))
+
+    def test_check_for_updates(self):
+        a = self.cam("cam-a", "127.0.0.1"); check = lambda cid="cam-a": call("POST", "/check", {"camera": cid})
+        self.github(None); st, out = check()
+        self.assertEqual((st, out["github"], out["cameras"][0]["update"]), (200, True, None)); at = out["cameras"][0]["checked"]; self.assertTrue(at)
+        self.github("GitHub /git/trees/main?recursive=1: <urlopen error timed out>"); st, out = check()
+        self.assertEqual((st, out["github"], out["cameras"][0]["checked"]), (200, False, at))
+        self.github("GitHub /git/trees/gone?recursive=1: HTTP Error 404: Not Found"); self.assertTrue(check()[1]["github"])
+        self.github(("v3", image(version="v3"))); up = check()[1]["cameras"][0]["update"]; self.assertEqual(up["version"], "v3")
+        call("POST", "/files/delete", {"file": up["file"]}); fw._write("plans.json", {"cam": {"board": "cam", "family": "x"}})
+        real = fw.fw_build.version; fw.fw_build.version = lambda f: "v1"; self.addCleanup(setattr, fw.fw_build, "version", real)
+        fw.look_for_new(); self.assertIsNone(self.one()["update"])                       # deleted stays deleted
+        self.assertEqual(check()[1]["cameras"][0]["update"]["version"], "v3")            # until somebody asks
+        a.boot = time.time() + 99; st, out = check(); self.assertEqual(st, 503); self.assertIn("offline", out["error"])
+        self.assertEqual((check("nope")[0], check(["cam-a"])[0]), (404, 404))
+        fw._JOB.update(state="running", cameras={"cam-a": {"state": "sending"}}, file={"id": "x"}); self.assertEqual(check()[0], 409); fw._JOB.clear()
+
+    def test_check_of_cameras_without_wireless_updates(self):
+        asked = self.github(None); self.cam("cam-d", "127.0.0.4", "old"); push = W / "conf" / "push.env"
+        push.write_text("CAM_ID=push\nPUSH_MODE=1\nSTREAM_PORT=9001\n"); self.addCleanup(push.unlink)
+        self.cam("cam-n", "127.0.0.5", board="starter-esp32")
+        for cid, word in (("cam-d", "USB"), ("push", "USB"), ("cam-n", "Add camera assets")):
+            st, out = call("POST", "/check", {"camera": cid}); self.assertEqual(st, 400); self.assertIn(word, out["error"])
+        self.assertEqual(asked, []); self.assertEqual(self.one("cam-n")["history"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

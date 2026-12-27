@@ -40,6 +40,7 @@ import cv2
 import numpy as np
 
 import camera_address
+from person_check import PersonCheck
 from view import View, clean as clean_view
 
 
@@ -60,6 +61,9 @@ ENCODER = _env("ENCODER", "libx264")  # or h264_v4l2m2m (Pi 4 hardware encoder)
 PRESET = _env("X264_PRESET", "veryfast")
 CRF = _env("X264_CRF", 27, int)
 HW_BITRATE = _env("HW_BITRATE", "2M")
+# OpenCV threads per recorder. More threads cost more processor time in total and, on the busy Pi, save no time.
+CV_THREADS = _env("CV_THREADS", 1, int)
+cv2.setNumThreads(CV_THREADS)
 TIMESTAMP = _env("TIMESTAMP", 1, int)
 
 STREAM_PORT = _env("STREAM_PORT", 8081, int)
@@ -76,6 +80,7 @@ MOTION_SENS = _env("MOTION_SENS", 32, int)            # MOG2 varThreshold, lower
 # CPU cost and the boxes being burned into the live view.
 MOTION_ENABLED = _env("MOTION_ENABLED", 1, int) == 1
 MOTION_MIN_AREA_PCT = _env("MOTION_MIN_AREA_PCT", 0.15, float)  # % of frame area
+MOTION_FPS = _env("MOTION_FPS", 8.0, float)           # pictures per second searched for motion; the others keep the last boxes
 MOTION_HOLD = _env("MOTION_HOLD", 3.0, float)         # seconds without motion before event ends
 SNAPSHOT_EVERY = _env("SNAPSHOT_EVERY", 30.0, float)  # while motion continues
 
@@ -88,6 +93,11 @@ VIEW_FILE = Path(_env("VIEW_DIR", "/var/lib/esp32cam-nvr/view")) / f"{_env('CAM_
 VIEW = View.load(VIEW_FILE)    # picture changes made here for the camera; replaced as a whole by POST /view
 # Shortest time between two checks by the Pi's own detector. 0 = as often as the Pi can.
 PI_DETECT_INTERVAL = _env("PI_DETECT_INTERVAL", 0.0, float)
+# 1 = the Pi's detector looks for a person while something moves and raises the alert, see person_check.py. For cameras
+# whose own detection is missing or weak. It works on what the recorders leave over of the processor.
+PERSON_CHECK = _env("PERSON_CHECK", 0, int) == 1
+PERSON_CONF = _env("PERSON_CONF", 0.45, float)
+HUB_URL = _env("HUB_URL", "http://127.0.0.1:8080")
 
 
 def log(*a):
@@ -191,6 +201,7 @@ def store_detections(engine, items, iw, ih, inference_ms=0):
     log_ai_event(engine, items)
     with S.cond:
         S.cond.notify_all()
+    return items
 
 def place_boxes(engine, items, iw, ih, fw, fh):
     """Scale detections (found on an iw x ih picture) to the fw x fh frame that is shown.
@@ -261,10 +272,20 @@ class Motion:
         self.k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         self.warm = 30
         self.view = VIEW
+        self.boxes, self.due = [], 0.0
+        self.flood = False             # nearly the whole picture changed: a light, or somebody right in front of the camera
 
     def detect(self, frame):
         if self.view is not VIEW:      # a turned or recoloured picture is not motion: learn it again
             self.__init__()
+        now = time.monotonic()
+        if now < self.due:
+            return self.boxes
+        self.due = max(self.due + 1 / MOTION_FPS, now) if MOTION_FPS > 0 else now
+        self.boxes = self._search(frame)
+        return self.boxes
+
+    def _search(self, frame):
         h, w = frame.shape[:2]
         dw = DETECT_WIDTH
         dh = max(1, int(h * dw / w))
@@ -275,11 +296,13 @@ class Motion:
         if self.warm > 0:
             self.warm -= 1
             return []
+        self.flood = False
         _, fg = cv2.threshold(fg, 200, 255, cv2.THRESH_BINARY)  # drops shadow pixels (127)
         fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, self.k)
         fg = cv2.dilate(fg, self.k, iterations=2)
         if cv2.countNonZero(fg) > 0.4 * fg.size:  # auto-exposure / lights switched: ignore, let model adapt
             self.warm = 10
+            self.flood = True
             return []
         cnts, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         min_area = MOTION_MIN_AREA_PCT / 100.0 * fg.size
@@ -385,6 +408,8 @@ class PiDetector:
         self.errors = 0
         self.model = None
         self.last = 0.0
+        self.person = PersonCheck(PERSON_CONF) if PERSON_CHECK else None
+        self.person_looks = self.person_alerts = 0
         threading.Thread(target=self.run, daemon=True).start()
 
     def configure(self, settings):
@@ -398,12 +423,14 @@ class PiDetector:
                 try: self.q.get_nowait()
                 except queue.Empty: break
 
-    def offer(self, frame):
+    def offer(self, frame, boxes=()):
+        now = time.time()
         with self.lock:
-            enabled = self.enabled
-        if not enabled or time.time() - self.last < PI_DETECT_INTERVAL: return
-        self.last = time.time()
-        item = (frame.copy(), time.time())
+            look = self.person is not None and self.person.wants(now, list(boxes), frame.shape[1::-1])
+            enabled = self.enabled and now - self.last >= PI_DETECT_INTERVAL
+        if not enabled and not look: return
+        self.last = now
+        item = (frame.copy(), now)
         try: self.q.put_nowait(item)
         except queue.Full:
             try: self.q.get_nowait()
@@ -412,7 +439,31 @@ class PiDetector:
             try: self.q.put_nowait(item)
             except queue.Full: pass
 
+    def look_for_person(self, frame, seen, items):
+        """After each look: raises the alert when somebody was seen often enough."""
+        shown = annotate(frame, [], ai_snapshot=place_boxes("pi", [d for d in items if d["label"] == "person"],
+                                                            frame.shape[1], frame.shape[0], frame.shape[1], frame.shape[0])) if items else None
+        with self.lock:
+            self.person_looks += 1
+            best = self.person.found(seen, items, frame.shape[0], shown)
+        if not best:
+            return
+        score, picture = best
+        self.person_alerts += 1
+        log(f"person seen by the Pi, score {score:.2f}")
+        try:
+            req = urllib.request.Request(HUB_URL + "/api/v1/person", encode_jpeg(picture, 88), method="POST",
+                                         headers={"Content-Type": "image/jpeg", "X-Camera-Id": CAM_ID, "X-Score": f"{score:.3f}"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                r.read(1000)
+        except OSError as e:
+            log("person alert not delivered:", e)
+            with self.lock:
+                self.person.told = float("-inf")      # try again as soon as the person is seen again
+
     def run(self):
+        if self.person:      # the recorders go first
+            os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 10)
         while not STOP.is_set():
             try: frame, queued_at = self.q.get(timeout=.5)
             except queue.Empty: continue
@@ -426,17 +477,21 @@ class PiDetector:
                     self.model = NanoDet(NANODET_MODEL)
                 with self.lock:
                     conf, classes, skipped = self.confidence, list(self.classes), self.skipped
+                    if self.person and not self.enabled:
+                        conf, classes = min(PERSON_CONF, .35), ["person"]
                     self.skipped = 0
                 started = time.time()
                 with PI_INFER_LOCK:
                     from nanodet import detect
                     items = detect(self.model, frame, conf, classes)
                 ms = (time.time()-started)*1000
-                store_detections("pi", items, frame.shape[1], frame.shape[0], ms)
+                items = store_detections("pi", items, frame.shape[1], frame.shape[0], ms)
                 with S.lock:
                     S.pi_inference_ms = ms
                     S.pi_queue_wait_ms = max(0, (started-queued_at)*1000)
                     S.pi_skipped += skipped
+                if self.person:
+                    self.look_for_person(frame, queued_at, items)
             except Exception as e:
                 with self.lock: self.errors += 1
                 log("NanoDet inference failed:", e)
@@ -671,14 +726,15 @@ def capture_loop():
                 break
             now = time.time()
             source, frame = frame, change_view(frame)
-            boxes = motion.detect(frame) if MOTION_ENABLED else []
+            moved = motion.detect(frame) if MOTION_ENABLED or PERSON_CHECK else []
+            boxes = moved if MOTION_ENABLED else []      # else motion is only a reason to look for a person
             events.update(frame, boxes, now)
             with S.lock:
                 S.raw, S.raw_ts, S.boxes, S.source = frame, now, boxes, source
                 S.frame_ai_boxes = None
                 S.mark_frame(now)
             S.fresh.set()
-            PI_AI.offer(frame)
+            PI_AI.offer(frame, moved or ([(0, 0, frame.shape[1], frame.shape[0])] if motion.flood else []))
             credit, counted = min(2.0, credit + max(0.0, now - counted) * STREAM_FPS), now
             if S.viewers > 0 and credit >= 1:
                 credit -= 1
@@ -702,16 +758,19 @@ class Recorder:
     def __init__(self):
         self.proc = None
         self.shape = None
+        self.yuv = False
         self.closed = False
         self.lock = threading.Lock()
 
     def _start(self, w, h):
         seg = STORAGE / "segments"
         seg.mkdir(parents=True, exist_ok=True)
+        # The encoder needs yuv420p. OpenCV converts to it cheaper than ffmpeg does, and half as much goes through the pipe.
+        self.yuv = w % 2 == 0 and h % 2 == 0
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning",
                # Frames are timed as they arrive, so only new pictures are encoded, not repeats.
                "-use_wallclock_as_timestamps", "1",
-               "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}",
+               "-f", "rawvideo", "-pix_fmt", "yuv420p" if self.yuv else "bgr24", "-s", f"{w}x{h}",
                "-framerate", str(RECORD_FPS), "-i", "-", "-an", "-fps_mode", "vfr"]
         if ENCODER == "libx264":
             cmd += ["-c:v", "libx264", "-preset", PRESET, "-crf", str(CRF)]
@@ -747,7 +806,7 @@ class Recorder:
                 h, w = frame.shape[:2]
                 self._start(w, h)
             try:
-                self.proc.stdin.write(frame.tobytes())
+                self.proc.stdin.write((cv2.cvtColor(frame, cv2.COLOR_BGR2YUV_I420) if self.yuv else frame).tobytes())
             except (BrokenPipeError, OSError):
                 log("ffmpeg pipe broke, restarting recorder")
                 self._stop()
@@ -875,7 +934,8 @@ class Handler(BaseHTTPRequestHandler):
                         "pi_model_available": NANODET_MODEL.is_file(),
                         "pi_inference_ms": getattr(S, "pi_inference_ms", None),
                         "pi_queue_wait_ms": getattr(S, "pi_queue_wait_ms", None),
-                        "pi_skipped_frames": getattr(S, "pi_skipped", 0)}
+                        "pi_skipped_frames": getattr(S, "pi_skipped", 0),
+                        "person_check": {"looks": PI_AI.person_looks, "alerts": PI_AI.person_alerts} if PERSON_CHECK else None}
             self._send(200, "application/json", json.dumps(body).encode())
         elif path == "/settings":
             self._camera_settings_get()

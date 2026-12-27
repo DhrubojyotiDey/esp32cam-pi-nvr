@@ -171,11 +171,12 @@ function drawTab() {
   } else {
     t.innerHTML = `<div class="field"><label class="lab" for="cam-name">Name</label><input type="text" id="cam-name" maxlength="40" value="${esc(c.name)}"></div>`
       + (c.push ? "" : `<button class="netrow" id="net" data-a="wifi"><span class="place"></span><span>Wi-Fi<small></small></span><i data-i="right"></i></button>`)
+      + `<div class="field" id="fwbox"><div class="lab">Firmware</div><div id="fwb-now" aria-live="polite"><p class="soft">Loading…</p></div><details id="fwb-more" hidden><summary>Version history</summary><div id="fwb-list"></div></details></div>`
       + (k.framesize ? `<div class="field"><label class="lab" for="f-size">Resolution</label><select id="f-size" data-sel="framesize">${k.framesize.options.map(o => `<option>${o}</option>`).join("")}</select><p class="hint">The new picture can take about 20 seconds to appear. The recording has a short gap meanwhile.</p><p class="err" hidden></p></div>` : "")
       + (k.quality ? `<div class="field"><label class="lab" for="f-q">Picture detail</label><select id="f-q" data-sel="quality"><option value="10">Best</option><option value="15">High</option><option value="25">Medium</option><option value="40">Low, smoothest on weak Wi-Fi</option></select></div>` : "")
       + (k.fps ? `<div class="field"><label class="lab" for="s-fps">Frame rate limit<output></output></label><input type="range" id="s-fps" data-k="fps" min="1" max="${k.fps.max}" step="1"></div>` : "")
       + `<div id="dev"></div><dl class="kv" id="kv"></dl><div class="btns" style="margin-top:20px"><button class="btn danger" data-a="remove">Remove from page</button></div>`;
-    drawIcons(t); if (dev) startDev(c.id);
+    drawIcons(t); if (dev) startDev(c.id); drawFwBox(); loadFirmware();
   }
   syncViewer();
 }
@@ -194,7 +195,7 @@ function syncViewer() {
   $$("[data-seg]", v).forEach(s => $$("button", s).forEach(b => b.setAttribute("aria-pressed", b.dataset.v === String(val(c, s.dataset.seg)))));
   $$("[data-sw]", v).forEach(b => b.setAttribute("aria-checked", !!val(c, b.dataset.sw)));
   $$("[data-sel]", v).forEach(s => { if (document.activeElement === s) return; const x = val(c, s.dataset.sel); s.value = x; if (s.dataset.sel === "quality") s.value = [10, 15, 25, 40].reduce((a, b) => Math.abs(b - x) < Math.abs(a - x) ? b : a) });
-  $$(".err", v).forEach(e => { const f = e.closest(".field").querySelector("[data-k],[data-sel]"), m = f && c.errors[f.dataset.k || f.dataset.sel]; e.hidden = !m; e.textContent = m || "" });
+  $$(".err", v).forEach(e => { const f = e.closest(".field").querySelector("[data-k],[data-sel]"), m = f && c.errors[f.dataset.k || f.dataset.sel]; if (!f) return; e.hidden = !m; e.textContent = m || "" });
   const kv = $("#kv", v);
   if (kv) kv.innerHTML = [["Camera ID", c.id], ...(c.push ? [["Wi-Fi", "Set over USB only"]] : []), ["Sensor", c.sensor || "Unknown"], ["Picture", c.width ? `${c.width} × ${c.height}` : "–"], ["Settings in step", c.errors.camera || c.errors.pi || (Object.keys(c.errors).length ? "Not all" : "Yes")],
     ...(dev ? [["Picture work on Pi", c.view_ms != null ? c.view_ms + " ms per frame" : "–"], ["Pi object check", c.pi_inference_ms ? Math.round(c.pi_inference_ms) + " ms" : "–"], ["Viewers", c.viewers ?? "–"], ["Pi processor", sys.cpu_pct != null ? sys.cpu_pct + " %" : "–"], ["Pi load", sys.load != null ? `${sys.load} on ${sys.cores} cores` : "–"], ["Pi temperature", sys.temp_c ? sys.temp_c + " °C" : "–"], ...boardRows] : [])]
@@ -311,9 +312,9 @@ const STATES = { waiting: "Waiting", searching: "Looking for a finished firmware
 const stateText = j => [STATES[j.state] + (j.percent != null && ["building", "sending"].includes(j.state) ? ` ${j.percent} %` : ""), j.text].filter(Boolean).join(". ");
 const fwOpen = () => $("#sheet").open && $("#fw"), newsOpen = () => $("#sheet").open && $("#news-fw");
 const fwName = c => cam(c.id)?.name || c.name;
-const fwOffers = () => (fw?.cameras || []).filter(c => cam(c.id) && c.can_update && c.update?.newer), fwKey = c => c.id + ":" + c.update.version;
+const fwOffers = () => (fw?.cameras || []).filter(c => cam(c.id) && c.can_update && c.update), fwKey = c => c.id + ":" + c.update.version;
 const fwJob = c => { const j = fw.job?.cameras[c.id]; if (!j || fw.job.setup) return null; if (fw.job.state === "running") return j;
-  return Date.now() / 1000 - fw.job.finished < 3600 && !(c.update?.newer && (j.state === "done" || c.update.version !== fw.job.file.version)) ? j : null };
+  return Date.now() / 1000 - fw.job.finished < (j.state === "done" ? 120 : 3600) && !(c.update && (j.state === "done" || c.update.version !== fw.job.file.version)) ? j : null };
 const STEPS = [["pausing", "Pause the recording"], ["sending", "Send the new version"], ["restarting", "Restart and test it"], ["resuming", "Back in service"]];
 function fwSteps(j) {
   const at = j.state === "done" ? 4 : j.state === "checking" ? 2 : STEPS.findIndex(s => s[0] === j.state);
@@ -323,8 +324,9 @@ function firmwareSheet() { sheet("Camera firmware", `<div id="fw"><p class="soft
 async function loadFirmware() {
   if (!loaded) { clearTimeout(fwTimer); fwTimer = setTimeout(loadFirmware, 1000); return }
   let error; try { fw = await api("/api/v1/firmware") } catch (e) { error = e.message }
-  clearTimeout(fwTimer); fwTimer = setTimeout(loadFirmware, fw?.job?.state === "running" ? 1000 : fwOpen() || newsOpen() ? 8000 : 60000);
+  clearTimeout(fwTimer); fwTimer = setTimeout(loadFirmware, fw?.job?.state === "running" ? 1000 : fwOpen() || newsOpen() || $("#fwbox") ? 8000 : 60000);
   if (fw) fwNews();
+  drawFwBox(error);
   if (!fwOpen()) return;
   if (error && !fw) $("#fw").innerHTML = `<p>Firmware information could not be loaded: ${esc(error)}</p>`; else drawFirmware();
 }
@@ -338,9 +340,9 @@ function fwNews() {
 }
 function drawFwNews() {
   const run = fw?.job?.state === "running";
-  const list = (fw?.cameras || []).filter(c => cam(c.id) && (fwJob(c) || (c.can_update && c.update?.newer)));
+  const list = (fw?.cameras || []).filter(c => cam(c.id) && (fwJob(c) || (c.can_update && c.update)));
   const html = list.map(c => {
-    const j = fwJob(c), name = esc(fwName(c)), v = esc(j ? fw.job.file.version : c.update.version), again = !run && c.can_update && c.update?.newer;
+    const j = fwJob(c), name = esc(fwName(c)), v = esc(j ? fw.job.file.version : c.update.version), again = !run && c.can_update && c.update;
     const [head, text] = !j ? [`New firmware for ${name}`, `Version ${v} is ready. The camera runs ${esc(c.version)}.`]
       : j.state === "done" ? [`${name} is updated`, `It runs ${v} now. ${j.text ? esc(j.text) + "." : "The picture is back and recording goes on."}`]
       : j.state === "failed" ? [`${name} was not updated`, esc(j.text)]
@@ -351,18 +353,49 @@ function drawFwNews() {
   const box = $("#news-fw"); if (box.dataset.html !== html) { box.innerHTML = html; box.dataset.html = html }
   $("#no-news").hidden = !!(joining?.length || alerts.length || list.length);
 }
+// ---------- one camera's versions, under Details ----------
+const fwDay = t => new Date(t * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }), fwCheck = {};      // fwCheck: camera -> what the last check said
+const HOW = { update: "Updated from this page", setup: "Installed when the camera was added", seen: "Found on the camera, not installed from this page" };
+function drawFwBox(error) {
+  const box = $("#fwbox"); if (!box) return; const c = fw?.cameras.find(x => x.id === open);
+  if (!c) { if (fw || error) put($("#fwb-now"), `<p class="soft">${fw ? "Nothing known about this camera's firmware." : "Firmware information could not be loaded: " + esc(error)}</p>`); return }
+  const run = fw.job?.state === "running", j = fwJob(c), mine = j && run && !["done", "failed", "skipped"].includes(j.state), k = fwCheck[c.id], lock = run || k?.busy ? "disabled" : "", u = !mine && c.can_update && c.update;
+  put($("#fwb-now"), `<div class="fwver"><strong>${c.version ? "Version " + esc(c.version) : "Version unknown"}</strong><span class="soft">${esc([c.since && `On the camera since ${fwDay(c.since)}`, c.note].filter(Boolean).join(" · "))}</span></div>`
+    + (mine ? `<div class="join"><strong>Updating to ${esc(fw.job.file.version)}</strong><span class="soft">${["searching", "building", "waiting"].includes(j.state) ? esc(stateText(j)) : "Keep the camera powered. You can close this page."}</span>${fwSteps(j)}${j.state === "sending" ? `<progress max="100" value="${j.percent || 0}" aria-label="Sent"></progress>` : ""}</div>`
+      : j ? `<p class="${j.state === "failed" ? "err" : "soft"}">${j.state === "done" ? `Updated to ${esc(fw.job.file.version)}. ${j.text ? esc(j.text) + "." : ""}` : `Not updated to ${esc(fw.job.file.version)}: ${esc(j.text)}`}</p>` : "")
+    + (c.can_update ? `<div class="btns"><button class="btn" data-check="${esc(c.id)}" ${lock}>${k?.busy ? `<span class="spin"></span>Checking…` : "Check for updates"}</button></div>` : "")
+    + (k?.err ? `<p class="err">${esc(k.err)}</p>` : mine || !c.can_update || !(k?.text || c.checked) ? "" : `<p class="hint">${u ? "" : esc(k?.text || "No newer version found.")} ${c.checked ? `Last looked on GitHub ${fwDay(c.checked)}.` : ""}</p>`)
+    + (u ? `<div class="join"><strong>Version ${esc(u.version)} is available</strong><span class="soft">${u.file.startsWith("build:") ? "The Pi may have to build it first, which can take 20 minutes. " : ""}Recording pauses while it installs, about a minute or two. If the new version doesn't work, the camera goes back to ${esc(c.version)}.</span><div class="btns"><button class="btn main" data-up="${esc(c.id)}" data-file="${esc(u.file)}" ${lock}>Update firmware</button></div></div>` : ""));
+  const other = c.stored.filter(f => !f.running && f.file !== c.update?.file);
+  $("#fwb-more").hidden = !c.history.length && !other.length;
+  put($("#fwb-list"), (c.history.length ? `<ol class="fwhist">${c.history.map(h => `<li class="${h.how === "failed" ? "bad" : ""}"><strong>${esc(h.version)}</strong><span class="soft">${fwDay(h.at)}</span><span class="${h.how === "failed" ? "err" : "soft"}">${h.how === "failed" ? "Not installed" + (h.text ? ": " + esc(h.text) : "") : HOW[h.how] || ""}</span></li>`).join("")}</ol>` : "")
+    + (other.length ? `<h3>Other versions kept on the Pi</h3>${other.map(f => `<div class="fwcam"><div><strong>${esc(f.version)}</strong><span class="soft">Kept since ${fwDay(f.added)}</span></div>${c.can_update ? `<button class="btn" data-up="${esc(c.id)}" data-file="${esc(f.file)}" data-ask="Tap again to install" ${lock}>Install</button>` : ""}</div>`).join("")}` : ""));
+}
+async function fwLook(id) {
+  fwCheck[id] = { busy: true }; drawFwBox();
+  try {
+    const r = await fwPost("/check", { camera: id }); fw = r; const c = r.cameras.find(x => x.id === id);
+    if (c.update) for (const k of ["fwtold", "fwseen"]) store.set(k, [...store.get(k, []), fwKey(c)].slice(-40));      // it is listed right here
+    fwCheck[id] = r.github ? { text: c.update ? "" : `${c.version} is the newest version.` } : { err: `GitHub could not be reached. ${c.update ? "The Pi already has a newer version:" : `The Pi itself has nothing newer than ${c.version}.`}` };
+  } catch (e) { fwCheck[id] = { err: e.message } }
+  loadFirmware();
+}
+let fwFiles = false;       // is the list of files unfolded?
 function drawFirmware() {
   const box = $("#fw"), run = fw.job?.state === "running", lock = run || fwBusy ? "disabled" : "";
-  const newest = [...new Map([...fw.files].reverse().map(f => [f.board, f])).values()].filter(f => fw.cameras.filter(c => c.update?.file === f.id && c.online).length > 1);
+  const newest = fw.files.filter(f => fw.cameras.filter(c => c.can_update && c.update?.file === f.id).length > 1);
+  const place = f => { const on = fw.cameras.filter(c => c.build === f.build && c.board === f.board), to = fw.cameras.filter(c => c.update?.file === f.id), like = fw.cameras.some(c => c.board === f.board);
+    return on.length ? "On " + on.map(fwName).join(", ") : to.length ? "Newer, for " + to.map(fwName).join(", ") : like ? "Older version" : "For other boards" };
   box.innerHTML = fw.cameras.map(c => {
-    const j = fw.job?.cameras[c.id], show = j && (run || Date.now() / 1000 - fw.job.finished < 3600);
+    const j = fw.job?.cameras[c.id], show = j && (run || fwJob(c));
     return `<div class="fwcam"><div><strong>${esc(cam(c.id)?.name || c.name)}</strong><span class="soft">${esc([c.version && "Version " + c.version, c.note].filter(Boolean).join(" · ") || "Version unknown")}</span>
       ${show && run && STEPS.some(s => s[0] === j.state) || j?.state === "checking" ? fwSteps(j) : ""}${show ? `<span class="${j.state === "failed" ? "err" : "soft"}">${esc(stateText(j))}</span>${j.state === "sending" || j.state === "building" ? `<progress max="100" value="${j.percent || 0}"></progress>` : ""}` : ""}</div>
-      ${c.can_update && c.update ? `<button class="btn main" data-up="${esc(c.id)}" data-file="${esc(c.update.file)}" ${lock}>Install ${esc(c.update.version)}</button>` : ""}</div>` }).join("")
+      ${c.can_update && c.update ? `<button class="btn main" data-up="${esc(c.id)}" data-file="${esc(c.update.file)}" ${lock}>Update to ${esc(c.update.version)}</button>` : ""}</div>` }).join("")
     + newest.map(f => `<div class="btns" style="margin:14px 0"><button class="btn main" data-up="all" data-file="${esc(f.id)}" ${lock}>Update all ${esc(f.board)} cameras to ${esc(f.version)}</button></div>`).join("")
-    + `<h3>Firmware files</h3>${fw.files.map(f => `<div class="fwcam"><div><strong>${esc(f.version)}</strong><span class="soft">${f.made_for ? `Made for ${esc(f.made_for)}` : esc(f.board)} · ${(f.size / 1e6).toFixed(1)} MB · ${esc(new Date(f.added * 1000).toLocaleDateString([], { dateStyle: "medium" }))}</span></div><button class="btn" data-del="${esc(f.id)}" aria-label="Delete ${esc(f.version)}" ${lock}>Delete</button></div>`).join("") || `<p class="soft">None yet.</p>`}`
-    + `<div class="btns" style="margin-top:14px"><label class="btn main">${esc(fwBusy || "Add a .bin file")}<input type="file" id="fw-file" accept=".bin" class="hidden-file" ${lock}></label></div>`
-    + `<p class="hint">Cameras update one at a time. Recording pauses meanwhile and starts again by itself. If a new version doesn't work, the camera goes back to its old one. Firmware files stay on the Pi until you delete them.</p>`;
+    + `<details id="fw-files" ${fwFiles ? "open" : ""}><summary>Files kept on the Pi (${fw.files.length})</summary>${fw.files.map(f => `<div class="fwcam"><div><strong>${esc(f.version)}</strong><span>${esc(place(f))}</span><span class="soft">${f.made_for ? `Made for ${esc(f.made_for)}` : esc(f.board)} · ${(f.size / 1e6).toFixed(1)} MB · ${esc(new Date(f.added * 1000).toLocaleDateString([], { dateStyle: "medium" }))}</span></div><button class="btn" data-del="${esc(f.id)}" aria-label="Delete ${esc(f.version)}" ${lock}>Delete</button></div>`).join("") || `<p class="soft">None yet.</p>`}`
+    + `<div class="btns" style="margin-top:14px"><label class="btn">${esc(fwBusy || "Add a .bin file")}<input type="file" id="fw-file" accept=".bin" class="hidden-file" ${lock}></label></div></details>`
+    + `<p class="hint">Cameras update one at a time. Recording pauses meanwhile and starts again by itself. If a new version doesn't work, the camera goes back to its old one. Files stay on the Pi until you delete them. Each camera's history is under its Details.</p>`;
+  $("#fw-files").ontoggle = e => fwFiles = e.target.open;
 }
 async function fwPost(path, body, raw, base = "/api/v1/firmware") {
   const r = await fetch(base + path, { method: "POST", headers: { "Content-Type": raw ? "application/octet-stream" : "application/json" }, body: raw ? body : JSON.stringify(body) });
@@ -376,9 +409,11 @@ $("#sheet").addEventListener("change", async e => {
   try { const r = await fwPost("/files", f, true); toast(`Added ${r.file.version} for ${r.file.board}`) } catch (x) { toast("Not added: " + x.message) }
   fwBusy = ""; loadFirmware();
 });
-$("#sheet").addEventListener("click", async e => {
-  const b = e.target.closest("[data-up],[data-del]"); if (!b) return;
-  if (b.dataset.del && !b.dataset.sure) { b.dataset.sure = 1; b.textContent = "Tap again to delete"; return }
+for (const area of ["#sheet", "#viewer"]) $(area).addEventListener("click", async e => {
+  const b = e.target.closest("[data-up],[data-del],[data-check]"); if (!b || b.disabled) return;
+  if (b.dataset.check) return fwLook(b.dataset.check);
+  const ask = b.dataset.del ? "Tap again to delete" : b.dataset.ask;
+  if (ask && !b.dataset.sure) { b.dataset.sure = 1; b.textContent = ask; return }
   b.disabled = true;
   try { await (b.dataset.del ? fwPost("/files/delete", { file: b.dataset.del }) : fwPost("/update", { file: b.dataset.file, cameras: b.dataset.up === "all" ? "all" : [b.dataset.up] })) } catch (x) { toast(x.message) }
   loadFirmware();

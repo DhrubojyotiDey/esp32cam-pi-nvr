@@ -12,7 +12,7 @@ Environment=STORAGE_ROOT=/storage
 Environment=BUILD_ROOT=/storage/esp-build
 Environment=BUILD_QUEUE=/var/lib/esp32cam-nvr/build
 # Where finished firmware is looked for besides the main branch and the releases
-Environment=FIRMWARE_BRANCHES=claude/project-thread-g9h8iv
+Environment=FIRMWARE_BRANCHES=claude/project-thread-xs827f
 ExecStart=/usr/bin/python3 -u /opt/esp32cam-nvr/webapp.py
 Restart=always
 RestartSec=3
