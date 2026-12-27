@@ -10,7 +10,7 @@ What to set for a USB upload, board by board, and which version is the newest. L
 
 The two camera boards use the same folder. The **starter** goes on once by USB; the Pi then installs the camera firmware ("Add camera assets", see [new-cameras.md](new-cameras.md)). You need USB again only to start a board from scratch.
 
-**Every USB upload erases the camera's Wi-Fi, its pairing with the Pi and its settings.** Updates over Wi-Fi keep them.
+**Uploading the starter by USB erases the camera's Wi-Fi, its pairing with the Pi and its settings.** Updates over Wi-Fi keep them. So does flashing the S3 camera firmware directly with ESP-IDF, see [wireless-updates.md](wireless-updates.md).
 
 ## Newest versions
 
@@ -26,10 +26,10 @@ A camera that already runs its camera firmware does not need a newer starter: th
 ## Before the first upload
 1. Arduino IDE > Boards Manager: install **esp32 by Espressif Systems**, version 3.3.x (3.3.12 is the one used here).
 2. Open `camera_starter.ino` with all the other files of its folder next to it. If you copy the files to a folder with another name, give the `.ino` file the name of that folder.
-3. Set the values below under **Tools** and leave everything else as it is. With a wrong board, partition scheme, flash size or PSRAM the upload stops, and a red line says what to choose.
+3. Set the values below under **Tools** and leave everything else as it is. With the wrong kind of board, partition scheme, flash size or PSRAM the upload stops, and a red line says what to choose. It can't compare the choice with the chip on your board: an allowed value that is wrong for your S3 (for example 16MB on an N8R8) is uploaded anyway, see [If an upload fails](#if-an-upload-fails).
 
 ## Generic ESP32-CAM
-AI-Thinker layout, ESP32 with 4 MB flash and PSRAM. Runs on a real board with these settings.
+AI-Thinker layout, ESP32 with 4 MB flash and PSRAM. On 2026-12-26 our board got the starter by USB, and the Pi then installed `motion-8` over Wi-Fi. On 2026-12-27 its `/info` still reported `motion-8` with an OV3660 camera. `motion-10` has not run on a camera yet.
 
 | Tools menu | Value |
 |---|---|
@@ -49,7 +49,7 @@ Connecting:
 - Use a good 5 V 2 A supply and a short cable. This board restarts when its voltage drops.
 
 ## ESP32-S3 camera
-The usual kind is N16R8: 16 MB flash, 8 MB PSRAM. It is printed on the chip's metal cover or in the shop's description. Runs on a real board with these settings.
+The usual kind is N16R8: 16 MB flash, 8 MB PSRAM. It is printed on the chip's metal cover or in the shop's description. On 2026-12-27 our board got the starter by USB, and the Pi then recognised it as `esp32s3-16m-o8-7f005e` (16 MB flash, 8 MB PSRAM) and installed `s3-1.6` over Wi-Fi. Its stream reached the Pi at 25 fps.
 
 | Tools menu | Value |
 |---|---|
@@ -87,7 +87,7 @@ Connecting: with two USB sockets, use the one marked UART or COM. Click Upload. 
 
 - **K210:** `python kflash.py -p COM15 -b 1500000 -B maixduino maixpy_fastjpeg_v11.bin`. Write at address 0 only (the default): the detection model is at 0x500000 and must stay. To go back, use the same command with the stock `maixpy_v0.6.3_2_gd8901fd22_minimum.bin`. How it is built: [maixpy-fastjpeg/README.md](../firmware/maixpy-fastjpeg/README.md).
 - **ESP32:** the exact upload command used on our board was not written down, so check it before relying on this page. Wi-Fi is typed in with `provision.py` in the project folder, and is not in any file. To go back: write the full 4 MB backup of the stock firmware at address 0, while the K210 is held in reset.
-- The program itself is `boot.py` and `maixcam.py` from `maixduino/`, in the board's `/flash` folder.
+- The program itself is `boot.py`, `maixcam.py` and `maixlink.py` from `maixduino/`, in the board's `/flash` folder. All three are needed: without `maixlink.py` the board restarts again and again.
 - Programs that open the ports must keep DTR and RTS off, or the board is held in reset. If the board stays silent after plugging it in, press RESET.
 
 ## If an upload fails
