@@ -67,6 +67,12 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 ESP-IDF v6.0. `s3-1.6` (on the board since 2026-12-27) has the same `/settings`, `/info` and `/ai` as the ESP32-CAM, night mode, a frame rate limit (`fps`), wiring detection for two S3 boards (the one that worked is remembered),
 and works with modules without JPEG (YUV, compressed on the board, at most VGA). `/set` and `/status` still work; `sat`, `con` and `ae_level` there are the base picture, `/settings` works on top of it.
 
+`s3-2.1` (not yet on a camera) also has everything of `s3-2.0` and adds:
+- **Damaged pictures are dropped** instead of sent. The OV3660 delivered 12 damaged pictures out of 406: mostly its compression changes half-way, sometimes two pictures arrive as one. Pictures of an unusual size, and every 30th, are read through before they are sent (`firmware/common/jpeg_check.h`). `/status`: `bad` dropped, `checked`, `check_ms`. What sets it off in the camera is not known yet.
+- **Watchdog of the chip:** if the main loop or the timers hang, also while starting or restarting, the board is reset after 90 to 150 s. `/set?try_watchdog=1&save=0` (paired Pi only) tries it: the main loop stops for 5 minutes, and the board must reset within 3.
+- **History of starts** in `/status`, kept without power: `starts`, and `last_starts` with the newest first, as reset reason, why the firmware restarted, and how long the run before had lasted (`?` after a power cut).
+- **Person detection can be examined:** `det_best` is the highest score of the last 30 to 60 s, also below the limit. `/set?score=20..95` sets the limit (`det_score`, 70 at first). `POST /detect` with a JPEG as body (paired Pi only, up to 400 KB, sides a multiple of 8) answers with everything the model sees in it from a score of 0.2 on; nothing is reported. The model looks at 224x224 points whatever the size of the picture, so somebody far away is only a few points high.
+
 `s3-2.0` (not yet on a camera; `s3-1.9` was never installed): up to 5 saved Wi-Fi networks and changing between them, see [wifi-networks.md](wifi-networks.md). The attempts to connect again now follow the same waits as on the ESP32-CAM.
 
 `s3-1.8` (on the board since 2026-12-27, 12:26 IST; its restart was only tried in the emulator) comes back by itself. Up to `s3-1.7` nothing helped if connecting again failed or if a connection carried nothing:

@@ -10,6 +10,19 @@
 #include <stddef.h>
 #include <string.h>
 
+// Size of the picture in a JPEG, from its header
+inline bool jpeg_size(const uint8_t *d, size_t n, uint16_t *w, uint16_t *h) {
+  if (n < 4 || d[0] != 0xFF || d[1] != 0xD8) return false;
+  for (size_t i = 2; i + 9 <= n && d[i] == 0xFF; i += 2 + (d[i + 2] << 8 | d[i + 3])) {
+    const int m = d[i + 1];
+    if (m < 0xC0 || m > 0xCF || m == 0xC4 || m == 0xC8 || m == 0xCC) continue;
+    *h = (uint16_t)(d[i + 5] << 8 | d[i + 6]);
+    *w = (uint16_t)(d[i + 7] << 8 | d[i + 8]);
+    return *w && *h;
+  }
+  return false;
+}
+
 enum JpegState : uint8_t { JPEG_WHOLE, JPEG_DAMAGED, JPEG_UNKNOWN };
 
 struct JpegCheck {

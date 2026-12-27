@@ -649,3 +649,26 @@ After the owner moved the camera: -43 dBm, 21.2 of 23.2 pictures/s sent, 1056 kB
 | The page in Chromium at 1280x850 and 390x844, light and dark, with pretend cameras: look for networks, wrong password, then the right one | works, no script errors |
 
 Still to do on the cameras: a second network there and back, a wrong password, a network without the Pi, and whether looking around disturbs the stream.
+
+### 2026-12-27 Damaged pictures of the S3 (`s3-1.8`), and `s3-2.1`
+`tools/catch_broken_jpeg.py` on the Pi fetched 406 pictures from `/capture` in 90 s; 12 were damaged (lower part bright yellow-green, or shifted). `tools/map_broken_jpeg.py` took them apart. In most, the picture is complete, but from some point on its data is 1.5 to 1.7 times as dense while the header still names the old compression. One held two whole pictures. The network is not the cause, the pictures leave the camera's memory like that. `s3-1.8` writes nothing to the camera while running, but reads its gain about once a second; `tools/broken_by_setting.py` will show whether that sets it off (not run yet).
+
+`firmware/test_jpeg_check/run_test.py`, the new check on a PC with 102 good pictures and artificial damage:
+```
+whole pictures: 102 of 102 pass
+progressive or no JPEG at all: unknown, not damaged
+one bit changed: 646 of 1000 found
+1 byte lost: 909 of 1000 found
+32 bytes lost: 1000 of 1000 found
+1 KB lost: 1000 of 1000 found
+cut off early: 1000 of 1000 found
+two pictures in one: 998 of 999 found
+piece 16 KB too new: 996 of 1000 found
+changed to finer compression half-way: size 1.4 1.5 1.6 1.7 1.8 1.9 2.0 2.1 times the usual; 0 of 23 look whole
+stream: 53 of 53 damaged pictures held back, 0 good ones, 70 of 1050 checked
+a camera whose pictures never pass: the check switches itself off after 12
+random nonsense: 1200 pictures, never outside the data
+time on this PC: 617 us per picture (35 KB)
+OK
+```
+`s3-2.1`: both files compile, and `fw_update.inspect()` reads the right board, version and chip. **The watchdog has not been seen working yet:** the QEMU emulator does not have it (a small program with the same `watchdog.c` and a limit of 6 s hung in the emulator without a reset). It is set up with the same calls as ESP-IDF's own in `esp_restart()`. To be tried on the camera with `/set?try_watchdog=1&save=0`. The check of the pictures, `POST /detect` and the history of starts have not run on a camera either.
