@@ -143,6 +143,11 @@ inline void cam_apply(sensor_t* s, const CamModule& m, const CamLook& l, bool ni
 // Changing from "on" to automatic starts with colour, whatever the light is.
 struct CamNight { bool on; int gain; uint32_t since; int mode; };
 
+// Whether the gain can decide anything now. If not, cam_night_step() works with any value, and the camera is left alone.
+inline bool cam_night_needs_gain(const CamNight& n, const CamModule& m, int mode, int light) {
+  return m.gain && !mode && (n.on ? light > 60 : light < 40);
+}
+
 inline bool cam_night_step(CamNight* n, const CamModule& m, int mode, int gain, int day_ceiling, int light, uint32_t now_ms) {
   bool want = n->on;
   n->gain = gain;
