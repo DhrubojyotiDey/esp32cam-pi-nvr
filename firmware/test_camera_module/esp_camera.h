@@ -7,7 +7,9 @@ struct sensor_t {
   int (*set_hmirror)(sensor_t*, int), (*set_vflip)(sensor_t*, int), (*set_brightness)(sensor_t*, int), (*set_contrast)(sensor_t*, int);
   int (*set_saturation)(sensor_t*, int), (*set_sharpness)(sensor_t*, int), (*set_denoise)(sensor_t*, int), (*set_special_effect)(sensor_t*, int);
   int (*set_ae_level)(sensor_t*, int), (*set_aec2)(sensor_t*, int), (*set_gainceiling)(sensor_t*, gainceiling_t);
-  int (*get_reg)(sensor_t*, int, int), (*set_reg)(sensor_t*, int, int, int);
+  int (*get_reg)(sensor_t*, int, int), (*set_reg)(sensor_t*, int, int, int), (*set_quality)(sensor_t*, int);
+  struct { int quality; } status;
+  uint8_t slv_addr;
 };
 struct camera_config_t {
   int pin_pwdn, pin_reset, pin_xclk, pin_sccb_sda, pin_sccb_scl, pin_d7, pin_d6, pin_d5, pin_d4, pin_d3, pin_d2, pin_d1, pin_d0, pin_vsync, pin_href, pin_pclk;
