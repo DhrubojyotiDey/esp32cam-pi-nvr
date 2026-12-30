@@ -69,7 +69,7 @@ extern "C" {
 #include "camera_module.h"
 
 // ---------------- SETTINGS ----------------
-#define FW_VERSION        "motion-14"
+#define FW_VERSION        "motion-15"
 #ifdef BUILD_BOARD                                // built by the Pi for one board, see camera_module.h
 #define FW_BOARD          BUILD_BOARD
 #else
@@ -1589,7 +1589,8 @@ static bool radio_link(WnLink* out) {
 static bool radio_hold() { return wu_trial || g_updating; }
 
 // Joins one of the saved networks. False = none saved, or none works.
-static bool try_saved_wifi(uint32_t timeout_ms) {
+// With a weak signal, or a router that is still starting, only a later attempt gets through: the setup page can wait.
+static bool try_saved_wifi() {
   wn_begin({radio_join, radio_again, radio_scan, radio_scanned, radio_link, pr_paired, radio_hold}, g_host.c_str());
   g_has_creds = wn.n > 0;
   if (!g_has_creds) return false;
@@ -1600,10 +1601,11 @@ static bool try_saved_wifi(uint32_t timeout_ms) {
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);               // the strongest access point, not the first one found
   WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t) { wn_on_ip(); }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
   WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) { wn_on_lost(info.wifi_sta_disconnected.reason); }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-  timeout_ms += (wn.n - 1) * WN_JOIN_MS;
-  const uint32_t t0 = millis();
+  const uint32_t t0 = millis(), patience = 60000 + wn.n * 30000UL;
   while (!wn_is_online()) {
-    if (millis() - t0 > timeout_ms) return false;
+    rl_tick(millis() / 1000);
+    if (wu_trial) wu_poll();                               // no setup page: at the end of the trial the old version comes back
+    else if (millis() - t0 > patience) return false;
     wn_tick(millis());
     delay(50);
   }
@@ -1679,7 +1681,7 @@ void setup() {
   Serial.printf("\nESP32-CAM firmware %s, camera id: %s\n", FW_VERSION, g_host.c_str());
   Serial.println(FW_FILE_TAG);
   clean_after_upload();
-  static const WirelessUpdate update = {FW_BOARD, FW_VERSION, g_host.c_str(), from_pi, stop_for_update, camera_works, false, rl_restart};
+  static const WirelessUpdate update = {FW_BOARD, FW_VERSION, g_host.c_str(), from_pi, stop_for_update, camera_works, false, rl_restart, wn_trouble};
   wu_begin(update);
   rl_begin();
   if (!psramFound()) {
@@ -1697,7 +1699,7 @@ void setup() {
     rl_restart("camera not found");
   }
   apply_sensor_settings();
-  if (!try_saved_wifi(20000)) { start_portal(); return; }
+  if (!try_saved_wifi()) { start_portal(); return; }
   if (!start_pipeline()) { Serial.println("start failed, restarting in 15 s"); delay(15000); rl_restart("start failed"); }
   start_stream_server();
   start_control_server();
@@ -1736,8 +1738,11 @@ void loop() {
   if (g_portal) {
     g_dns.processNextRequest();
     portal_poll();
-    // saved network exists but was unreachable: retry every 5 min (router may have been down)
-    if (g_has_creds && g_join != JOIN_TRYING && millis() - g_portal_start > 300000UL) rl_restart("trying Wi-Fi again");
+    // There are saved networks: try them again after two minutes without a guest, after ten in any case.
+    static uint32_t guest = 0, looked = 0;
+    if (millis() - looked > 1000) { looked = millis(); if (WiFi.softAPgetStationNum()) guest = looked; }
+    const uint32_t open = millis() - g_portal_start;
+    if (g_has_creds && g_join != JOIN_TRYING && (open > 600000 || (open > 120000 && (!guest || millis() - guest > 120000)))) rl_restart("trying Wi-Fi again");
     delay(5);
     return;
   }
@@ -1748,7 +1753,7 @@ void loop() {
   uint32_t now = millis();
   const bool online = WiFi.status() == WL_CONNECTED;
   wn_tick(now);
-  if (online) down_since = 0;
+  if (online || wu_trial) down_since = 0;                          // during a trial wu_poll decides
   else if (!down_since) down_since = now | 1;
   else if (now - down_since > wn_patience_ms()) rl_restart("no Wi-Fi");
   if (now - last >= 10000) {

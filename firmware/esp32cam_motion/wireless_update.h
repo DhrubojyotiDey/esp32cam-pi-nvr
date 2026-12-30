@@ -11,7 +11,7 @@
 //     this update service again. If it crashes, or that does not happen in time, the old version comes back.
 //
 // HTTP, on the board's control port:
-//   GET  /update      state and a one-time number
+//   GET  /update      state and a one-time number. "failed" = why the last update failed, also if an older version ran since
 //   POST /update/key  body = 64 hex digits. Accepted only while the board has no key.
 //   POST /update      body = the .bin file. Headers X-Update-Board, X-Update-Sha256, X-Update-Mac
 //   POST /restart     restarts the board after 1.5 s. Only in firmware that sets "restart" below; GET /update then says
@@ -50,6 +50,7 @@ struct WirelessUpdate {
   bool (*healthy)(void);                // true once the camera delivers pictures
   bool any_board = false;                       // only for the starter: takes files for every board type with the same chip
   void (*restart)(const char* why) = nullptr;   // restarts the board and remembers why; see POST /restart
+  void (*trouble)(char* out, size_t n) = nullptr;       // why the Pi can't reach this board, "" = not known. For a trial that fails
 };
 
 static WirelessUpdate wu_cfg;
@@ -58,6 +59,7 @@ static bool  wu_trial = false;          // running a new version that is not con
 static volatile bool wu_pi_seen = false, wu_busy = false, wu_restarting = false;
 static char  wu_last[16] = "none";      // result of the last update: none, trial, ok, rolled_back
 static char  wu_previous[32] = "";      // version that ran before the last update
+static char  wu_failed[96] = "";        // why the last failed update failed
 
 // ---- small helpers ----
 static void wu_hex(const uint8_t* in, size_t n, char* out) {
@@ -119,6 +121,15 @@ static void wu_save_result(const char* slot, const char* last, const char* previ
   nvs_close(h);
 }
 
+static void wu_save_failed(const char* text) {        // NULL = a new attempt begins
+  nvs_handle_t h;
+  strlcpy(wu_failed, text ? text : "", sizeof(wu_failed));
+  if (nvs_open("update", NVS_READWRITE, &h) != ESP_OK) return;
+  if (text) nvs_set_str(h, "failed", wu_failed); else nvs_erase_key(h, "failed");
+  nvs_commit(h);
+  nvs_close(h);
+}
+
 // ---- called by the firmware ----
 // Once at the start, after NVS is ready.
 static void wu_begin(const WirelessUpdate& cfg) {
@@ -133,11 +144,17 @@ static void wu_begin(const WirelessUpdate& cfg) {
     if (nvs_get_str(h, "slot", slot, &n) != ESP_OK) slot[0] = 0;
     n = sizeof(wu_last);     if (nvs_get_str(h, "last", wu_last, &n) != ESP_OK) strlcpy(wu_last, "none", sizeof(wu_last));
     n = sizeof(wu_previous); if (nvs_get_str(h, "previous", wu_previous, &n) != ESP_OK) wu_previous[0] = 0;
+    n = sizeof(wu_failed);   if (nvs_get_str(h, "failed", wu_failed, &n) != ESP_OK) wu_failed[0] = 0;
     nvs_close(h);
   }
   if (slot[0] && !wu_trial) {                          // an update was waiting for its result
     strlcpy(wu_last, strcmp(slot, run->label) ? "rolled_back" : "ok", sizeof(wu_last));
     wu_save_result(NULL, wu_last, NULL);
+    if (!strcmp(wu_last, "rolled_back") && !wu_failed[0]) {       // the new version could not say why
+      char text[64];
+      snprintf(text, sizeof(text), "restarted during the trial, reset reason %d", (int)esp_reset_reason());
+      wu_save_failed(text);
+    }
   }
   printf("firmware %s for %s, running from %s%s, last update: %s\n", cfg.version, cfg.board, run->label,
          wu_trial ? " (on trial)" : "", wu_last);
@@ -153,7 +170,12 @@ static void wu_poll() {
     wu_save_result(NULL, "ok", NULL);
     printf("update: version %s works, keeping it\n", wu_cfg.version);
   } else if (esp_timer_get_time() / 1000 > WU_TRIAL_MS) {
-    printf("update: %s, going back to the old version\n", wu_pi_seen ? "no pictures" : "the Pi did not reach this board");
+    char why[64] = "", text[96];
+    if (wu_pi_seen) strcpy(why, "no pictures");
+    else if (wu_cfg.trouble) wu_cfg.trouble(why, sizeof(why));
+    snprintf(text, sizeof(text), "%s: %s", wu_cfg.version, why[0] ? why : "the Pi did not reach this board");
+    printf("update: %s, going back to the old version\n", text);
+    wu_save_failed(text);
     esp_ota_mark_app_invalid_rollback_and_reboot();     // returns only when there is nothing to go back to
     wu_trial = false;
   }
@@ -177,14 +199,15 @@ static esp_err_t wu_state_handler(httpd_req_t* req) {
   wu_hex(r, sizeof(r), wu_nonce);
   const esp_partition_t* next = esp_ota_get_next_update_partition(NULL);
   if (next == esp_ota_get_running_partition()) next = NULL;
-  char j[480], build[17];
+  char j[640], build[17], failed[112] = "";
+  if (wu_failed[0]) snprintf(failed, sizeof(failed), ",\"failed\":\"%s\"", wu_failed);
   wu_hex(esp_app_get_description()->app_elf_sha256, 8, build);     // tells two builds of the same version apart
   snprintf(j, sizeof(j),
            "{\"id\":\"%s\",\"board\":\"%s\",\"version\":\"%s\",\"build\":\"%s\",\"max_size\":%u,\"has_key\":%s,\"trial\":%s,\"last\":\"%s\","
-           "\"previous\":\"%s\",\"uptime_s\":%u%s,\"nonce\":\"%s\"}",
+           "\"previous\":\"%s\",\"uptime_s\":%u%s%s,\"nonce\":\"%s\"}",
            wu_cfg.id, wu_cfg.board, wu_cfg.version, build, next ? (unsigned)next->size : 0u, wu_load_key(key) ? "true" : "false",
            wu_trial ? "true" : "false", wu_trial ? "trial" : wu_last, wu_previous,
-           (unsigned)(esp_timer_get_time() / 1000000), wu_cfg.restart ? ",\"can_restart\":true" : "", wu_nonce);
+           (unsigned)(esp_timer_get_time() / 1000000), wu_cfg.restart ? ",\"can_restart\":true" : "", failed, wu_nonce);
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   return httpd_resp_send(req, j, HTTPD_RESP_USE_STRLEN);
@@ -253,6 +276,7 @@ static const char* wu_install(httpd_req_t* req, const esp_partition_t* to, const
   if (!err && (psa_hash_finish(&hash, got, 32, &len) != PSA_SUCCESS || !wu_equal(got, want, 32))) err = "the file was damaged on the way";
   if (err) { psa_hash_abort(&hash); esp_ota_abort(ota); return err; }
   if (esp_ota_end(ota) != ESP_OK) return "this is not valid firmware for this chip";
+  wu_save_failed(NULL);
   // Written first: if the switch then fails, the next start reports it as rolled back, which is true.
   wu_save_result(to->label, "trial", wu_cfg.version);
   if (esp_ota_set_boot_partition(to) != ESP_OK) return "could not switch to the new version";

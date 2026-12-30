@@ -42,7 +42,8 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 - OV2640/OV3660/OV5640: camera JPEG, default XGA. Modules without JPEG (GC2145 and others): YUV capture, JPEG made on both cores, default VGA, at most SVGA.
 - Motion detection on a 40x30 grid, about 5 checks/s. Reports go to `POST /api/v1/detections` on the paired Pi (`engine: esp32`, `label: motion`).
 - The board restarts by itself after every 24 hours of running (`REBOOT_EVERY_MS`). `/status` then shows `reset_reason` 3.
-- `motion-14` (not yet on the board): **restarts when the Pi asks** (`POST /restart`) and **keeps the Pi it is paired with**, see [below](#restart-and-pairing). `/status` has `restart_why`, `starts` and `last_starts` as on the S3, for example `once a day`, `no Wi-Fi`, `no pictures`, `asked by the Pi`. A restart no longer waits for a Wi-Fi that hangs.
+- `motion-15` (not yet on the board) is `motion-14` with **more patience for the Wi-Fi**. Up to `motion-14` the board tried its saved networks for only 20 s after a start, which is about one attempt, and then opened its setup network for 5 minutes. Now it tries for 90 s, and 30 s more for each further saved network. The setup network closes after 2 minutes without a guest, after 10 in any case, and the saved networks are tried again. While a new version is on trial there is no setup network at all: the board keeps trying until the trial is over.
+- `motion-14` (tried on 2026-12-31, 04:43 IST, for 5 minutes; it did not get onto the Wi-Fi at about -80 dBm, and the board went back to `motion-13`): **restarts when the Pi asks** (`POST /restart`) and **keeps the Pi it is paired with**, see [below](#restart-and-pairing). `/status` has `restart_why`, `starts` and `last_starts` as on the S3, for example `once a day`, `no Wi-Fi`, `no pictures`, `asked by the Pi`. A restart no longer waits for a Wi-Fi that hangs.
 - `motion-13` (on the board since 2026-12-27, about 15:09 IST; `motion-12` was never installed): up to 5 saved Wi-Fi networks and changing between them, see [wifi-networks.md](wifi-networks.md).
 - `motion-11` (on the board since 2026-12-27, 12:37 IST): brightness and contrast work on the OV2640. That module keeps brightness, contrast, saturation and black and white in one set of registers with one byte that says which of them count, and each call of
   Espressif's driver sets this byte for itself alone. `motion-10` set the saturation last, so brightness and contrast were off, always. Now everything is written in one go. For an OV2640, `/status` shows the 11 registers as the camera holds them (`picture_regs`, hexadecimal; the first is that byte: `06` = colour, `1c` = black and white). Contrast turns around a medium grey (112 of 255), so in a dark picture more contrast also darkens and less contrast lightens.
@@ -69,7 +70,7 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 ESP-IDF v6.0. `s3-1.6` (on the board since 2026-12-27) has the same `/settings`, `/info` and `/ai` as the ESP32-CAM, night mode, a frame rate limit (`fps`), wiring detection for two S3 boards (the one that worked is remembered),
 and works with modules without JPEG (YUV, compressed on the board, at most VGA). `/set` and `/status` still work; `sat`, `con` and `ae_level` there are the base picture, `/settings` works on top of it.
 
-`s3-2.5` (not yet on the board) is `s3-2.4` with `POST /restart` and `GET /pair`, see [below](#restart-and-pairing). Until now the S3 only knew the Pi's address that its very first firmware had saved, so a Pi with a new address was refused for good.
+`s3-2.6` (not yet on the board; `s3-2.5` was never installed) is `s3-2.4` with `POST /restart` and `GET /pair`, see [below](#restart-and-pairing). Until now the S3 only knew the Pi's address that its very first firmware had saved, so a Pi with a new address was refused for good.
 
 `s3-2.4` (on the board since 2026-12-27, 23:42 IST) is `s3-2.3` with other values for the camera chip:
 - **The OV3660 works at 45 MHz with lines of 2150 steps** instead of the driver's 50 and 2300. At 50 MHz its compressor loses step in about 2 % of the pictures, and everything below that place is nonsense; at 45 it was 2 of 2,776. The shorter line makes up for the slower clock (22.7 pictures per second in the test, as before). It can't be shorter than about 2,100: the compressor needs 2,048 steps for 1,024 points. Time per line, and with it exposure and flicker, stay within 4 %. Above 1024x768 the line stays as the driver sets it, so there are a tenth fewer pictures per second.
@@ -116,12 +117,13 @@ and works with modules without JPEG (YUV, compressed on the board, at most VGA).
 The present link rate is not in there: ESP-IDF v6.0 has no function that tells it for ordinary traffic.
 
 ## Restart and pairing
-Both cameras, from `motion-14` and `s3-2.5`. The code is in `firmware/common/`: `wireless_update.h`, `pairing.h`, `restart_log.h`.
+Both cameras, from `motion-15` and `s3-2.6`. The code is in `firmware/common/`: `wireless_update.h`, `pairing.h`, `restart_log.h`.
 
 | Request on port 80 | Answer |
 |---|---|
 | `POST /restart`, no body, paired Pi only | `{"ok":true}`, and 1.5 s later the board restarts. It keeps Wi-Fi, pairing and settings. 403 for others, 409 while an update runs or is on trial (a restart would undo it). `GET /update` says `"can_restart":true` where this works. |
 | `GET /pair?port=N` | The caller becomes the paired Pi, N is the port of its hub: `{"ok":true,"pair":"you"}`. The paired Pi may repeat it at any time. Another address is accepted only after the paired Pi was silent for 60 s, otherwise 409 with `wait_s`, the seconds still missing. |
+| `GET /update` | also `"failed"`, if an update went wrong: why, for example `motion-15: no Wi-Fi, reason 201, -81 dBm`, `motion-15: no pictures`, or `restarted during the trial, reset reason 4`. The new version writes it down before the old one comes back. An older version without this can't show it, but the next newer one can. |
 | `GET /info` | also `"pair"`: `you`, `other` or `none`, as seen by the caller |
 
 - The restart needs neither the camera chip nor the stream, so it also works while the picture hangs. It can't reach a board without power or Wi-Fi.
