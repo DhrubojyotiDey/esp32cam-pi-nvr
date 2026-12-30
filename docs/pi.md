@@ -62,7 +62,7 @@ A day with more than one picture size (the camera was turned) stays in segments.
 - `pi/wifi_networks.py` reads the signal strength and changes the Wi-Fi of a camera, see [wifi-networks.md](wifi-networks.md). `pi/camera_address.py` remembers where each camera was found; the recorders use it too, so a camera with a new address keeps recording.
 - `pi/outages.py` tells in the notifications (the bell) when a camera has sent no pictures for 2 minutes, and when it is back: one entry per outage, none while its firmware is updated. The entries are in `outages.json` beside `webapp.json`.
 - "Recording" on the page means that the file really grows: `cam_nvr.py` looks every 5 seconds how far ffmpeg has got, and after 45 seconds without a new byte the camera counts as not recording. After 2 minutes the bell says that recordings are not being saved, once for all cameras. The live view goes on without the disk. On 27 December 2026 the disk dropped off the USB, and the page went on saying "Rec".
-- Only the recordings disk goes on the Pi's USB ports. A camera board powered from there took the disk down with it after 11 minutes.
+- Only the recordings disk goes on the Pi's USB ports. On 27 December 2026 the disk dropped off 11 minutes after a camera board was plugged in beside it; the port's power is the likely cause.
 - `pi/view.py` does the Pi's share: mirror, rotate, colour, sharpness and night. Recordings, motion and detection boxes all use the changed picture.
 - Install or update: `sudo ./install_webapp.sh`. It makes a backup, checks that the cameras come back and undoes itself if they don't.
 - A day with more than one picture size (a camera was turned) is not merged into one daily file.
