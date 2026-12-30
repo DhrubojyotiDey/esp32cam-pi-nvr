@@ -758,4 +758,6 @@ On the S3 since 22:10:10 IST with 40 MHz and 1840 steps per line: 13.6 to 13.9 p
 
 `min_heap` 31855, `gave_up` 0 throughout. `last_starts` proved itself: when the owner unplugged the board at 23:00 it read ">2730s" afterwards.
 
-`s3-2.4` starts with 45 and 2150. It compiles for both boards, `fw_update.inspect()` reads board, version and chip, and the tests pass. Not run on a camera yet.
+`s3-2.4` starts with 45 and 2150. It compiles for both boards, `fw_update.inspect()` reads board, version and chip, and the tests pass. Before the update the same values ran for 10 more minutes in night mode on `s3-2.3`: 0 of 5,316 damaged by the camera's check, 0 of 3,944 counted on the Pi.
+
+**`s3-2.4` on the S3** since 23:42:27 IST, installed from the page in 51 s. On 28 December, at another place in the house, it ran 3 h 39 min without a restart: 1 of 115,412 pictures damaged, `gave_up` 0, `min_heap` 31855. The camera made 8.8 pictures per second (night mode), but only about 1 reached the Pi: `rssi` -65, 51 KB/s, `send_wait` 99, against about 600 KB/s at -41 the evening before. So the connection there was the limit. The rate by day at a good place is still to be measured with this version.
