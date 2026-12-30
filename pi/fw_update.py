@@ -555,6 +555,22 @@ def _low_voltage(cid, st):
     return why == LOW_VOLTAGE
 
 
+def _told(st):
+    """What the board itself says about its failed trial ("failed" in GET /update, from motion-15 and s3-2.6 on), or None.
+    Written by the version that failed, for example "motion-16: no Wi-Fi, reason 201, -81 dBm"."""
+    text = st.get("failed")
+    if not isinstance(text, str):
+        return None
+    if m := re.search(r": no Wi-Fi, reason \d+, (-\d+ dBm|not in range)$", text):
+        return ("The new firmware could not join the Wi-Fi " + ("because the network was not in range" if m[1] == "not in range" else f"(signal {m[1]})"),
+                "Move the camera closer to the router, then try again")
+    if text.endswith(": no pictures"):
+        return "The new firmware got no pictures from the camera module", "Check that the module's ribbon cable sits firmly, then try again"
+    if text.endswith(": the Pi did not reach this board"):
+        return "The new firmware was in the Wi-Fi, but the Pi did not reach it", "Try again"
+    return None
+
+
 def _result(cid, cam, info, sent):
     """Waits until the camera has decided. It needs our requests for that, see wu_poll() in wireless_update.h.
     sent = when the file went out; an answer from a camera that has been up longer than that is from before its restart."""
@@ -585,6 +601,10 @@ def _result(cid, cam, info, sent):
             if _low_voltage(cid, st):
                 raise Problem(f"The board's supply voltage dropped too low while the new firmware was starting, so it went back to {back}. "
                               "Use a 5 V, 2 A supply and a short cable, then try again")
+            if isinstance(st.get("failed"), str):
+                record(f"{cid}: the board says why: {st['failed'][:95]!r}")
+            if told := _told(st):
+                raise Problem(f"{told[0]}, so the camera went back to {back}. {told[1]}")
             if time.time() - sent < BOARD_TRIAL - 30:         # it did not even use its trial time
                 raise Problem(f"The new firmware arrived, but the board restarted by itself while starting it, so it went back to {back}. "
                               "The usual cause is weak power: use a 5 V, 2 A supply and a short cable, then try again")

@@ -26,6 +26,7 @@ class Cam:
     def __init__(self, cid, ip, behaviour="good", board="cam"):
         self.cid, self.behaviour, self.board = cid, behaviour, board
         self.version, self.build, self.key, self.last, self.trial = "v1", "11" * 8, None, "none", 0
+        self.failed = None      # what a board from s3-2.6 on says about its failed trial
         self.boot, self.nonce, self.got = time.time() - 100, "", []
         cam = self
 
@@ -45,7 +46,7 @@ class Cam:
                 if cam.trial and time.time() > cam.boot + .2: cam.trial, cam.last = 0, "ok"
                 self.out(200, {"id": cam.cid, "board": cam.board, "version": cam.version, "build": cam.build, "max_size": 1 << 20,
                                "has_key": cam.key is not None, "trial": bool(cam.trial), "last": cam.last,
-                               "uptime_s": int(time.time() - cam.boot), "nonce": cam.nonce})
+                               "uptime_s": int(time.time() - cam.boot), "nonce": cam.nonce, **({"failed": cam.failed} if cam.failed else {})})
             def do_POST(self):
                 b = self.rfile.read(int(self.headers["Content-Length"]))
                 if self.path == "/update/key":
@@ -138,6 +139,18 @@ class Test(unittest.TestCase):
         call("POST", "/update", {"file": f["id"], "cameras": "all"}); job = self.finish()
         self.assertEqual((job["state"], job["cameras"]["cam-a"]["state"], job["cameras"]["cam-b"]["state"]), ("failed", "failed", "skipped"))
         self.assertIn("went back to v1", job["cameras"]["cam-a"]["text"]); self.assertEqual(b.got, [])
+
+    def test_board_says_why(self):
+        for failed, says in (("v2: no Wi-Fi, reason 201, -81 dBm", "could not join the Wi-Fi (signal -81 dBm), so the camera went back to v1. Move"),
+                             ("v2: no Wi-Fi, reason 201, not in range", "not in range, so the camera went back to v1"),
+                             ("v2: no pictures", "ribbon cable"), ("v2: the Pi did not reach this board", "did not reach it"),
+                             ("restarted during the trial, reset reason 4", "restarted by itself"), ({"x": 1}, "restarted by itself")):
+            with self.subTest(failed=failed):
+                a = self.cam("cam-a", "127.0.0.1", "bad"); a.failed = failed
+                fw.refresh(); f = call("POST", "/files", raw=image())[1]["file"]
+                call("POST", "/update", {"file": f["id"], "cameras": "all"}); job = self.finish()
+                self.assertIn(says, job["cameras"]["cam-a"]["text"])
+                self.tearDown(); self.setUp()
 
     def test_low_voltage_is_named_and_logged(self):
         self.cam("cam-a", "127.0.0.1", "weak"); fw.refresh(); f = call("POST", "/files", raw=image())[1]["file"]
