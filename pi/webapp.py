@@ -411,14 +411,24 @@ SYSTEM = {}
 OUTAGES = Outages(STATE_FILE.with_name("outages.json"))
 
 
+SAVING = "recordings"      # stands for all cameras in the list of outages: a disk that has gone away is one outage, not one per camera
+
+
 def look_for_outages():
-    seen = {}
+    seen, saved = {}, True
     for cid in workers():
+        h = HEALTH.get(cid, {})
+        paused = bool(h.get("paused") or fw_update.updating(cid))
         if not is_removed(cid):
-            h = HEALTH.get(cid, {})
-            seen[cid] = (h.get("last_frame_age_s"), bool(h.get("paused") or fw_update.updating(cid)))
+            seen[cid] = (h.get("last_frame_age_s"), paused)
+        if h.get("last_frame_age_s") is not None and not paused and not h.get("recording"):
+            saved = False
+    seen[SAVING] = (0 if saved else None, False)
     for e in OUTAGES.look(seen):
-        log(e["camera"], "sends pictures again" if e["to"] else "sends no pictures")
+        if e["camera"] == SAVING:
+            log("recordings are saved again" if e["to"] else "recordings are not being saved")
+        else:
+            log(e["camera"], "sends pictures again" if e["to"] else "sends no pictures")
 
 
 def health_loop():
@@ -510,7 +520,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "removed": [{"id": c, "name": STORE.cam(c).get("name") or w["name"],
                                                  "online": is_online(h), "recording": bool(h.get("recording"))}
                                                 for c, w in workers().items() if is_removed(c) for h in [HEALTH.get(c, {})]],
-                                    "outages": OUTAGES.recent({c for c in workers() if not is_removed(c)}), "system": SYSTEM})
+                                    "outages": OUTAGES.recent({SAVING} | {c for c in workers() if not is_removed(c)}), "system": SYSTEM})
         if m := WIFI.match(p):
             cam = fw_update.cameras().get(m[1])
             return self.reply(200, wifi_networks.view(m[1], cam)) if cam else self.reply(404, {"error": "camera not found"})

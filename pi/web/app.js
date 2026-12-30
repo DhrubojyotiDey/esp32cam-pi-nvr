@@ -92,7 +92,7 @@ function drawGrid() {
     $("h2", e).textContent = c.name; facts($(".meta p", e), [label(c), c.online && `${Math.round(c.fps)} fps`], c);
     $(".open", e).setAttribute("aria-label", `Open ${c.name}`);
     const n = $(".pill", e); n.setAttribute("aria-pressed", val(c, "night") === "on"); $("span", n).textContent = nightText(c);
-    $(".tags", e).innerHTML = (c.online && !c.updating ? `<span class="tag live">Live</span>` : `<span class="tag">${c.updating ? "Updating" : "Offline"}</span>`) + (c.recording ? `<span class="tag recording">Rec</span>` : "") + (c.online && c.motion ? `<span class="tag move">Motion</span>` : "");
+    $(".tags", e).innerHTML = (c.online && !c.updating ? `<span class="tag live">Live</span>` : `<span class="tag">${c.updating ? "Updating" : "Offline"}</span>`) + (c.recording ? `<span class="tag recording">Rec</span>` : c.online && !c.updating ? `<span class="tag">Not recording</span>` : "") + (c.online && c.motion ? `<span class="tag move">Motion</span>` : "");
   });
   $("#btn-add").hidden = !loaded; $("#welcome").hidden = !loaded || cams.length > 0; drawBell(); g.classList.toggle("empty", !cams.length);
   const on = cams.filter(c => c.online).length;
@@ -183,7 +183,7 @@ function drawTab() {
 function syncViewer() {
   if (!open) return; const c = cam(open), v = $("#viewer"); if (!c || v.hidden) return;
   $(".vbar h2", v).textContent = c.name;
-  facts($(".vbar p", v), [label(c), c.online ? `${Number(c.fps).toFixed(1)} fps` : "Offline", c.recording && "Recording", c.motion && "Motion"], c, true);
+  facts($(".vbar p", v), [label(c), c.online ? `${Number(c.fps).toFixed(1)} fps` : "Offline", c.recording ? "Recording" : c.online && !c.updating && "Not recording", c.motion && "Motion"], c, true);
   const net = $("#net", v); if (net) { $("small", net).textContent = c.rssi ? `${signal(c.rssi).text}, ${c.rssi} dBm` : "Signal strength not known yet"; $(".place", net).replaceChildren(...(c.rssi ? [bars(c.rssi)] : [])) }
   const img = $(".stage img", v); play(img, c.online && !document.hidden ? src(c.id, "stream", { full: 1 }) : ""); img.hidden = !c.online;
   if (c.width) $(".stage", v).style.setProperty("--ar", `${c.width}/${c.height}`);
@@ -641,11 +641,16 @@ $("#sheet").addEventListener("click", async e => {
 // ---------- alerts and new cameras (from the hub) ----------
 let alerts = [], lastAlert = null;
 // Cameras that sent no pictures for two minutes: one entry each, which says so when the camera is back.
+// "recordings" stands for the Pi's disk: the cameras deliver, but at least one recording has stopped growing.
 let outages = null;
 const outKey = o => o.id + (o.to ? "back" : "off"), outWhen = o => o.to || o.from;
-const outName = o => cam(o.camera)?.name || o.camera, outTitle = o => `${outName(o)} is ${o.to ? "back" : "offline"}`;
+const outName = o => cam(o.camera)?.name || o.camera, unsaved = o => o.camera === "recordings",
+  outTitle = o => unsaved(o) ? (o.to ? "Recordings are saved again" : "Recordings are not being saved") : `${outName(o)} is ${o.to ? "back" : "offline"}`;
 const lasted = s => s < 5400 ? `${Math.max(1, Math.round(s / 60))} min` : s < 172800 ? `${Math.floor(s / 3600)} h ${Math.floor(s % 3600 / 60)} min` : `${Math.round(s / 86400)} days`;
-const outText = o => o.to ? `No pictures for ${lasted(o.to - o.from)}, from ${alertTime({ t: o.from * 1000 })} to ${alertTime({ t: o.to * 1000 })}` : `No pictures since ${alertTime({ t: o.from * 1000 })}`;
+const outText = o => {
+  const what = unsaved(o) ? "Not saved" : "No pictures", at = t => alertTime({ t: t * 1000 });
+  return o.to ? `${what} for ${lasted(o.to - o.from)}, from ${at(o.from)} to ${at(o.to)}` : `${what} since ${at(o.from)}${unsaved(o) ? ". Check the recordings disk and its USB cable." : ""}`;
+};
 function takeOutages(list) {
   const fresh = outages && list.filter(o => !outages.some(x => outKey(x) === outKey(o)));
   outages = list;
@@ -683,8 +688,8 @@ function drawJoining() {
 function notifications() {
   if (alerts[0]) store.set("seen", alerts[0].t); store.set("fwseen", fwOffers().map(fwKey)); store.set("outseen", (outages || []).map(outKey)); drawBell();
   const people = alerts.map(a => [Date.parse(a.t), `<a class="alert" href="${a.photo ? `/api/v1/doorbell/photo/${esc(a.camera)}/${esc(a.photo)}` : "#" + esc(a.camera)}" ${a.photo ? 'target="_blank"' : "data-close"}>${a.photo ? `<img alt="" loading="lazy" src="/api/v1/doorbell/photo/${esc(a.camera)}/${esc(a.photo)}">` : "<span></span>"}<span><strong>Person at ${esc(alertCam(a))}</strong><br><span class="soft">${esc(alertTime(a))}</span></span></a>`]);
-  const gone = (outages || []).map(o => [outWhen(o) * 1000, `<a class="alert" href="#${esc(o.camera)}" data-close><span class="pic">${icon(o.to ? "photo" : "off")}</span><span><strong>${esc(outTitle(o))}</strong><br><span class="soft">${esc(outText(o))}</span></span></a>`]);
-  sheet("Notifications", `<div id="news-fw"></div><div id="joining"></div>` + [...people, ...gone].sort((a, b) => b[0] - a[0]).map(x => x[1]).join("") + `<p id="no-news">Nothing new. You'll see people spotted by the cameras, cameras that stop sending pictures, new cameras and new firmware here.</p>`);
+  const gone = (outages || []).map(o => [outWhen(o) * 1000, `<a class="alert" href="#${unsaved(o) ? "" : esc(o.camera)}" data-close><span class="pic">${icon(o.to ? "photo" : "off")}</span><span><strong>${esc(outTitle(o))}</strong><br><span class="soft">${esc(outText(o))}</span></span></a>`]);
+  sheet("Notifications", `<div id="news-fw"></div><div id="joining"></div>` + [...people, ...gone].sort((a, b) => b[0] - a[0]).map(x => x[1]).join("") + `<p id="no-news">Nothing new. You'll see people spotted by the cameras, cameras that stop sending pictures, recordings that are not being saved, new cameras and new firmware here.</p>`);
   drawJoining(); loadFirmware();
 }
 $("#btn-alerts").onclick = notifications;

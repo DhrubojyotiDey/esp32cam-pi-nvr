@@ -346,6 +346,26 @@ def log_ai_event(source, items):
         return False
 
 
+DISK_JOBS = queue.Queue(maxsize=30)
+
+
+def disk_loop():
+    """Writes events and snapshots. A disk that has gone away holds up its writer for good, so the pictures don't wait for it."""
+    while True:
+        what, job = DISK_JOBS.get()
+        try:
+            job()
+        except OSError as e:
+            log(f"{what} failed:", e)
+
+
+def to_disk(what, job):
+    try:
+        DISK_JOBS.put_nowait((what, job))
+    except queue.Full:
+        log(f"{what} left out, the disk doesn't keep up")
+
+
 class Events:
     def __init__(self):
         self.active = False
@@ -354,25 +374,25 @@ class Events:
         self.last_snap = 0.0
 
     def _log_event(self, kind, **extra):
-        try:
+        rec = {"t": datetime.now().isoformat(timespec="seconds"), "event": kind, **extra}
+
+        def job():
             STORAGE.mkdir(parents=True, exist_ok=True)
-            rec = {"t": datetime.now().isoformat(timespec="seconds"), "event": kind, **extra}
             with open(STORAGE / "events.jsonl", "a") as f:
                 f.write(json.dumps(rec) + "\n")
-        except OSError as e:
-            log("event log failed:", e)
+        to_disk("event log", job)
 
     def _snapshot(self, frame, boxes, now):
-        try:
+        self.last_snap = now
+        name = datetime.fromtimestamp(now).strftime("snap_%Y-%m-%d_%H-%M-%S.jpg")
+        jpg = encode_jpeg(annotate(frame, boxes), 85)
+
+        def job():
             d = STORAGE / "snapshots"
             d.mkdir(parents=True, exist_ok=True)
-            name = datetime.fromtimestamp(now).strftime("snap_%Y-%m-%d_%H-%M-%S.jpg")
-            jpg = encode_jpeg(annotate(frame, boxes), 85)
-            if jpg:
-                (d / name).write_bytes(jpg)
-            self.last_snap = now
-        except OSError as e:
-            log("snapshot failed:", e)
+            (d / name).write_bytes(jpg)
+        if jpg:
+            to_disk("snapshot", job)
 
     def update(self, frame, boxes, now):
         if boxes:
@@ -754,8 +774,28 @@ def capture_loop():
 
 
 # ------------------------------------------------------------------ recorder
+NOT_GROWING = 45       # seconds without a new byte in the file after which a recording counts as failed
+
+
+def recorded(pid):
+    """How far ffmpeg has got in its recording, as (file, bytes), or None. The kernel tells it without asking the disk,
+    because a disk that has gone away may never answer."""
+    try:
+        for fd in os.listdir(f"/proc/{pid}/fd"):
+            try:
+                name = os.path.basename(os.readlink(f"/proc/{pid}/fd/{fd}"))
+                if name.startswith("cam_") and name.endswith(".ts"):
+                    return name, int(re.search(r"^pos:\s*(\d+)", Path(f"/proc/{pid}/fdinfo/{fd}").read_text(), re.M)[1])
+            except OSError:      # just closed
+                pass
+    except OSError:
+        pass
+    return None
+
+
 class Recorder:
     def __init__(self):
+        self.grew = time.monotonic()      # when the file last grew, or since when it should
         self.proc = None
         self.shape = None
         self.yuv = False
@@ -815,6 +855,10 @@ class Recorder:
         """Stop recording but allow restart later (e.g. HDD unmounted)."""
         with self.lock:
             self._stop()
+        self.grew = time.monotonic()
+
+    def saving(self):
+        return time.monotonic() - self.grew < NOT_GROWING
 
     def shutdown(self):
         """Final stop: nothing can restart the recorder afterwards."""
@@ -831,6 +875,22 @@ class Recorder:
 
 
 REC = Recorder()
+
+
+def growth_loop(every=5):
+    """Watches from outside whether the recording really grows: with the disk gone, ffmpeg and the writer just wait."""
+    last, told = None, False
+    while not STOP.wait(every):
+        p = REC.proc
+        at = recorded(p.pid) if p else None
+        if at and at[1] and at != last:
+            last, REC.grew = at, time.monotonic()
+            if told:
+                told = False
+                log("the recording grows again")
+        elif S.recording and not told and not REC.saving():
+            told = True
+            log(f"the recording has not grown for {NOT_GROWING} s, is the disk still there?")
 
 
 def writer_loop():
@@ -862,6 +922,8 @@ def writer_loop():
         warned = False
         with S.lock:
             frame, ts, boxes, ai_snapshot = S.raw, S.raw_ts, list(S.boxes), S.frame_ai_boxes
+        if frame is None:
+            REC.grew = time.monotonic()          # nothing to record yet
         if frame is None or (ts == last_ts and time.monotonic() - last_write < 1.0):
             STOP.wait(0.05)
             continue
@@ -928,7 +990,7 @@ class Handler(BaseHTTPRequestHandler):
                         "last_frame_age_s": age, "motion": S.motion,
                         "width": None if S.raw is None else S.raw.shape[1], "height": None if S.raw is None else S.raw.shape[0],
                         "view_ms": round(S.view_ms, 1),
-                        "recording": S.recording, "paused": on_hold(), "viewers": S.viewers,
+                        "recording": S.recording and REC.saving(), "paused": on_hold(), "viewers": S.viewers,
                         "ai_posts": S.ai_posts,
                         "engines": {k: {"labels": [d.get("label") for d in v["items"]], "age_s": round(time.time()-v["ts"], 1)} for k,v in S.detections.items()},
                         "pi_model_available": NANODET_MODEL.is_file(),
@@ -1276,7 +1338,7 @@ def main():
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
     log(f"camera: {CAM_URL}  storage: {STORAGE}  live view: http://<pi-ip>:{STREAM_PORT}/")
-    for fn in (capture_loop, writer_loop, watchdog):
+    for fn in (capture_loop, writer_loop, growth_loop, disk_loop, watchdog):
         threading.Thread(target=fn, daemon=True).start()
     srv = ThreadingHTTPServer((BIND_HOST, STREAM_PORT), Handler)
     srv.daemon_threads = True
