@@ -16,7 +16,7 @@ Options: `X264_PRESET=ultrafast`, `ENCODER=h264_v4l2m2m` (hardware encoder, bitr
 | Key | Default | Meaning |
 |---|---|---|
 | `CAM_ID`, `CAM_URL` | auto | Written by discovery. Use a URL with an IP to pin a camera |
-| `CAM_SCAN` | 1 | `0` disables the LAN scan fallback |
+| `CAM_SCAN` | 1 | `0`: this recorder does not search the network itself; it still follows the camera to an address the web app has found |
 | `STORAGE_DIR`, `REQUIRE_MOUNT` | `/mnt/hdd/cam`, `/mnt/hdd` | Output folder, and mount that must exist (empty disables) |
 | `RECORD_FPS`, `SEGMENT_SECONDS` | 8, 600 | Recording rate and segment length |
 | `ENCODER`, `X264_PRESET`, `X264_CRF`, `HW_BITRATE` | libx264, veryfast, 27, 2M | Encoder settings |
@@ -61,6 +61,8 @@ A day with more than one picture size (the camera was turned) stays in segments.
 - `pi/webapp.py` serves `pi/web/` and keeps one set of wanted settings per camera in `/var/lib/esp32cam-nvr/webapp.json`. A setting goes to the board when the board's `GET /settings` lists it, and to the recorder's `POST /view` otherwise. It is sent again when a camera returns after a restart or upload.
 - `pi/wifi_networks.py` reads the signal strength and changes the Wi-Fi of a camera, see [wifi-networks.md](wifi-networks.md). `pi/camera_address.py` remembers where each camera was found; the recorders use it too, so a camera with a new address keeps recording.
 - `pi/outages.py` tells in the notifications (the bell) when a camera has sent no pictures for 2 minutes, and when it is back: one entry per outage, none while its firmware is updated. The entries are in `outages.json` beside `webapp.json`.
+- `pi/reach.py` is behind "Refresh feed" and "Restart camera", on an offline camera's picture and under Details. Refresh asks the camera at its known addresses, searches the network if it isn't there, and makes the recorder open the stream again (`POST /reconnect`, only from the Pi). Restart sends `POST /restart` to the board; the button works with firmware that says `can_restart` in `GET /update`. An offline camera is asked every 10 seconds whether it still answers. One that doesn't has no power or no Wi-Fi, and no button reaches it.
+- A camera may get another address from the router. The page's own search writes the new one to `/var/lib/esp32cam-nvr/address/<id>`, and the recorder follows it, also with `CAM_SCAN=0`. Until 30 December 2026 it didn't: the S3 camera ran at a new address for a day and nothing was recorded.
 - "Recording" on the page means that the file really grows: `cam_nvr.py` looks every 5 seconds how far ffmpeg has got, and after 45 seconds without a new byte the camera counts as not recording. After 2 minutes the bell says that recordings are not being saved, once for all cameras. The live view goes on without the disk. On 27 December 2026 the disk dropped off the USB, and the page went on saying "Rec".
 - Only the recordings disk goes on the Pi's USB ports. On 27 December 2026 the disk dropped off 11 minutes after a camera board was plugged in beside it; the port's power is the likely cause.
 - `pi/view.py` does the Pi's share: mirror, rotate, colour, sharpness and night. Recordings, motion and detection boxes all use the changed picture.

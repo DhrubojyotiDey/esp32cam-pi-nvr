@@ -52,6 +52,13 @@ function play(img, url) {
 
 // ---------- home ----------
 const ago = s => s == null ? "No picture yet" : s < 90 ? `Last picture ${Math.round(s)} s ago` : s < 5400 ? `Last picture ${Math.round(s / 60)} min ago` : `Last picture ${Math.round(s / 3600)} h ago`;
+// What an offline camera needs. Only a board that still answers can be helped from here.
+const deadTitle = c => c.updating ? "Updating firmware" : c.restarting ? "Restarting" : c.answers ? "No picture" : "Camera is offline";
+const deadText = (c, full) => c.updating ? STATES[c.updating] : c.restarting ? "The picture should be back within a minute" : ago(c.frame_age_s) + (!full ? c.answers === false ? ". No power or no Wi-Fi" : ""
+  : c.answers === false ? ". The camera doesn't answer: it has no power or no Wi-Fi, and nothing here can reach it. Unplug it, wait 5 seconds and plug it in again."
+  : c.answers ? ". The camera answers, but no pictures arrive. Refresh the feed first" + (c.can_restart ? ", then restart the camera." : ".") : "");
+const whyNoRestart = c => c.answers === false ? "It can't be restarted now, because it doesn't answer." : c.can_restart ? "" : "Its firmware can't be restarted from here yet.";
+const feedButtons = `<button class="btn" data-a="refresh">Refresh feed</button><button class="btn" data-a="restart">Restart camera</button>`;
 const label = c => c.sensor && !c.name.includes(c.sensor) ? c.sensor : c.board || (c.sensor ? "" : "Not identified yet");
 // Signal strength: how good, in four steps, and in words.
 const SIGNAL = [[-55, "Strong signal"], [-67, "Good signal"], [-75, "Fair signal"], [-999, "Weak signal"]];
@@ -88,7 +95,7 @@ function drawGrid() {
     // A browser keeps at most six connections to one address: past four cameras, use stills.
     if (i < 4) play(img, show ? src(c.id, "stream", { w: 640, fps: 6 }) : "");
     else if (show && Date.now() - (img.last || 0) > 1500) { img.last = Date.now(); img.src = src(c.id, "preview.jpg", { w: 640, t: img.last }) }
-    img.hidden = !c.online; $(".dead", e).hidden = c.online; $(".dead strong", e).textContent = c.updating ? "Updating firmware" : "Camera is offline"; $(".dead span", e).textContent = c.updating ? STATES[c.updating] : ago(c.frame_age_s);
+    img.hidden = !c.online; $(".dead", e).hidden = c.online; $(".dead strong", e).textContent = deadTitle(c); $(".dead span", e).textContent = deadText(c);
     $("h2", e).textContent = c.name; facts($(".meta p", e), [label(c), c.online && `${Math.round(c.fps)} fps`], c);
     $(".open", e).setAttribute("aria-label", `Open ${c.name}`);
     const n = $(".pill", e); n.setAttribute("aria-pressed", val(c, "night") === "on"); $("span", n).textContent = nightText(c);
@@ -117,6 +124,26 @@ function set(id, patch, delay = 0) {
   }, delay));
 }
 
+// ---------- refresh and restart ----------
+const busy = {};
+async function refreshFeed(c) {
+  busy[c.id] = true; syncViewer(); play($(".stage img", v), "");
+  try {
+    let now = (await api(`/api/v2/cameras/${c.id}/refresh`, {})).camera;
+    // A stream that has stalled is given up after 15 seconds, so wait a little longer than that for a new picture.
+    for (const end = Date.now() + 20000; Date.now() < end && !(now?.online && now.frame_age_s < 3) && now?.answers !== false;) { await new Promise(d => setTimeout(d, 1000)); await poll(); now = cam(c.id) }
+    toast(now?.online ? `${c.name}: the feed is refreshed` : now?.answers === false ? `${c.name} doesn't answer. Check its power and Wi-Fi` : `${c.name} answers, but sends no pictures`);
+  } catch (e) { toast("Not refreshed: " + e.message) }
+  delete busy[c.id]; syncViewer();
+}
+function askRestart(c) {
+  sheet(`Restart ${esc(c.name)}?`, `<p>The camera starts again. Its picture and recording stop for about half a minute, and all settings stay.</p><div class="btns su-nav"><button class="btn" data-close>Cancel</button><button class="btn main" data-restart="${esc(c.id)}">Restart</button></div>`);
+}
+async function restartCam(id) {
+  try { const r = await api(`/api/v2/cameras/${id}/restart`, {}); cams = cams.map(c => c.id === id ? r.camera : c); toast(`${r.camera.name} is restarting`) } catch (e) { toast("Not restarted: " + e.message) }
+  drawGrid(); syncViewer();
+}
+
 // ---------- enlarged view ----------
 function openCam(id) {
   const c = cam(id); if (!c) return;
@@ -125,7 +152,7 @@ function openCam(id) {
   v.innerHTML = `<div class="vbar"><button class="round" data-a="back" aria-label="Back to all cameras"><i data-i="back"></i></button><div class="name"><h2></h2><p></p></div>
       <button class="round" data-a="prev" aria-label="Previous camera"><i data-i="left"></i></button><button class="round" data-a="next" aria-label="Next camera"><i data-i="right"></i></button></div>
     <div class="vbody"><aside class="panel"><div class="tabs" role="tablist"></div><div id="tab"></div></aside>
-    <div class="stagecol"><div class="stage"><img alt="Live picture"><div class="dead" hidden><strong></strong><span></span></div><span class="tag zoomed" hidden></span><button class="round exit" data-a="full" aria-label="Leave full screen"><i data-i="close"></i></button></div>
+    <div class="stagecol"><div class="stage"><img alt="Live picture"><div class="dead" hidden><strong></strong><span></span><div class="btns">${feedButtons}</div></div><span class="tag zoomed" hidden></span><button class="round exit" data-a="full" aria-label="Leave full screen"><i data-i="close"></i></button></div>
     <div class="quick">${[["night", "moon", "Night"], ["mirror", "mirror", "Mirror"], ["rotate", "rotate", "Rotate"], ["photo", "photo", "Photo"], ["rec", "film", "Recordings"], ["full", "expand", "Full screen"]]
       .map(([a, i, t]) => `<button data-a="${a}"><span class="round"><i data-i="${i}"></i></span><span>${t}</span></button>`).join("")}</div><div class="presets" aria-label="Picture presets"></div></div></div>`;
   drawIcons(v); $$('[data-a=prev],[data-a=next]', v).forEach(b => b.hidden = cams.length < 2);
@@ -172,6 +199,7 @@ function drawTab() {
     t.innerHTML = `<div class="field"><label class="lab" for="cam-name">Name</label><input type="text" id="cam-name" maxlength="40" value="${esc(c.name)}"></div>`
       + (c.push ? "" : `<button class="netrow" id="net" data-a="wifi"><span class="place"></span><span>Wi-Fi<small></small></span><i data-i="right"></i></button>`)
       + `<div class="field" id="fwbox"><div class="lab">Firmware</div><div id="fwb-now" aria-live="polite"><p class="soft">Loading…</p></div><details id="fwb-more" hidden><summary>Version history</summary><div id="fwb-list"></div></details></div>`
+      + `<div class="field"><div class="lab">Feed</div><div class="btns">${feedButtons}</div><p class="hint" id="feed-hint"></p></div>`
       + (k.framesize ? `<div class="field"><label class="lab" for="f-size">Resolution</label><select id="f-size" data-sel="framesize">${k.framesize.options.map(o => `<option>${o}</option>`).join("")}</select><p class="hint">The new picture can take about 20 seconds to appear. The recording has a short gap meanwhile.</p><p class="err" hidden></p></div>` : "")
       + (k.quality ? `<div class="field"><label class="lab" for="f-q">Picture detail</label><select id="f-q" data-sel="quality"><option value="10">Best</option><option value="15">High</option><option value="25">Medium</option><option value="40">Low, smoothest on weak Wi-Fi</option></select></div>` : "")
       + (k.fps ? `<div class="field"><label class="lab" for="s-fps">Frame rate limit<output></output></label><input type="range" id="s-fps" data-k="fps" min="1" max="${k.fps.max}" step="1"></div>` : "")
@@ -187,7 +215,10 @@ function syncViewer() {
   const net = $("#net", v); if (net) { $("small", net).textContent = c.rssi ? `${signal(c.rssi).text}, ${c.rssi} dBm` : "Signal strength not known yet"; $(".place", net).replaceChildren(...(c.rssi ? [bars(c.rssi)] : [])) }
   const img = $(".stage img", v); play(img, c.online && !document.hidden ? src(c.id, "stream", { full: 1 }) : ""); img.hidden = !c.online;
   if (c.width) $(".stage", v).style.setProperty("--ar", `${c.width}/${c.height}`);
-  $(".stage .dead", v).hidden = c.online; $(".stage .dead strong", v).textContent = c.updating ? "Updating firmware" : "Camera is offline"; $(".stage .dead span", v).textContent = c.updating ? STATES[c.updating] : ago(c.frame_age_s);
+  $(".stage .dead", v).hidden = c.online; $(".stage .dead strong", v).textContent = deadTitle(c); $(".stage .dead span", v).textContent = deadText(c, true);
+  const wait = !!(c.updating || c.restarting || busy[c.id]); $(".stage .dead .btns", v).hidden = !!(c.updating || c.restarting);
+  $$("[data-a=refresh]", v).forEach(b => b.disabled = wait); $$("[data-a=restart]", v).forEach(b => b.disabled = wait || !!whyNoRestart(c));
+  if ($("#feed-hint", v)) $("#feed-hint", v).textContent = c.restarting ? "Restarting…" : c.restart_error ? c.restart_error + "." : whyNoRestart(c) || "Refresh opens the camera's stream again. A restart takes about half a minute, and the recording has a gap meanwhile.";
   $("[data-a=night]", v).setAttribute("aria-pressed", val(c, "night") === "on"); $("[data-a=night] > span:last-child", v).textContent = nightText(c); $("[data-a=mirror]", v).setAttribute("aria-pressed", !!val(c, "mirror")); $("[data-a=photo]", v).disabled = !c.online;
   const p = matchPreset(c); $$("[data-preset]", v).forEach(b => b.setAttribute("aria-pressed", b.dataset.preset === p));
   $$("[data-k]", v).forEach(e => { const x = val(c, e.dataset.k) ?? 0; if (document.activeElement !== e || pending[c.id]?.[e.dataset.k] === undefined) e.value = x;
@@ -539,6 +570,7 @@ async function suGo(n) {
 }
 $("#btn-add").onclick = setupSheet;
 $("#sheet").addEventListener("click", async e => {
+  const again = e.target.closest("[data-restart]"); if (again) { $("#sheet").close(); return restartCam(again.dataset.restart) }
   const b = e.target.closest("[data-remove],[data-restore]"); if (!b) return; b.disabled = true;
   try { await api(`/api/v2/cameras/${b.dataset.remove || b.dataset.restore}/removed`, { removed: !!b.dataset.remove }); $("#sheet").close(); if (b.dataset.remove) location.hash = ""; await poll() } catch (x) { toast("Not changed: " + x.message); b.disabled = false }
 });
@@ -716,6 +748,7 @@ v.addEventListener("click", async e => {
   else if (d.a === "reset") set(c.id, Object.fromEntries(Object.keys(NAMES).filter(k => c.controls[k]).map(k => [k, 0])));
   else if (d.a === "remove") sheet(`Remove ${esc(c.name)}?`, `<p>It disappears from this page. The Pi keeps recording it, and nothing is deleted. You can add it again with “Add camera assets”.</p><div class="btns su-nav"><button class="btn" data-close>Cancel</button><button class="btn danger" data-remove="${esc(c.id)}">Remove</button></div>`);
   else if (d.a === "wifi") wifiSheet(c);
+  else if (d.a === "refresh") refreshFeed(c); else if (d.a === "restart") askRestart(c);
   else if (d.a === "rec") recordings(c);
   else if (d.a === "photo") { const a = document.createElement("a"); a.href = `/cam/${c.id}/snapshot.jpg`; a.download = `${c.id}-${new Date().toISOString().slice(0, 19).replace(/:/g, "-")}.jpg`; a.click() }
 });

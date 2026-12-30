@@ -575,7 +575,8 @@ def _search():
 
 
 def _fixed_address(host, look):
-    """CAM_URL holds an address, but the camera may have another one since, for example on another Wi-Fi network."""
+    """CAM_URL holds an address, but the camera may have another one since, for example on another Wi-Fi network.
+    CAM_SCAN=0 only means that this recorder doesn't search itself; it follows what the web app has found."""
     global _cam_ip
     known = _cam_ip or camera_address.get(CAM_ID) or host
     if not look:
@@ -587,7 +588,7 @@ def _fixed_address(host, look):
             camera_address.put(CAM_ID, ip)
         if there is not False or on_hold():
             return ip
-    if camera_address.may_search(CAM_ID, 40):
+    if CAM_SCAN and camera_address.may_search(CAM_ID, 40):
         log(f"the camera is not at {known} any more, searching the network")
         ip = _search()
         if ip:
@@ -613,14 +614,19 @@ def current_cam_url(look=False):
     global _cam_ip
     u = urlparse(CAM_URL)
     host, port = u.hostname, u.port or 80   # port = the stream port; identity is checked on port 80
-    if CAM_SCAN and CAM_ID and re.fullmatch(r"[0-9.]+", host or ""):
+    if CAM_ID and re.fullmatch(r"[0-9.]+", host or ""):
         return urlunparse(u._replace(netloc=f"{_fixed_address(host, look)}:{port}"))
     try:
         ip = socket.getaddrinfo(host, port, socket.AF_INET)[0][4][0]   # resolve here: ffmpeg's own mDNS lookup is flaky
         _cam_ip = None
+        if CAM_ID and not ip.startswith("127."):
+            camera_address.put(CAM_ID, ip)      # for the times when the name doesn't resolve
         return urlunparse(u._replace(netloc=f"{ip}:{port}"))
     except OSError:
         pass
+    noted = CAM_ID and camera_address.get(CAM_ID)
+    if noted and _is_cam(noted):
+        return urlunparse(u._replace(netloc=f"{noted}:{port}"))
     if not CAM_SCAN:
         return CAM_URL
     if _cam_ip and _is_cam(_cam_ip):
@@ -725,14 +731,15 @@ def capture_loop():
         if on_hold():
             continue
         pair_camera(url)   # the camera only streams to the Pi it is paired with
+        REOPEN[0] = 0.0
         cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
         if not cap.isOpened():
             log(f"camera not reachable ({url}), retry in {backoff}s")
             cap.release()
             end = time.monotonic() + backoff
-            while time.monotonic() < end and not on_hold() and not STOP.wait(0.2):
+            while time.monotonic() < end and not on_hold() and not REOPEN[0] and not STOP.wait(0.2):
                 pass
-            backoff = min(backoff * 2, 30)
+            backoff = 1 if REOPEN[0] else min(backoff * 2, 30)
             continue
         log("camera connected")
         backoff = 1
@@ -766,7 +773,7 @@ def capture_loop():
                         S.cond.notify_all()
         cap.release()
         if again:
-            log("new resolution, opening the stream again")
+            log("opening the stream again")
         if again or on_hold():
             continue
         log("camera stream lost, reconnecting")
@@ -1265,6 +1272,7 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/settings":return self._camera_settings_set()
         if path=="/view":return self._view_set()
         if path=="/hold":return self._hold()
+        if path=="/reconnect":return self._reconnect()
         if path not in ("/labels","/detections"):
             self._send(404,"text/plain",b"not found");return
         try:
@@ -1288,6 +1296,13 @@ class Handler(BaseHTTPRequestHandler):
         try:seconds=max(0.0,min(300.0,float(self._json_body()["seconds"])))
         except (ValueError,KeyError,TypeError):return self._send(400,"application/json",b'{"error":"seconds?"}')
         self._send(200,"application/json",json.dumps({"ok":True,"paused":hold(seconds) and seconds>0}).encode())
+
+    def _reconnect(self):
+        """The page asks for the stream to be opened again. One that has stalled is noticed after 15 seconds at the latest."""
+        if self.client_address[0]!="127.0.0.1" or PUSH_MODE:
+            return self._send(403,"application/json",b'{"error":"not allowed"}')
+        REOPEN[0]=time.monotonic()
+        self._send(200,"application/json",b'{"ok":true}')
 
     def _stream(self):
         self.send_response(200)

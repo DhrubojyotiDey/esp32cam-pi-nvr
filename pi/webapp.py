@@ -24,6 +24,7 @@ from pathlib import Path
 
 import fw_update
 import wifi_networks
+import reach
 from outages import Outages
 try:
     import setup_camera                        # the "Set up a new camera" wizard
@@ -376,7 +377,7 @@ def camera_json(cid, w):
     return {"id": cid, "name": rec.get("name") or w["name"], "board": board.get("board") or w["board"], "push": w["push"],
             "sensor": board.get("sensor") or ("GC0328" if w["push"] else ""),
             "updating": fw_update.updating(cid), "online": is_online(h), "recording": bool(h.get("recording")) and is_online(h), "motion": bool(h.get("motion")),
-            "rssi": wifi_networks.signal(cid),
+            "rssi": wifi_networks.signal(cid), **reach.state(cid),
             "fps": h.get("capture_fps", 0), "viewers": h.get("viewers"), "frame_age_s": h.get("last_frame_age_s"),
             "width": h.get("width"), "height": h.get("height"),
             "night_now": board.get("night_on"),        # real state when automatic; None: the firmware does not tell (before motion-10, s3-1.6)
@@ -442,6 +443,18 @@ def health_loop():
         except Exception as e:
             log("status loop:", e)
         time.sleep(2 if busy else 15)
+
+
+def reach_loop():
+    while True:
+        for cid in workers():
+            h = HEALTH.get(cid, {})
+            if cid in reach.RESTART or time.time() - LAST_ASKED[0] < 15 and not is_removed(cid):
+                try:
+                    reach.look(cid, is_online(h), h.get("last_frame_age_s"))
+                except Exception as e:
+                    log(cid, "asking whether it answers failed:", e)
+        time.sleep(2)
 
 
 def sync_loop():
@@ -542,7 +555,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.firmware(fw_update if m[1] == "firmware" else setup_camera)
         try:
             obj = self.body()
-            m = re.match(r"^/api/v2/cameras/([a-z0-9-]{3,40})/(settings|name|removed)$", p)
+            m = re.match(r"^/api/v2/cameras/([a-z0-9-]{3,40})/(settings|name|removed|refresh|restart)$", p)
             if m:
                 w = workers().get(m[1])
                 if not w:
@@ -558,6 +571,10 @@ class Handler(BaseHTTPRequestHandler):
                     STORE.save()
                     log(m[1], "removed from the page" if is_removed(m[1]) else "back on the page")
                     fw_update.record(f"{m[1]}: {'removed from the page' if is_removed(m[1]) else 'back on the page'}")
+                elif m[2] == "refresh":
+                    reach.refresh(m[1], w["push"], lambda: call(worker(w, "/reconnect"), {}))
+                elif m[2] == "restart":
+                    reach.restart(m[1])
                 else:
                     errors = change(m[1], w, obj)
                 return self.reply(200, {"ok": not errors, "errors": errors, "camera": camera_json(m[1], w)})
@@ -631,7 +648,7 @@ def main():
     fw_update.start()
     wifi_networks.PAGE_OPEN[0] = lambda: time.time() - LAST_ASKED[0] < 15
     wifi_networks.start()
-    for fn in (health_loop, sync_loop):
+    for fn in (health_loop, sync_loop, reach_loop):
         threading.Thread(target=fn, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     srv.daemon_threads = True
