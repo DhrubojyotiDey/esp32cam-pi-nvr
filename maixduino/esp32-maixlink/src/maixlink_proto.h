@@ -32,6 +32,12 @@
  *                                      (seq/len/check ignored, not counted)
  *                          bit3 SUM32  check = sum of payload bytes mod 2^32
  *                                      (else check = CRC-32, see below)
+ *                          bit4 APPGET (1.1) send camera-program block at
+ *                                      offset `check` on UART0, see k210app.h
+ *                          bit5 APPINFO (1.1) payload says which camera
+ *                                      program the K210 runs, see k210app.h
+ *                          APPGET/APPINFO are sent with POLL set too, so
+ *                          firmware 1.0 ignores them.
  *   7     1   reserved     0
  *   8     2   len          payload length, 0..16368 (ML_PAYLOAD_MAX)
  *  10     2   reserved     0
@@ -77,7 +83,7 @@
 #include <stdint.h>
 
 #define ML_FW_MAJOR 1
-#define ML_FW_MINOR 0
+#define ML_FW_MINOR 1
 
 #define ML_TRANS_MAX   16384
 #define ML_HDR_LEN     16
@@ -88,6 +94,8 @@
 #define ML_F_LAST  0x02
 #define ML_F_POLL  0x04
 #define ML_F_SUM32 0x08
+#define ML_F_APPGET  0x10   /* 1.1: no payload, `check` = offset of the camera-program block wanted (k210app.h) */
+#define ML_F_APPINFO 0x20   /* 1.1: payload = what the K210 runs (k210app.h), CRC-32 checked */
 
 #define ML_S_WIFI    0x01
 #define ML_S_LINK    0x02

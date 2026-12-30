@@ -543,7 +543,12 @@ class Handler(BaseHTTPRequestHandler):
     if isinstance(meta.get("X-Detections"),list):meta["X-Detections"]=json.dumps(meta["X-Detections"])
     try:
      code,_=ingest_frame(cid,meta,raw)
-     if code==200:ok+=1
+     if code==200:
+      ok+=1
+      if ok==1:   # where real pictures come from (not just anyone naming the camera): fw_update.py asks its ESP32 there
+       try:
+        import camera_address;camera_address.put(cid,self.client_address[0])
+       except Exception:pass
      else:bad+=1
     except Exception as e:  # noqa: BLE001 - keep the stream alive
      bad+=1;err=str(e)[:120]
