@@ -49,10 +49,10 @@ def _restarter():
 
 threading.Thread(target=_restarter, daemon=True).start()
 
-def http(path, body=None):
+def http(path, body=None, headers={}):
     for _ in range(40):
         try:
-            return urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", data=body), timeout=2).read().decode(errors="replace")
+            return urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", data=body, headers=headers), timeout=2).read().decode(errors="replace")
         except OSError:
             time.sleep(.5)
     raise SystemExit("the emulated camera does not answer, see " + logf.name)

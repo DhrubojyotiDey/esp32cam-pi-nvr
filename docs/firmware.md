@@ -42,6 +42,7 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 - OV2640/OV3660/OV5640: camera JPEG, default XGA. Modules without JPEG (GC2145 and others): YUV capture, JPEG made on both cores, default VGA, at most SVGA.
 - Motion detection on a 40x30 grid, about 5 checks/s. Reports go to `POST /api/v1/detections` on the paired Pi (`engine: esp32`, `label: motion`).
 - The board restarts by itself after every 24 hours of running (`REBOOT_EVERY_MS`). `/status` then shows `reset_reason` 3.
+- `motion-14` (not yet on the board): **restarts when the Pi asks** (`POST /restart`) and **keeps the Pi it is paired with**, see [below](#restart-and-pairing). `/status` has `restart_why`, `starts` and `last_starts` as on the S3, for example `once a day`, `no Wi-Fi`, `no pictures`, `asked by the Pi`. A restart no longer waits for a Wi-Fi that hangs.
 - `motion-13` (on the board since 2026-12-27, about 15:09 IST; `motion-12` was never installed): up to 5 saved Wi-Fi networks and changing between them, see [wifi-networks.md](wifi-networks.md).
 - `motion-11` (on the board since 2026-12-27, 12:37 IST): brightness and contrast work on the OV2640. That module keeps brightness, contrast, saturation and black and white in one set of registers with one byte that says which of them count, and each call of
   Espressif's driver sets this byte for itself alone. `motion-10` set the saturation last, so brightness and contrast were off, always. Now everything is written in one go. For an OV2640, `/status` shows the 11 registers as the camera holds them (`picture_regs`, hexadecimal; the first is that byte: `06` = colour, `1c` = black and white). Contrast turns around a medium grey (112 of 255), so in a dark picture more contrast also darkens and less contrast lightens.
@@ -67,6 +68,8 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 ## ESP32-S3 camera (`firmware/s3-ov3660-bench`)
 ESP-IDF v6.0. `s3-1.6` (on the board since 2026-12-27) has the same `/settings`, `/info` and `/ai` as the ESP32-CAM, night mode, a frame rate limit (`fps`), wiring detection for two S3 boards (the one that worked is remembered),
 and works with modules without JPEG (YUV, compressed on the board, at most VGA). `/set` and `/status` still work; `sat`, `con` and `ae_level` there are the base picture, `/settings` works on top of it.
+
+`s3-2.5` (not yet on the board) is `s3-2.4` with `POST /restart` and `GET /pair`, see [below](#restart-and-pairing). Until now the S3 only knew the Pi's address that its very first firmware had saved, so a Pi with a new address was refused for good.
 
 `s3-2.4` (on the board since 2026-12-27, 23:42 IST) is `s3-2.3` with other values for the camera chip:
 - **The OV3660 works at 45 MHz with lines of 2150 steps** instead of the driver's 50 and 2300. At 50 MHz its compressor loses step in about 2 % of the pictures, and everything below that place is nonsense; at 45 it was 2 of 2,776. The shorter line makes up for the slower clock (22.7 pictures per second in the test, as before). It can't be shorter than about 2,100: the compressor needs 2,048 steps for 1,024 points. Time per line, and with it exposure and flicker, stay within 4 %. Above 1024x768 the line stays as the driver sets it, so there are a tenth fewer pictures per second.
@@ -111,3 +114,16 @@ and works with modules without JPEG (YUV, compressed on the board, at most VGA).
 | `wifi_down`, `wifi_reason` | lost connections since the start, and ESP-IDF's number for the last reason (`s3-1.7` also counts failed attempts to connect) |
 
 The present link rate is not in there: ESP-IDF v6.0 has no function that tells it for ordinary traffic.
+
+## Restart and pairing
+Both cameras, from `motion-14` and `s3-2.5`. The code is in `firmware/common/`: `wireless_update.h`, `pairing.h`, `restart_log.h`.
+
+| Request on port 80 | Answer |
+|---|---|
+| `POST /restart`, no body, paired Pi only | `{"ok":true}`, and 1.5 s later the board restarts. It keeps Wi-Fi, pairing and settings. 403 for others, 409 while an update runs or is on trial (a restart would undo it). `GET /update` says `"can_restart":true` where this works. |
+| `GET /pair?port=N` | The caller becomes the paired Pi, N is the port of its hub: `{"ok":true,"pair":"you"}`. The paired Pi may repeat it at any time. Another address is accepted only after the paired Pi was silent for 60 s, otherwise 409 with `wait_s`, the seconds still missing. |
+| `GET /info` | also `"pair"`: `you`, `other` or `none`, as seen by the caller |
+
+- The restart needs neither the camera chip nor the stream, so it also works while the picture hangs. It can't reach a board without power or Wi-Fi.
+- The Pi counts as heard with each request on port 80 and with each picture that reaches it. The 60 s are shorter than the 120 s a camera gives the Pi on a new network, because behind a second router the Pi arrives from another address.
+- Any device in the home network can pair with a camera whose Pi has been silent for a minute. It gets the settings, but can't install firmware without the Pi's key, and the Pi gets the camera back a minute after the other one stops.
