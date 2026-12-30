@@ -25,6 +25,7 @@ from pathlib import Path
 import fw_update
 import wifi_networks
 import reach
+from notices import Dismissed
 from outages import Outages
 try:
     import setup_camera                        # the "Set up a new camera" wizard
@@ -317,6 +318,28 @@ def set_up(cid, wish):
         rec["name"] = str(wish.get("name") or "").strip()[:40] or rec.get("name", "")
         rec["removed"] = False
     STORE.save()
+    allow(cid)
+
+
+def discover_now():
+    """Has cam_discover.py run at once instead of within two minutes, see esp32cam-discover.path."""
+    try:
+        STATE_FILE.with_name("discover-now").touch()
+    except OSError as e:
+        log("discovery not started, it comes by itself within two minutes:", e)
+
+
+def allow(cid):
+    """Whoever set a camera up on the page needn't allow it once more in the notifications."""
+    try:
+        for path, obj in (("", {"camera": cid, "ip": fw_update._HOSTS.get(cid, ""), "type": "esp32cam"}), (f"/{cid}", {"status": "approved"})):
+            status, answer = call(HUB + "/api/v1/pair-requests" + path, obj)
+            if status not in (200, 202):
+                raise Unreachable(str(answer.get("error") or status))
+        fw_update.record(f"{cid}: allowed, because it was set up on the page")
+        discover_now()
+    except Unreachable as e:
+        log(f"{cid}: has to be allowed in the notifications, the hub did not take it: {e}")
 
 
 def is_removed(cid):
@@ -378,7 +401,7 @@ def camera_json(cid, w):
             "sensor": board.get("sensor") or ("GC0328" if w["push"] else ""),
             "updating": fw_update.updating(cid), "online": is_online(h), "recording": bool(h.get("recording")) and is_online(h), "motion": bool(h.get("motion")),
             "rssi": wifi_networks.signal(cid), **reach.state(cid),
-            "fps": h.get("capture_fps", 0), "viewers": h.get("viewers"), "frame_age_s": h.get("last_frame_age_s"),
+            "pairing": h.get("pairing"), "fps": h.get("capture_fps", 0), "viewers": h.get("viewers"), "frame_age_s": h.get("last_frame_age_s"),
             "width": h.get("width"), "height": h.get("height"),
             "night_now": board.get("night_on"),        # real state when automatic; None: the firmware does not tell (before motion-10, s3-1.6)
             "engines": h.get("engines", {}), "pi_inference_ms": h.get("pi_inference_ms"), "view_ms": h.get("view_ms"),
@@ -410,6 +433,7 @@ def system_json():
 
 SYSTEM = {}
 OUTAGES = Outages(STATE_FILE.with_name("outages.json"))
+DISMISSED = Dismissed(STATE_FILE.with_name("dismissed.json"))
 
 
 SAVING = "recordings"      # stands for all cameras in the list of outages: a disk that has gone away is one outage, not one per camera
@@ -533,7 +557,10 @@ class Handler(BaseHTTPRequestHandler):
                                     "removed": [{"id": c, "name": STORE.cam(c).get("name") or w["name"],
                                                  "online": is_online(h), "recording": bool(h.get("recording"))}
                                                 for c, w in workers().items() if is_removed(c) for h in [HEALTH.get(c, {})]],
-                                    "outages": OUTAGES.recent({SAVING} | {c for c in workers() if not is_removed(c)}), "system": SYSTEM})
+                                    "outages": OUTAGES.recent({SAVING} | {c for c in workers() if not is_removed(c)}),
+                                    "dismissed": DISMISSED.rev, "system": SYSTEM})
+        if p == "/api/v2/dismissed":
+            return self.reply(200, DISMISSED.view())
         if m := WIFI.match(p):
             cam = fw_update.cameras().get(m[1])
             return self.reply(200, wifi_networks.view(m[1], cam)) if cam else self.reply(404, {"error": "camera not found"})
@@ -584,8 +611,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(404, {"error": "camera not found"})
                 others = wifi_networks.command(m[1], cams, obj)
                 return self.reply(200, {"ok": True, "others": others, "wifi": wifi_networks.view(m[1], cams[m[1]])})
+            if p == "/api/v2/dismissed":
+                DISMISSED.change(obj.get("keys"), obj.get("back") is True)
+                return self.reply(200, {"ok": True, **DISMISSED.view()})
             if HUB_SET.match(p):
                 status, out = self.to_hub(p, obj)
+                if status == 200 and out.get("status") == "approved":
+                    fw_update.record(f"{out.get('camera')}: allowed on the page")
+                    discover_now()
                 return self.reply(status, out)
             return self.reply(404, {"error": "not found"})
         except fw_update.Problem as e:

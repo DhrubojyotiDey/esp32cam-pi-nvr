@@ -85,7 +85,7 @@ def restart(cid):
     if not CAN[cid]:
         raise fw_update.Problem("Its firmware can't be restarted from here yet", 409)
     try:
-        code, obj = fw_update.ask(st["host"], "POST", "/restart")
+        code, obj = fw_update.ask(st["host"], "POST", "/restart", timeout=15)      # it answers one request at a time
     except (OSError, http.client.HTTPException):
         raise fw_update.Problem("The camera didn't take the request", 502)
     if code != 200:

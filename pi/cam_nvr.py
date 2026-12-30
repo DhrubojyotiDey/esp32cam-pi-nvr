@@ -527,9 +527,10 @@ _cam_ip = None
 
 
 CAM_ID = _env("CAM_ID", "")
+BOARD_PORT = int(_env("BOARD_PORT", "80"))      # where the camera answers everything but the stream
 
 
-def _is_cam(ip, port=80):
+def _is_cam(ip, port=BOARD_PORT):
     """Camera identity check on port 80 (/info), which is never blocked by the video stream."""
     try:
         with urllib.request.urlopen(f"http://{ip}:{port}/info", timeout=1.2) as r:
@@ -539,7 +540,7 @@ def _is_cam(ip, port=80):
         return False
 
 
-def _who_answers(ip, port=80):
+def _who_answers(ip, port=BOARD_PORT):
     """True: our camera is there. False: nobody, or something else. None: it answers too slowly to tell, so it may be busy."""
     try:
         s = socket.create_connection((ip, port), 2)
@@ -673,14 +674,40 @@ def camera_registry():
     return [{"camera": camera, "port": port} for port, camera in sorted(items.items())]
 
 
+# A camera sends its stream only to the Pi it is paired with, and takes changes, updates and restarts only from there.
+# It knows the Pi by address. So the Pi pairs before every opening of the stream and keeps checking while it runs.
+PAIR = {"state": None, "at": 0.0, "host": None}    # ok, refused (paired with another device), old (its firmware can't), silent
+PAIR_LOCK = threading.Lock()
+PAIR_CHECK, PAIR_RETRY = 600, 30                    # seconds until the next request after a good one, and after a failed one
+
+
 def pair_camera(url):
-    """Tell the camera who we are, so http://<camera-ip>/ redirects to this Pi's live view."""
-    host = urlparse(url).hostname
-    try:
-        with urllib.request.urlopen(f"http://{host}/pair?port=8080", timeout=4) as r:
-            log(f"paired with camera ({r.read(20).decode(errors='replace')})")
-    except Exception as e:
-        log(f"camera pairing skipped: {e}")
+    """Tell the camera who we are, so http://<camera-ip>/ redirects to this Pi's live view. Returns the new state."""
+    host, text = urlparse(url).hostname, ""
+    with PAIR_LOCK:
+        try:
+            with urllib.request.urlopen(f"http://{host}:{BOARD_PORT}/pair?port=8080", timeout=4) as r:
+                answer = r.read(200).decode(errors="replace")
+            # Firmware without /pair may lead to another page. With it, newer cameras answer in JSON, older ones "paired".
+            state = "ok" if '"pair"' in answer or answer.startswith("paired") else "old"
+        except urllib.error.HTTPError as e:
+            state, text = ("refused" if e.code in (403, 409) else "old" if e.code in (404, 405) else "silent"), f"HTTP {e.code}"
+        except Exception as e:
+            state, text = "silent", str(e)
+        if (state, host) != (PAIR["state"], PAIR["host"]):
+            log({"ok": "paired with the camera", "refused": "the camera is paired with another device", "old": "the camera's firmware can't be paired again",
+                 "silent": "camera pairing skipped"}[state] + (f": {text}" if text else ""))
+        PAIR.update(state=state, at=time.monotonic(), host=host)
+        return state
+
+
+def pair_loop():
+    """While the stream runs. Without one, capture_loop pairs before each try."""
+    while not STOP.wait(min(5, PAIR_RETRY / 2)):
+        with S.lock:
+            running = S.raw is not None and time.time() - S.raw_ts < 10
+        if running and PAIR["host"] and not on_hold() and time.monotonic() - PAIR["at"] > (PAIR_CHECK if PAIR["state"] in ("ok", "old") else PAIR_RETRY):
+            pair_camera(f"http://{PAIR['host']}")
 
 
 # ------------------------------------------------------------------ capture (the only camera client)
@@ -998,6 +1025,7 @@ class Handler(BaseHTTPRequestHandler):
                         "width": None if S.raw is None else S.raw.shape[1], "height": None if S.raw is None else S.raw.shape[0],
                         "view_ms": round(S.view_ms, 1),
                         "recording": S.recording and REC.saving(), "paused": on_hold(), "viewers": S.viewers,
+                        "pairing": None if PUSH_MODE or not PAIR["state"] else {"state": PAIR["state"], "age_s": round(time.monotonic() - PAIR["at"])},
                         "ai_posts": S.ai_posts,
                         "engines": {k: {"labels": [d.get("label") for d in v["items"]], "age_s": round(time.time()-v["ts"], 1)} for k,v in S.detections.items()},
                         "pi_model_available": NANODET_MODEL.is_file(),
@@ -1148,7 +1176,15 @@ class Handler(BaseHTTPRequestHandler):
         if PUSH_MODE:
             self._send(404, "application/json", b'{"error":"this board has no web server"}'); return
         try:
-            with urllib.request.urlopen("http://%s%s" % (self._camera_ip(), path), timeout=timeout) as r:
+            url = "http://%s:%d%s" % (self._camera_ip(), BOARD_PORT, path)
+            try:
+                with urllib.request.urlopen(url, timeout=timeout) as r:
+                    return self._send(r.status, "application/json", r.read(4096))
+            except urllib.error.HTTPError as e:
+                # 403: it doesn't take us for its Pi, for example because our address has changed. Pair again, then ask once more.
+                if e.code != 403 or on_hold() or pair_camera(url) != "ok":
+                    return self._send(e.code, "application/json", e.read(4096))
+            with urllib.request.urlopen(url, timeout=timeout) as r:
                 self._send(r.status, "application/json", r.read(4096))
         except urllib.error.HTTPError as e:
             self._send(e.code, "application/json", e.read(4096))
@@ -1353,7 +1389,7 @@ def main():
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
     log(f"camera: {CAM_URL}  storage: {STORAGE}  live view: http://<pi-ip>:{STREAM_PORT}/")
-    for fn in (capture_loop, writer_loop, growth_loop, disk_loop, watchdog):
+    for fn in (capture_loop, writer_loop, growth_loop, disk_loop, watchdog, *(() if PUSH_MODE else (pair_loop,))):
         threading.Thread(target=fn, daemon=True).start()
     srv = ThreadingHTTPServer((BIND_HOST, STREAM_PORT), Handler)
     srv.daemon_threads = True

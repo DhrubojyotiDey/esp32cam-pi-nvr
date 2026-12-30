@@ -1,0 +1,8 @@
+[Unit]
+Description=Looks for cameras at once when one was allowed on the page
+
+[Path]
+PathExists=/var/lib/esp32cam-nvr/discover-now
+
+[Install]
+WantedBy=multi-user.target

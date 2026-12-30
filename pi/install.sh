@@ -28,9 +28,9 @@ done
 sed -e "s|^ExecStart=.*|ExecStart=/usr/bin/python3 /opt/esp32cam-nvr/cam_discover.py|" \
     -e "/^\[Service\]/a Environment=RUN_USER=$RUN_USER\nEnvironment=STORAGE_ROOT=${STORAGE_ROOT:-/mnt/hdd/cam}" \
     "$HERE/esp32cam-discover.service" > /etc/systemd/system/esp32cam-discover.service
-install -m 644 "$HERE/esp32cam-discover.timer" "$HERE/esp32cam-merge.timer" /etc/systemd/system/
+install -m 644 "$HERE/esp32cam-discover.timer" "$HERE/esp32cam-merge.timer" "$HERE/esp32cam-discover.path" /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now esp32cam-discover.timer esp32cam-merge.timer
+systemctl enable --now esp32cam-discover.timer esp32cam-discover.path esp32cam-merge.timer
 
 echo
 echo "Installed. Next:"
