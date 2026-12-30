@@ -417,6 +417,15 @@ static void wn_on_lost(uint8_t reason) {
 }
 static void wn_pi_seen() { wn.ev_pi = true; }
 static bool wn_is_online() { return wn.state == WN_ON || (wn.state == WN_SCAN && wn.why != WN_FIND); }
+// Why the camera is offline, for a new version on trial: "" = it isn't. No names, this is shown to others.
+static void wn_trouble(char* out, size_t n) {
+  out[0] = 0;
+  if (wn_is_online()) return;
+  const int ap = wn.cur >= 0 ? wn_best_ap(wn.net[wn.cur].ssid) : -1;
+  char signal[16] = "not in range";
+  if (ap >= 0) snprintf(signal, sizeof(signal), "%d dBm", wn.found[ap].rssi);
+  snprintf(out, n, "no Wi-Fi, reason %u, %s", (unsigned)wn.ev_reason, signal);
+}
 // How long the camera may be offline before a restart makes sense: a minute, plus the time to try the other networks.
 static uint32_t wn_patience_ms() { return 60000 + (wn.n > 1 ? wn.n * 20000 : 0); }
 

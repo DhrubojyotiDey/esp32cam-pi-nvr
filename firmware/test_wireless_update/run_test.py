@@ -3,8 +3,8 @@
 
   run_test.py --qemu qemu-system-xtensa --images DIR --bootloader BIN --partitions BIN --boot-app0 BIN
 
-DIR holds v1.bin v2.bin v3-crash.bin v4-dark.bin v5-other.bin, built from this folder with the environment variables
-T_VERSION, T_BOARD (testcam, othercam for v5) and T_MODE (0 0 1 2 0). Use the Arduino build's own bootloader and
+DIR holds v1.bin v2.bin v3-crash.bin v4-dark.bin v5-other.bin v6-nowifi.bin, built from this folder with the environment variables
+T_VERSION, T_BOARD (testcam, othercam for v5) and T_MODE (0 0 1 2 0 3). Use the Arduino build's own bootloader and
 partition table, so that the way back to the old version is tested as it is on the camera.
 """
 import hashlib, hmac, socket, time
@@ -82,9 +82,14 @@ try:
         check("update v1 -> v2", r[0] == "done" and s["version"] == "v2" and not s["trial"] and s["last"] == "ok", (r, s))
         check("the wireless update kept the saved Wi-Fi", http("/saved") == "home")
         r = update("v3-crash"); s = state()
-        check("a version that crashes: back to v2", r[0] == "failed" and s["version"] == "v2" and s["last"] == "rolled_back", r)
+        check("a version that crashes: back to v2", r[0] == "failed" and s["version"] == "v2" and s["last"] == "rolled_back"
+              and s.get("failed", "").startswith("restarted during the trial, reset reason "), (r, s))
         r = update("v4-dark"); s = state()
         check("a version without pictures: back to v2", r[0] == "failed" and s["version"] == "v2", r)
+        check("it says why", s.get("failed") == "v4: no pictures", s)
+        r = update("v6-nowifi"); s = state()
+        check("a version that gets no Wi-Fi: back to v2, and it says why", r[0] == "failed" and s["version"] == "v2"
+              and s.get("failed") == "v6: no Wi-Fi, reason 201, -81 dBm", (r, s))
         check("the saved Wi-Fi is still there", http("/saved") == "home")
 
     if a.part != 1:
@@ -109,7 +114,7 @@ try:
               r[0] == 200 and n == (409, "the last update is still on trial"), (r, n))
         power(False); power(True); s = state()
         check("power cut during the trial: back to v2", s["version"] == "v2" and s["last"] == "rolled_back", s)
-        r = update("v1"); s = state(); check("installing an older version works", r[0] == "done" and s["version"] == "v1", r)
+        r = update("v1"); s = state(); check("installing an older version works, the old failure is forgotten", r[0] == "done" and s["version"] == "v1" and "failed" not in s, (r, s))
         check("the saved Wi-Fi survived everything", http("/saved") == "home")
 
         power(False); usb_upload("v2"); power(True)

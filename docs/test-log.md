@@ -783,3 +783,20 @@ ok    starts the new version on trial, and no restart then: it would undo the up
 ```
 
 `firmware/test_restart_log` over 41 starts: `ALL PASSED`, for example `last '3 asked by the Pi after 1234s,1 after ?'`. The emulator has no Wi-Fi and no camera: how long a real camera is away, and that a running stream counts as hearing from the Pi, is still to be seen on the boards.
+
+### 2026-12-31: `motion-14` on the ESP32-CAM, taken back by the board itself
+Started from the page at 04:42:38 IST. File sent 04:43:02, restarting 04:43:04, then no answer: no ping, and four searches of the network found nothing. `motion-13` answered again from 04:48:38 on. `GET /update` at 04:50:39: version `motion-13`, last `rolled_back`, uptime 131 s. `/status`: `reset_reason` 3, `rssi` -81.
+
+A crash would have brought the old version back after seconds, and a hang would have needed the plug. 20 s of trying plus 5 minutes of setup network fit to the second, so it most likely missed its one attempt to join. Nobody looked for the setup network, so this is concluded, not seen. In the emulator the real `motion-14` program went through 8 starts up to the search for the camera without a crash, like `motion-13`.
+
+For `motion-15` and `s3-2.6`, in the emulator (`firmware/test_wireless_update`, both halves `ALL PASSED`):
+
+```
+ok    a version without pictures: back to v2
+ok    it says why                                                   "failed":"v4: no pictures"
+ok    a version that gets no Wi-Fi: back to v2, and it says why     "failed":"v6: no Wi-Fi, reason 201, -81 dBm"
+ok    power cut during the trial: back to v2                        "failed":"restarted during the trial, reset reason ..."
+ok    installing an older version works, the old failure is forgotten
+```
+
+`firmware/test_wifi_networks` passes too. The longer attempts themselves need a real board: the emulator has no Wi-Fi.

@@ -55,7 +55,7 @@ extern "C" {                              // these two lack it
 #else
 #define FW_BOARD   "esp32s3cam-n16r8"   // wireless updates are accepted only for the same board type
 #endif
-#define FW_VERSION "s3-2.5"
+#define FW_VERSION "s3-2.6"
 #ifndef BUILD_DETECT
 #define BUILD_DETECT 1                   // 0 = without face and person detection, for boards with little memory
 #endif
@@ -1217,7 +1217,7 @@ extern "C" void app_main(void)
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     snprintf(g_id, sizeof g_id, "esp32cam-%02x%02x%02x", mac[3], mac[4], mac[5]);
-    static const WirelessUpdate update = {FW_BOARD, FW_VERSION, g_id, from_pi, stop_for_update, camera_works, false, rl_restart};
+    static const WirelessUpdate update = {FW_BOARD, FW_VERSION, g_id, from_pi, stop_for_update, camera_works, false, rl_restart, wn_trouble};
     wu_begin(update);
     settings_load();
     pr_begin(wn_pi_seen);
