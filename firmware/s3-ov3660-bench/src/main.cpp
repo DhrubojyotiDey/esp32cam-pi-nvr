@@ -43,6 +43,8 @@ extern "C" {                              // these two lack it
 #include "esp_mac.h"
 #include "esp_system.h"
 #include "ping/ping_sock.h"
+#include "pairing.h"
+#include "restart_log.h"
 #include "wireless_update.h"
 #include "camera_module.h"
 #include "jpeg_check.h"
@@ -53,7 +55,7 @@ extern "C" {                              // these two lack it
 #else
 #define FW_BOARD   "esp32s3cam-n16r8"   // wireless updates are accepted only for the same board type
 #endif
-#define FW_VERSION "s3-2.4"
+#define FW_VERSION "s3-2.5"
 #ifndef BUILD_DETECT
 #define BUILD_DETECT 1                   // 0 = without face and person detection, for boards with little memory
 #endif
@@ -86,10 +88,6 @@ static int g_night_mode = 0;                  // 0 automatic, 1 on, 2 off
 static int g_fps = 25;                        // upper limit of the stream
 static int g_packets = TCP_SND_BUF / TCP_MSS; // packets a stream may have under way, see set_send_packets
 static int g_video = 0;                       // 1: the stream goes in Wi-Fi's video class, which gets air time sooner
-// Pi hub address: the pairing entry the NVR firmware saved (NVS "pair": ip, port). Person detections are
-// POSTed to http://<ip>:<port>/api/v1/detections so the hub's doorbell alerts can use them.
-static char g_hub_ip[40] = "";
-static int g_hub_port = 8080;
 static char g_id[24];                         // esp32cam-xxxxxx, from the MAC address
 static char g_post_body[768];
 static TaskHandle_t g_post_task = nullptr;
@@ -106,12 +104,6 @@ static const Saved SAVED[] = {
 static void settings_load(void)
 {
     nvs_handle_t h;
-    if (nvs_open("pair", NVS_READONLY, &h) == ESP_OK) {
-        size_t l = sizeof g_hub_ip; int32_t pv;
-        if (nvs_get_str(h, "ip", g_hub_ip, &l) != ESP_OK) g_hub_ip[0] = 0;
-        if (nvs_get_i32(h, "port", &pv) == ESP_OK && pv > 0) g_hub_port = pv;
-        nvs_close(h);
-    }
     if (nvs_open("s3bench", NVS_READONLY, &h) != ESP_OK) return;
     int32_t v;
     if (nvs_get_i32(h, "fs", &v) == ESP_OK) g_fs = (framesize_t)v;
@@ -172,21 +164,6 @@ static uint8_t *g_enc_buf = nullptr;
 static int g_enc_cap = 0;
 
 static bool camera_works(void) { return c_cap >= 20; }
-// The Pi's address was saved by the first firmware's pairing. Without one, everybody counts as the Pi until the
-// first update key has been handed over.
-static bool from_pi(httpd_req_t *req)
-{
-    if (!g_hub_ip[0]) return true;
-    struct sockaddr_in6 a; socklen_t n = sizeof a;
-    if (getpeername(httpd_req_to_sockfd(req), (struct sockaddr *)&a, &n)) return false;
-    char ip[16];
-    const uint8_t *b = a.sin6_family == AF_INET6 ? (const uint8_t *)&a.sin6_addr + 12
-                                                 : (const uint8_t *)&((struct sockaddr_in *)&a)->sin_addr;
-    snprintf(ip, sizeof ip, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
-    if (strcmp(ip, g_hub_ip)) return false;
-    wn_pi_seen();
-    return true;
-}
 
 static const char *fs_name(framesize_t f)
 {
@@ -463,11 +440,12 @@ static void post_task(void *)
     char url[96], body[768];
     while (1) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        if (!g_hub_ip[0]) continue;
+        char ip[16]; int port;
+        if (!pr_get(ip, sizeof ip, &port)) continue;
         xSemaphoreTake(g_mux, portMAX_DELAY);
         strlcpy(body, g_post_body, sizeof body);
         xSemaphoreGive(g_mux);
-        snprintf(url, sizeof url, "http://%s:%d/api/v1/detections", g_hub_ip, g_hub_port);
+        snprintf(url, sizeof url, "http://%s:%d/api/v1/detections", ip, port);
         esp_http_client_config_t hc = {};
         hc.url = url; hc.method = HTTP_METHOD_POST; hc.timeout_ms = 1500;
         esp_http_client_handle_t cl = esp_http_client_init(&hc);
@@ -693,6 +671,8 @@ static esp_err_t stream_handler(httpd_req_t *req)
     uint8_t *buf = nullptr; size_t cap = 0; uint32_t seq = 0;
     char hdr[ROOM];
     int packets = TCP_SND_BUF / TCP_MSS, video = 0;
+    char who[16] = "";
+    pr_peer(req, who, sizeof who);
     from_pi(req);                                    // anyone may watch, but the Pi's recorder counts for wifi_networks.h
     bool ok = send_all(fd, (const uint8_t *)HEAD, sizeof HEAD - 1);
     g_clients++;
@@ -723,7 +703,7 @@ static esp_err_t stream_handler(httpd_req_t *req)
         nodelay = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof nodelay);
         if (ok && tail) ok = send_all(fd, p + all - tail, tail);
-        if (ok) c_sent++;
+        if (ok) { c_sent++; pr_heard(who); }
     }
     g_clients--;
     free(buf);
@@ -767,9 +747,6 @@ static uint32_t c_wifi_down = 0;            // connections to the router lost si
 static int g_wifi_reason = 0;               // why the last one was lost (wifi_err_reason_t)
 static volatile bool g_wifi_up = false;
 static volatile bool g_try_watchdog = false;
-static const char *g_restart_why = "";      // when the firmware itself restarted the board, see link_watch
-static uint32_t g_starts = 0;               // since the first upload of s3-2.1, see remember_start
-static char g_last_starts[160] = "";
 static const char *wifi_mode(void)          // what was agreed with the router
 {
     wifi_phy_mode_t m;
@@ -807,6 +784,8 @@ static esp_err_t status_handler(httpd_req_t *req)
     xSemaphoreGive(g_mux);
     int rssi = 0;
     esp_wifi_sta_get_rssi(&rssi);
+    char hub[16]; int hub_port;
+    pr_get(hub, sizeof hub, &hub_port);
     uint8_t channel = 0; wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
     esp_wifi_get_channel(&channel, &second);
     const size_t max = 3900;                    // the Pi reads up to 4096
@@ -829,7 +808,7 @@ static esp_err_t status_handler(httpd_req_t *req)
         g_id, g_board ? g_board->name : "", g_sensor, rssi, fc, fsent, c_last_bytes / 1024.0f, g_night.on ? "true" : "false",
         g_night.gain, g_light, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (long long)(now / 1000000),
         wifi_mode(), channel, (unsigned long)c_wifi_down, g_wifi_reason, kbps, wait, g_packets, g_video,
-        (int)esp_reset_reason(), g_restart_why, (unsigned long)g_starts, g_last_starts,
+        (int)esp_reset_reason(), rl_why, (unsigned long)rl_starts, rl_last,
         (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
         fs_name(g_fs), w, h, g_q, g_xclk_mhz, g_clock, g_line, g_out, g_fb, fc, fsent, (unsigned long)c_cap, (unsigned long)c_sent,
@@ -844,7 +823,7 @@ static esp_err_t status_handler(httpd_req_t *req)
         s ? s->status.aec : 0, s ? s->status.aec2 : 0, s ? s->status.ae_level : 0, s ? s->status.aec_value : 0,
         s ? s->status.agc : 0, s ? s->status.agc_gain : 0, s ? s->status.gainceiling : 0, s ? s->status.lenc : 0,
         s ? s->status.bpc : 0, s ? s->status.wpc : 0, s ? s->status.raw_gma : 0, s ? s->status.denoise : 0,
-        s ? s->status.hmirror : 0, s ? s->status.vflip : 0, g_hub_ip, g_hub_port, (unsigned long)c_post_ok,
+        s ? s->status.hmirror : 0, s ? s->status.vflip : 0, hub, hub_port, (unsigned long)c_post_ok,
         (unsigned long)c_post_fail,
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
         (long long)(now / 1000000));
@@ -933,9 +912,9 @@ static esp_err_t forbidden(httpd_req_t *req)
 
 static esp_err_t info_handler(httpd_req_t *req)
 {
-    char out[256];
-    snprintf(out, sizeof out, "{\"type\":\"esp32cam\",\"id\":\"%s\",\"stream_port\":81,\"board\":\"%s\",\"sensor\":\"%s\",\"fw\":\"" FW_VERSION "\"}",
-             g_id, g_board ? g_board->name : "", g_sensor);
+    char out[320];                               // the Pi may read only 400 bytes of it
+    snprintf(out, sizeof out, "{\"type\":\"esp32cam\",\"id\":\"%s\",\"stream_port\":81,\"board\":\"%s\",\"sensor\":\"%s\",\"fw\":\"" FW_VERSION "\",\"pair\":\"%s\"}",
+             g_id, g_board ? g_board->name : "", g_sensor, pr_info(req));
     return send_json(req, out);
 }
 
@@ -1045,6 +1024,7 @@ static void http_start(void)
         httpd_uri_t u4 = {}; u4.uri = "/detect"; u4.method = HTTP_POST; u4.handler = detect_handler;
         httpd_register_uri_handler(h, &u4);
         wu_register(h);
+        pr_register(h);
         wn_register(h, from_pi);
     }
     httpd_config_t c2 = HTTPD_DEFAULT_CONFIG();
@@ -1068,10 +1048,6 @@ static void http_start(void)
 #define HTTP_STUCK_S 120
 static volatile uint32_t g_router = 0;       // its address
 static volatile int g_router_seen = -1;      // when it last answered, in seconds since the start; -1 = never
-RTC_NOINIT_ATTR static char s_why[32];       // survives a restart, but holds anything after a power cut
-RTC_NOINIT_ATTR static uint32_t s_why_set;
-static const uint32_t WHY_SET = 0x57485953;
-RTC_NOINIT_ATTR static uint32_t s_ran, s_ran_check;   // how long this run has lasted, in seconds, for the start after it
 static int s_down, s_sent;                   // when Wi-Fi was last there, and when picture data last left
 static int s_picture = -1;                   // when the last new picture came, -1 = none so far
 static volatile int g_http_asked = -1;       // since when the server on port 80 owes an answer, -1 = it doesn't
@@ -1084,30 +1060,23 @@ extern "C" void dog_start(int seconds);
 extern "C" void dog_feed(void);
 static volatile int g_main_seen = 0;         // when the main loop last came round, in seconds since the start
 
-static void restart_because(const char *why) // prints nothing: a task that hangs with the console would stop it
-{
-    strlcpy(s_why, why, sizeof s_why);
-    s_why_set = WHY_SET;
-    esp_unregister_shutdown_handler((shutdown_handler_t)esp_wifi_stop);   // would wait for ever if Wi-Fi itself is stuck
-    esp_restart();
-}
 static void link_watch(void *)               // every 5 s from a timer; calls nothing that waits for Wi-Fi or the network
 {
     static uint32_t bytes = 0;
     const int now = seconds();
-    s_ran = now; s_ran_check = ~(uint32_t)now;
+    rl_tick(now);
     if (now - g_main_seen < LINK_LOST_S) dog_feed();
     if (g_wifi_up || !wn.n || g_updating || wu_trial) s_down = now;
     if (bytes != c_sent_bytes || !g_wifi_up || g_updating || wu_trial) { bytes = c_sent_bytes; s_sent = now; }
-    if (now - s_down >= (int)(wn_patience_ms() / 1000)) restart_because("no Wi-Fi");
-    if (g_router_seen >= 0 && now - g_router_seen >= LINK_LOST_S && now - s_sent >= LINK_LOST_S) restart_because("connection stuck");
+    if (now - s_down >= (int)(wn_patience_ms() / 1000)) rl_restart("no Wi-Fi");
+    if (g_router_seen >= 0 && now - g_router_seen >= LINK_LOST_S && now - s_sent >= LINK_LOST_S) rl_restart("connection stuck");
     // A connection that comes and goes keeps putting off the two above. So also after three minutes more than Wi-Fi is
     // given to come back, without an answer from the router and without picture data getting out.
     static int proof = 0;
     static uint32_t sent = 0;
     if (sent != c_sent_bytes || g_updating || wu_trial || !wn.n || g_router_seen < 0) { sent = c_sent_bytes; proof = now; }
     if (g_router_seen > proof) proof = g_router_seen;
-    if (now - proof >= (int)(wn_patience_ms() / 1000) + 180) restart_because("no connection");
+    if (now - proof >= (int)(wn_patience_ms() / 1000) + 180) rl_restart("no connection");
     static uint32_t pictures = 0;
     static bool again = false;
     if (pictures != c_cap) { pictures = c_cap; s_picture = now; again = false; }
@@ -1116,10 +1085,10 @@ static void link_watch(void *)               // every 5 s from a timer; calls no
         g_http_asked = -1;
         return;
     }
-    if (s_picture >= 0 && now - s_picture >= LINK_LOST_S) restart_because("no pictures");
+    if (s_picture >= 0 && now - s_picture >= LINK_LOST_S) rl_restart("no pictures");
     if (s_picture >= 0 && now - s_picture >= NO_PICTURE_S && !again) { again = true; g_reinit = true; }
     const int asked = g_http_asked;
-    if (asked >= 0 && now - asked >= HTTP_STUCK_S) restart_because("web server stuck");
+    if (asked >= 0 && now - asked >= HTTP_STUCK_S) rl_restart("web server stuck");
 }
 static void http_poll(void)                 // every 5 s from the main loop: asks the server for a sign of life
 {
@@ -1143,45 +1112,9 @@ static void link_poll(void)                 // every 5 s from the main loop: kee
     if (esp_ping_new_session(&c, &cb, &ping) != ESP_OK) { ping = nullptr; return; }
     if (esp_ping_start(ping) == ESP_OK) asked = router;
 }
-// Keeps the reasons of the last starts in flash, the newest first: reset reason, why if the firmware did it itself, and
-// how long the run before had lasted. After a power cut that is what remember_alive noted last: ">1200s" is between 1200
-// and 1500 s. So a camera that was found silent tells whether it had stopped at that moment or gone on without a network.
-static void remember_alive(void)             // every 5 minutes from the main loop
-{
-    nvs_handle_t h;
-    if (nvs_open("starts", NVS_READWRITE, &h) != ESP_OK) return;
-    nvs_set_u32(h, "alive", seconds());
-    nvs_commit(h); nvs_close(h);
-}
-static void remember_start(void)
-{
-    char was[sizeof g_last_starts] = "", ran[16] = "?";
-    nvs_handle_t h;
-    if (nvs_open("starts", NVS_READWRITE, &h) != ESP_OK) return;
-    size_t l = sizeof was;
-    if (nvs_get_str(h, "last", was, &l) != ESP_OK) was[0] = 0;
-    nvs_get_u32(h, "n", &g_starts);
-    uint32_t alive;
-    if (esp_reset_reason() != ESP_RST_POWERON && s_ran == ~s_ran_check) snprintf(ran, sizeof ran, "%lus", (unsigned long)s_ran);
-    else if (nvs_get_u32(h, "alive", &alive) == ESP_OK) snprintf(ran, sizeof ran, ">%lus", (unsigned long)alive);
-    nvs_set_u32(h, "alive", 0);
-    s_ran_check = s_ran;                      // not valid until link_watch has run
-    int n = snprintf(g_last_starts, sizeof g_last_starts, "%d%s%s after %s", (int)esp_reset_reason(), *g_restart_why ? " " : "",
-                     g_restart_why, ran);
-    for (char *p = strtok(was, ","); p; p = strtok(nullptr, ",")) {     // as many of the older ones as fit
-        if (n + strlen(p) + 2 > sizeof g_last_starts) break;
-        n += snprintf(g_last_starts + n, sizeof g_last_starts - n, ",%s", p);
-    }
-    nvs_set_u32(h, "n", ++g_starts);
-    nvs_set_str(h, "last", g_last_starts);
-    nvs_commit(h); nvs_close(h);
-}
 static void link_watch_start(void)
 {
-    static char why[sizeof s_why];
-    if (esp_reset_reason() == ESP_RST_SW && s_why_set == WHY_SET) { strlcpy(why, s_why, sizeof why); g_restart_why = why; }
-    s_why_set = 0;
-    remember_start();
+    rl_begin();
     s_down = s_sent = seconds();
     g_main_seen = s_down;
     esp_timer_create_args_t a = {};
@@ -1266,7 +1199,7 @@ static void wifi_start(void)
     esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi, nullptr);
     esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi, nullptr);
     wn_begin({radio_join, [] { esp_wifi_connect(); }, radio_scan, radio_scanned, radio_link,
-              [] { return g_hub_ip[0] != 0; }, [] { return wu_trial || g_updating; }}, g_id);
+              pr_paired, [] { return wu_trial || g_updating; }}, g_id);
     printf(wn.n ? "WIFI_FROM_NVS\n" : "NEED_WIFI (no saved Wi-Fi in NVS)\n");
     esp_wifi_set_mode(WIFI_MODE_STA);
     esp_wifi_set_ps(WIFI_PS_NONE);
@@ -1284,13 +1217,13 @@ extern "C" void app_main(void)
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     snprintf(g_id, sizeof g_id, "esp32cam-%02x%02x%02x", mac[3], mac[4], mac[5]);
-    static const WirelessUpdate update = {FW_BOARD, FW_VERSION, g_id, from_pi, stop_for_update, camera_works};
+    static const WirelessUpdate update = {FW_BOARD, FW_VERSION, g_id, from_pi, stop_for_update, camera_works, false, rl_restart};
     wu_begin(update);
     settings_load();
+    pr_begin(wn_pi_seen);
     wifi_start();
     link_watch_start();
     xTaskCreatePinnedToCore(cap_task, "cap", 6144, nullptr, 6, nullptr, 0);
-    printf("HUB %s:%d\n", g_hub_ip[0] ? g_hub_ip : "(none)", g_hub_port);
     xTaskCreatePinnedToCore(post_task, "post", 6144, nullptr, 2, &g_post_task, 0);
     xTaskCreatePinnedToCore(det_task, "det", 16384, nullptr, 3, nullptr, 1);
     http_start();
@@ -1302,7 +1235,7 @@ extern "C" void app_main(void)
         wn_tick(esp_timer_get_time() / 1000);        // also during an update, to come back after a short loss
         if (g_updating) continue;
         if (turn % 20) continue;                     // the rest every 5 s
-        if (turn % 1200 == 0) remember_alive();
+        if (turn % 1200 == 0) rl_alive(seconds());
         wu_poll();
         link_poll();
         http_poll();

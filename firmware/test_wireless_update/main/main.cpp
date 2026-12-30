@@ -9,12 +9,15 @@
 #include "nvs_flash.h"
 #include "rom/crc.h"
 #define WU_TRIAL_MS 15000
+#define PR_SILENT_S 12       // the emulated board needs 5 s to get its address
+#define PR_TEST_HEADER "X-From"
+#include "pairing.h"
+#include "restart_log.h"
 #include "wireless_update.h"
 
 static struct { template <class... A> void printf(const char* f, A... a) { ::printf(f, a...); } void println(const char* s) { puts(s); } } Serial;
 #include "clean.inc"
 
-static bool from_pi(httpd_req_t*) { return true; }
 static void stop_camera() { puts("camera stopped"); }
 static bool healthy() { return T_MODE != 2 && esp_timer_get_time() > 2000000; }
 
@@ -29,7 +32,8 @@ static esp_err_t saved(httpd_req_t* req) {
   }
   return httpd_resp_sendstr(req, v);
 }
-static esp_err_t reboot(httpd_req_t* req) { httpd_resp_sendstr(req, "ok"); wu_restart_soon(); return ESP_OK; }
+static esp_err_t info(httpd_req_t* req) { return httpd_resp_sendstr(req, pr_info(req)); }
+static esp_err_t reboot(httpd_req_t* req) { httpd_resp_sendstr(req, "ok"); wu_restart_soon("test"); return ESP_OK; }
 
 extern "C" void app_main() {
   puts(WU_FILE_TAG(T_BOARD, T_VERSION));
@@ -38,8 +42,10 @@ extern "C" void app_main() {
   static char id[24]; uint8_t mac[6];
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
   snprintf(id, sizeof(id), "esp32cam-%02x%02x%02x", mac[3], mac[4], mac[5]);
-  static const WirelessUpdate update = {T_BOARD, T_VERSION, id, from_pi, stop_camera, healthy};
+  static const WirelessUpdate update = {T_BOARD, T_VERSION, id, from_pi, stop_camera, healthy, false, rl_restart};
   wu_begin(update);
+  rl_begin();
+  pr_begin(nullptr);
   esp_netif_init(); esp_event_loop_create_default();
   esp_netif_config_t nc = ESP_NETIF_DEFAULT_ETH();
   esp_netif_t* nif = esp_netif_new(&nc);
@@ -53,6 +59,8 @@ extern "C" void app_main() {
   httpd_config_t c = HTTPD_DEFAULT_CONFIG(); c.stack_size = 6144; c.max_uri_handlers = 12; c.max_open_sockets = 3; c.lru_purge_enable = true;
   httpd_handle_t s = NULL; ESP_ERROR_CHECK(httpd_start(&s, &c));
   wu_register(s);
+  pr_register(s);
+  httpd_uri_t i = {"/info", HTTP_GET, info, NULL}; httpd_register_uri_handler(s, &i);
   httpd_uri_t a = {"/saved", HTTP_GET, saved, NULL}, b = {"/saved", HTTP_POST, saved, NULL}, r = {"/reboot", HTTP_POST, reboot, NULL};
   httpd_register_uri_handler(s, &a); httpd_register_uri_handler(s, &b); httpd_register_uri_handler(s, &r);
   for (;;) {

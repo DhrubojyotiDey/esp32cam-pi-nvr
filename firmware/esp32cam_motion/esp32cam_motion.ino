@@ -63,11 +63,13 @@ extern "C" {
 #include "esp_partition.h"
 #include "nvs_flash.h"
 #include "rom/crc.h"
+#include "pairing.h"
+#include "restart_log.h"
 #include "wireless_update.h"
 #include "camera_module.h"
 
 // ---------------- SETTINGS ----------------
-#define FW_VERSION        "motion-13"
+#define FW_VERSION        "motion-14"
 #ifdef BUILD_BOARD                                // built by the Pi for one board, see camera_module.h
 #define FW_BOARD          BUILD_BOARD
 #else
@@ -435,14 +437,6 @@ static volatile int      g_packets = 0;       // packets in flight allowed on th
 static volatile uint32_t g_last_len = 0, g_dropped = 0;
 static float             g_fps_cam = 0, g_fps_sent = 0;
 
-static char g_pi_ip[40] = ""; static int g_pi_port = 0;   // paired Pi (set by /pair, stored on the board)
-
-static void get_pi(char* ip, size_t n, int* port) {
-  portENTER_CRITICAL(&g_mux);
-  strlcpy(ip, g_pi_ip, n); *port = g_pi_port;
-  portEXIT_CRITICAL(&g_mux);
-}
-
 static void make_host() {
   char b[24]; uint64_t m = ESP.getEfuseMac();
   snprintf(b, sizeof(b), "esp32cam-%02x%02x%02x", (unsigned)((m >> 24) & 0xFF), (unsigned)((m >> 32) & 0xFF), (unsigned)((m >> 40) & 0xFF));
@@ -796,9 +790,8 @@ static void motion_feed(const uint8_t* grid) {
 }
 
 static bool post_motion(bool moving) {
-  char ip[40]; int port;
-  get_pi(ip, sizeof(ip), &port);
-  if (!ip[0] || !port || WiFi.status() != WL_CONNECTED) return false;
+  char ip[16]; int port;
+  if (!pr_get(ip, sizeof(ip), &port) || WiFi.status() != WL_CONNECTED) return false;
   MBox b[MAX_BOXES]; int n = 0;
   if (moving) {
     portENTER_CRITICAL(&g_mux); memcpy(b, g_box, sizeof(b)); n = g_boxes; portEXIT_CRITICAL(&g_mux);
@@ -888,7 +881,7 @@ static void camera_task(void*) {
     if (!fb) {
       Serial.printf("camera: no picture (%d)\n", ++fails);
       if (fails == 2 && g_zoom != 100) set_zoom(100, 50, 50);
-      if (fails >= 5) { Serial.println("camera: giving up, restarting the board"); delay(200); ESP.restart(); }
+      if (fails >= 5) { Serial.println("camera: giving up, restarting the board"); delay(200); rl_restart("no pictures"); }
       continue;
     }
     fails = 0;
@@ -939,33 +932,9 @@ static bool start_pipeline() {
 }
 
 // ======================= HTTP helpers =======================
-static bool peer_ip(httpd_req_t* req, char* out, size_t n) {
-  struct sockaddr_in6 addr; socklen_t len = sizeof(addr);
-  int fd = httpd_req_to_sockfd(req);
-  if (getpeername(fd, (struct sockaddr*)&addr, &len) != 0) return false;
-  if (addr.sin6_family == AF_INET6) {            // IPv4-mapped address: last 4 bytes
-    uint8_t* b = (uint8_t*)&addr.sin6_addr.un.u32_addr[3];
-    snprintf(out, n, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
-  } else {
-    struct sockaddr_in* a4 = (struct sockaddr_in*)&addr;
-    inet_ntoa_r(a4->sin_addr, out, n);
-  }
-  return true;
-}
-
-// True for the paired Pi, and for everybody while the board is not paired yet.
-static bool from_pi(httpd_req_t* req) {
-  char pi[40], who[40]; int port;
-  get_pi(pi, sizeof(pi), &port);
-  if (!pi[0]) return true;
-  if (!peer_ip(req, who, sizeof(who)) || strcmp(pi, who)) return false;
-  wn_pi_seen();
-  return true;
-}
-
 static esp_err_t send_to_pi_page(httpd_req_t* req) {
-  char ip[40], url[64]; int port;
-  get_pi(ip, sizeof(ip), &port);
+  char ip[16], url[64]; int port;
+  pr_get(ip, sizeof(ip), &port);
   snprintf(url, sizeof(url), "http://%s:%d/", ip, port);
   httpd_resp_set_status(req, "302 Found");
   httpd_resp_set_hdr(req, "Location", url);
@@ -1008,6 +977,8 @@ static bool send_all(int fd, const uint8_t* p, size_t n) {
 
 static esp_err_t stream_handler(httpd_req_t* req) {
   if (!from_pi(req)) return send_to_pi_page(req);
+  char who[16] = "";
+  pr_peer(req, who, sizeof(who));
   if (g_streaming || g_updating) {  // only one consumer allowed
     httpd_resp_set_status(req, "503 Service Unavailable");
     return httpd_resp_send(req, "busy: one client only", HTTPD_RESP_USE_STRLEN);
@@ -1047,7 +1018,7 @@ static esp_err_t stream_handler(httpd_req_t* req) {
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
     if (ok && tail) ok = send_all(fd, p + n - tail, tail);
     slot_release(k);
-    if (ok) g_sent_n = g_sent_n + 1;
+    if (ok) { g_sent_n = g_sent_n + 1; pr_heard(who); }
   }
   g_streaming = false;
   Serial.println("stream: ended");
@@ -1086,52 +1057,23 @@ static void start_stream_server() {
   httpd_uri_t snap_uri   = {"/snap",   HTTP_GET, snap_handler,   NULL};
   httpd_uri_t index_uri  = {"/",       HTTP_GET, index_handler,  NULL};
   httpd_handle_t h = NULL;
-  if (httpd_start(&h, &cfg) != ESP_OK) { Serial.println("httpd_start (stream) failed"); ESP.restart(); }
+  if (httpd_start(&h, &cfg) != ESP_OK) { Serial.println("httpd_start (stream) failed"); rl_restart("stream server failed"); }
   httpd_register_uri_handler(h, &stream_uri);
   httpd_register_uri_handler(h, &snap_uri);
   httpd_register_uri_handler(h, &index_uri);
 }
 
 // ======================= control server (port 80, normal mode) =======================
-static void load_pairing() {
-  Preferences p; p.begin("pair", true);
-  strlcpy(g_pi_ip, p.getString("ip", "").c_str(), sizeof(g_pi_ip));
-  g_pi_port = p.getInt("port", 0);
-  p.end();
-}
-
 static esp_err_t landing_handler(httpd_req_t* req) {
-  char ip[40]; int port;
-  get_pi(ip, sizeof(ip), &port);
-  if (ip[0] && port) return send_to_pi_page(req);
+  if (pr_paired()) return send_to_pi_page(req);
   httpd_resp_set_type(req, "text/plain");
   return httpd_resp_send(req, "ESP32-CAM is online but not paired with the Pi yet. The Pi pairs automatically when it connects.\n", HTTPD_RESP_USE_STRLEN);
-}
-
-static esp_err_t pair_handler(httpd_req_t* req) {
-  char ip[40] = {0}, cur[40]; int cur_port;
-  if (!peer_ip(req, ip, sizeof(ip))) { httpd_resp_send_500(req); return ESP_FAIL; }
-  int port = 8081;
-  char q[64], v[8];
-  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK && httpd_query_key_value(q, "port", v, sizeof(v)) == ESP_OK) port = atoi(v);
-  if (port < 1 || port > 65535) port = 8081;
-  get_pi(cur, sizeof(cur), &cur_port);
-  if (strcmp(cur, ip) || cur_port != port) {
-    portENTER_CRITICAL(&g_mux);
-    strlcpy(g_pi_ip, ip, sizeof(g_pi_ip)); g_pi_port = port;
-    portEXIT_CRITICAL(&g_mux);
-    Preferences p; p.begin("pair", false); p.putString("ip", ip); p.putInt("port", port); p.end();
-    Serial.printf("paired with Pi %s:%d\n", ip, port);
-  }
-  from_pi(req);                                          // tells wifi_networks.h that the Pi is here
-  httpd_resp_set_type(req, "text/plain");
-  return httpd_resp_send(req, "paired", HTTPD_RESP_USE_STRLEN);
 }
 
 // The Pi reads only the first 400 bytes of /info, so keep it short. Details are in /status.
 static esp_err_t info_handler(httpd_req_t* req) {
   return send_json(req, "{\"type\":\"esp32cam\",\"id\":\"" + g_host + "\",\"ip\":\"" + WiFi.localIP().toString() +
-                        "\",\"stream_port\":81,\"board\":\"" + g_board->name + "\",\"sensor\":\"" + g_sensor + "\",\"fw\":\"" FW_VERSION "\"}");
+                        "\",\"stream_port\":81,\"board\":\"" + g_board->name + "\",\"sensor\":\"" + g_sensor + "\",\"fw\":\"" FW_VERSION "\",\"pair\":\"" + pr_info(req) + "\"}");
 }
 
 static String status_json() {
@@ -1142,7 +1084,7 @@ static String status_json() {
     for (uint8_t r : g_picture_regs) { snprintf(hex, sizeof(hex), "%02x", r); regs += hex; }
     regs += "\"";
   }
-  String j; j.reserve(950);
+  String j; j.reserve(1200);
   j = "{\"id\":\"" + g_host + "\",\"fw\":\"" FW_VERSION "\",\"board\":\"" + g_board->name + "\",\"chip\":\"" + ESP.getChipModel() + "\",\"sensor\":\"" + g_sensor + "\",\"camera_makes_jpeg\":" + (g_raw ? "false" : "true") +
       ",\"width\":" + g_w + ",\"height\":" + g_h + ",\"fps_camera\":" + String(g_fps_cam, 1) + ",\"fps_sent\":" + String(g_fps_sent, 1) +
       ",\"jpeg_kb\":" + String(g_last_len / 1024.0f, 1) + ",\"encode_ms\":" + String(g_encode_us / 1000.0f, 1) +
@@ -1151,7 +1093,8 @@ static String status_json() {
       ",\"motion_events\":" + g_motion_events + ",\"motion_ms\":" + String(g_motion_us / 1000.0f, 1) +
       ",\"reports_ok\":" + g_posts_ok + ",\"reports_failed\":" + g_posts_bad +
       ",\"rssi\":" + WiFi.RSSI() + ",\"free_heap\":" + ESP.getFreeHeap() + ",\"min_heap\":" + ESP.getMinFreeHeap() +
-      ",\"free_psram\":" + ESP.getFreePsram() + ",\"uptime_s\":" + (millis() / 1000) + ",\"reset_reason\":" + (int)esp_reset_reason() + regs + "}";
+      ",\"free_psram\":" + ESP.getFreePsram() + ",\"uptime_s\":" + (millis() / 1000) + ",\"reset_reason\":" + (int)esp_reset_reason() +
+      ",\"restart_why\":\"" + rl_why + "\",\"starts\":" + rl_starts + ",\"last_starts\":\"" + rl_last + "\"" + regs + "}";
   return j;
 }
 
@@ -1238,20 +1181,20 @@ static void start_control_server() {
   cfg.ctrl_port = 32770;
   cfg.stack_size = 6144;
   cfg.max_open_sockets = 3;
-  cfg.max_uri_handlers = 14;
+  cfg.max_uri_handlers = 16;
   cfg.lru_purge_enable = true;
   cfg.uri_match_fn = httpd_uri_match_wildcard;
   static const httpd_uri_t uris[] = {
     {"/info",     HTTP_GET, info_handler,     NULL},
     {"/snap",     HTTP_GET, snap_handler,     NULL},
-    {"/pair",     HTTP_GET, pair_handler,     NULL},
     {"/status",   HTTP_GET, status_handler,   NULL},
     {"/settings", HTTP_GET, settings_handler, NULL},
     {"/ai",       HTTP_GET, ai_handler,       NULL},
     {"/*",        HTTP_GET, landing_handler,  NULL}};     // must be last
   httpd_handle_t h = NULL;
-  if (httpd_start(&h, &cfg) != ESP_OK) { Serial.println("httpd_start (control) failed"); ESP.restart(); }
+  if (httpd_start(&h, &cfg) != ESP_OK) { Serial.println("httpd_start (control) failed"); rl_restart("web server failed"); }
   wu_register(h);                                       // before the "/*" entry
+  pr_register(h);
   wn_register(h, from_pi);
   for (const httpd_uri_t& u : uris) httpd_register_uri_handler(h, &u);
 }
@@ -1594,7 +1537,7 @@ static void start_portal() {
   cfg.lru_purge_enable = true;
 
   httpd_handle_t h = NULL;
-  if (httpd_start(&h, &cfg) != ESP_OK) { Serial.println("httpd_start (portal) failed"); ESP.restart(); }
+  if (httpd_start(&h, &cfg) != ESP_OK) { Serial.println("httpd_start (portal) failed"); rl_restart("setup page failed"); }
   httpd_uri_t root    = {"/",       HTTP_GET,  portal_root,     NULL};
   httpd_uri_t scan    = {"/scan",   HTTP_GET,  portal_scan,     NULL};
   httpd_uri_t rescan  = {"/rescan", HTTP_GET,  portal_rescan,   NULL};
@@ -1643,12 +1586,11 @@ static bool radio_link(WnLink* out) {
   memcpy(out->bssid, ap.bssid, 6);
   return true;
 }
-static bool radio_paired() { char ip[40]; int port; get_pi(ip, sizeof(ip), &port); return ip[0] != 0; }
 static bool radio_hold() { return wu_trial || g_updating; }
 
 // Joins one of the saved networks. False = none saved, or none works.
 static bool try_saved_wifi(uint32_t timeout_ms) {
-  wn_begin({radio_join, radio_again, radio_scan, radio_scanned, radio_link, radio_paired, radio_hold}, g_host.c_str());
+  wn_begin({radio_join, radio_again, radio_scan, radio_scanned, radio_link, pr_paired, radio_hold}, g_host.c_str());
   g_has_creds = wn.n > 0;
   if (!g_has_creds) return false;
   WiFi.mode(WIFI_STA);
@@ -1737,25 +1679,26 @@ void setup() {
   Serial.printf("\nESP32-CAM firmware %s, camera id: %s\n", FW_VERSION, g_host.c_str());
   Serial.println(FW_FILE_TAG);
   clean_after_upload();
-  static const WirelessUpdate update = {FW_BOARD, FW_VERSION, g_host.c_str(), from_pi, stop_for_update, camera_works};
+  static const WirelessUpdate update = {FW_BOARD, FW_VERSION, g_host.c_str(), from_pi, stop_for_update, camera_works, false, rl_restart};
   wu_begin(update);
+  rl_begin();
   if (!psramFound()) {
     Serial.println("NO PSRAM found. This sketch needs it: choose the board \"AI Thinker ESP32-CAM\" in Tools > Board.");
     delay(15000);
-    ESP.restart();
+    rl_restart("no PSRAM");
   }
+  pr_begin(wn_pi_seen);
   g_sensor_lock = xSemaphoreCreateMutex();
   load_settings();
   if (!init_camera()) {
     Serial.println("camera init failed");
     diag_camera();
     delay(15000);
-    ESP.restart();
+    rl_restart("camera not found");
   }
   apply_sensor_settings();
   if (!try_saved_wifi(20000)) { start_portal(); return; }
-  load_pairing();
-  if (!start_pipeline()) { Serial.println("start failed, restarting in 15 s"); delay(15000); ESP.restart(); }
+  if (!start_pipeline()) { Serial.println("start failed, restarting in 15 s"); delay(15000); rl_restart("start failed"); }
   start_stream_server();
   start_control_server();
   if (MDNS.begin(g_host.c_str())) {
@@ -1766,6 +1709,9 @@ void setup() {
 }
 
 void loop() {
+  static uint32_t noted = 0;
+  rl_tick(millis() / 1000);
+  if (!g_updating && millis() - noted > 300000) { noted = millis(); rl_alive(noted / 1000); }
   int c = Serial.available() ? Serial.read() : -1;
   if (c == 'f') {
     Preferences p; p.begin("wifi", false); p.clear(); p.end();
@@ -1773,25 +1719,25 @@ void loop() {
     Preferences q; q.begin("pair", false); q.clear(); q.end();
     Serial.println("Wi-Fi forgotten, restarting...");
     delay(500);
-    ESP.restart();
+    rl_restart("Wi-Fi forgotten");
   }
   if (c == 'd') {
     Preferences p; p.begin("camset", false); p.clear(); p.end();
     Serial.println("Picture settings back to default, restarting...");
     delay(500);
-    ESP.restart();
+    rl_restart("settings reset");
   }
   if (c == 'z' && !g_portal) {
     const int next = g_zoom < 150 ? 150 : g_zoom < 200 ? 200 : 100;
     if (!set_zoom(next > zoom_max(g_w, g_h) ? 100 : next, 50, 50)) Serial.println("zoom needs an OV3660 camera");
   }
-  if (!g_updating && g_restart_at && (int32_t)(millis() - g_restart_at) > 0) ESP.restart();
+  if (!g_updating && g_restart_at && (int32_t)(millis() - g_restart_at) > 0) rl_restart(g_portal ? "Wi-Fi set up" : "new picture size");
 
   if (g_portal) {
     g_dns.processNextRequest();
     portal_poll();
     // saved network exists but was unreachable: retry every 5 min (router may have been down)
-    if (g_has_creds && g_join != JOIN_TRYING && millis() - g_portal_start > 300000UL) ESP.restart();
+    if (g_has_creds && g_join != JOIN_TRYING && millis() - g_portal_start > 300000UL) rl_restart("trying Wi-Fi again");
     delay(5);
     return;
   }
@@ -1804,7 +1750,7 @@ void loop() {
   wn_tick(now);
   if (online) down_since = 0;
   else if (!down_since) down_since = now | 1;
-  else if (now - down_since > wn_patience_ms()) ESP.restart();
+  else if (now - down_since > wn_patience_ms()) rl_restart("no Wi-Fi");
   if (now - last >= 10000) {
     uint32_t cam = g_capture_n, sent = g_sent_n;
     g_fps_cam  = (cam - cam0) * 1000.0f / (now - last);
@@ -1812,6 +1758,6 @@ void loop() {
     cam0 = cam; sent0 = sent; last = now;
     print_status();
   } else if (c == 'i') print_status();
-  if (now > REBOOT_EVERY_MS && !g_updating) ESP.restart();
+  if (now > REBOOT_EVERY_MS && !g_updating) rl_restart("once a day");
   delay(50);
 }

@@ -13,7 +13,8 @@
 2. `cam_discover.py` (timer every 2 min) scans the Pi's /24 for `/info`. A camera without `/etc/esp32cam-nvr.d/<id>.env` gets one
    (`CAM_ID`, `CAM_URL=http://<id>.local:81/stream`, `STORAGE_DIR=<root>/<id>`, next free `STREAM_PORT`) and the unit is enabled.
 3. Before opening the stream, `cam_nvr.py` calls `GET http://<cam>/pair?port=<STREAM_PORT>`. The camera stores the Pi's IP and
-   port in NVS (namespace `pair`).
+   port in NVS (namespace `pair`). From `motion-14` and `s3-2.5` on, another address is accepted only after the paired Pi was silent for
+   60 s, see [firmware.md](firmware.md#restart-and-pairing).
 4. After pairing: port 80 answers every other client with `302 http://<pi>:<port>/`; the stream on :81 is restricted to the Pi.
 5. The Pi resolves `<id>.local` itself (ffmpeg's own mDNS is unreliable) and passes the IP to ffmpeg. If the name does not resolve,
    it scans the LAN for the same `CAM_ID`, so changed DHCP addresses are not a problem.

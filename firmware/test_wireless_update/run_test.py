@@ -35,12 +35,47 @@ def post(name, key=None, board="testcam", damage=False, nonce=None, cut=None):
     except Exception as e: return 0, repr(e)
     return st, (o or {}).get("error")
 
+PI, OTHER = {}, {"X-From": "10.0.2.77"}                 # the test firmware believes this header
+
+def pair(who, port="8080"):
+    st, o = fw.ask("127.0.0.1", "GET", f"/pair?port={port}", None, who, 10)
+    return st, o.get("wait_s", o.get("pair"))
+
+def info(who):
+    return http("/info", headers=who)
+
+def ask_restart(headers={}):
+    st, o = fw.ask("127.0.0.1", "POST", "/restart", b"", headers, 10)
+    return st, (o or {}).get("error")
+
 try:
     usb_upload("v1", erase=True); power(True)
     http("/saved", b"x"); http("/reboot", b"x"); time.sleep(3)
     check("a normal restart keeps the saved Wi-Fi", http("/saved") == "home")
+
+    check("not paired yet", info(PI) == "none" and info(OTHER) == "none")
+    r = pair(PI); check("the Pi pairs", r == (200, "you") and info(PI) == "you" and info(OTHER) == "other", r)
+    r = pair(OTHER); check("nobody else can while it is there", r[0] == 409 and 1 <= r[1] <= 12 and info(PI) == "you", r)
+    check("a stranger can't restart the camera", ask_restart(OTHER) == (403, "only the paired Pi may do this"))
+    check("the Pi can", ask_restart(PI) == (200, None)); time.sleep(3)
+    r = pair(OTHER); check("the pairing survives a restart, and the time counts from the start", r[0] == 409 and info(PI) == "you", r)
+    time.sleep(7); info(PI); time.sleep(7); r = pair(OTHER); check("each request of the Pi counts", r[0] == 409, r)
+    time.sleep(12.5); r = pair(OTHER); check("the Pi comes from another address after some silence", r == (200, "you") and info(PI) == "other", r)
+    check("the new address may use everything, the old one nothing", fw.ask("127.0.0.1", "GET", "/update", None, OTHER)[0] == 200
+          and fw.ask("127.0.0.1", "GET", "/update", None, PI)[0] == 403)
+    time.sleep(12.5); r = pair(PI, "x"); check("and back again, without a port", r == (200, "you") and info(PI) == "you", r)
+    check("the address is saved", http("/saved?ns=pair&key=ip") == "10.0.2.2", http("/saved?ns=pair&key=ip"))
+
     fw.start(); time.sleep(1); fw.refresh()
     s = state(); check("the camera got its key from the Pi", s["has_key"] and s["version"] == "v1", s)
+
+    check("the camera says that it can restart when asked", s.get("can_restart") is True, s)
+    check("a stranger can't restart it", ask_restart(OTHER) == (403, "only the paired Pi may do this"))
+    time.sleep(3); check("and it did not restart", state()["uptime_s"] >= s["uptime_s"] + 3)
+    r = [ask_restart(), ask_restart()]; check("the Pi restarts it, asking twice does no harm", r == [(200, None)] * 2, r)
+    r = post("v2"); check("no update in the moment before the restart", r == (409, "the camera is restarting"), r)
+    time.sleep(3); t = state(); check("restarted, same version, key and Wi-Fi kept", t["uptime_s"] < 10 and t["version"] == "v1" and t["last"] == "none"
+                                      and t["has_key"] and http("/saved") == "home", t)
 
     if a.part != 2:
         r = update("v2"); s = state()
@@ -67,7 +102,11 @@ try:
         check("a broken connection leaves v2 running", s["version"] == "v2" and s["uptime_s"] < 20, s)
 
         r = post("v1"); time.sleep(.5); power(False); power(True); time.sleep(1)
-        s = state(); check("starts the new version on trial", r[0] == 200 and s["version"] == "v1" and s["trial"], s)
+        for _ in range(60):                             # not state(): its request is the proof that ends the trial
+            try: n = ask_restart(); break
+            except Exception: time.sleep(.5)
+        check("starts the new version on trial, and no restart then: it would undo the update",
+              r[0] == 200 and n == (409, "the last update is still on trial"), (r, n))
         power(False); power(True); s = state()
         check("power cut during the trial: back to v2", s["version"] == "v2" and s["last"] == "rolled_back", s)
         r = update("v1"); s = state(); check("installing an older version works", r[0] == "done" and s["version"] == "v1", r)

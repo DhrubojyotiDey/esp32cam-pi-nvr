@@ -62,5 +62,6 @@ Each update is logged in `/var/lib/esp32cam-nvr/camera-setup.log`, see new-camer
 
 ## Tests
 - `python3 pi/test_fw_update.py`: the Pi side against simulated cameras.
-- `firmware/test_wireless_update/run_test.py`: the real camera code and the real Pi module on an emulated ESP32.
-- After changing `firmware/common/wireless_update.h`: `tools/sync_wireless_update.sh`.
+- `firmware/test_wireless_update/run_test.py`: the real camera code and the real Pi module on an emulated ESP32, with pairing and restart on request.
+- `firmware/test_restart_log`: why and when a board restarted, over 41 starts of an emulated ESP32.
+- After changing anything in `firmware/common/`: `tools/sync_wireless_update.sh`.
