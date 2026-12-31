@@ -95,9 +95,10 @@ class Rules(unittest.TestCase):
 
     def test_somebody_recognised_for_half_a_second_only(self):
         rng = np.random.default_rng(1)
+        clothes = np.kron(rng.integers(0, 120, (14, 5), np.uint8), np.ones((20, 20), np.uint8))[..., None]
         def walking(t):
-            f = rng.integers(20, 30, (768, 1024, 3), np.uint8); x = 90 + int(t * 40) % 60
-            f[60:340, x:x + 40] += 60
+            f = rng.integers(20, 30, (768, 1024, 3), np.uint8); x = 90 + int(t * 80) % 60
+            f[60:340, x:x + 100] += clothes
             return f
         for start in range(8):                             # the look can fall on any of these pictures
             self.assertTrue(self.half_a_second(start, walking), start)
@@ -109,6 +110,24 @@ class Rules(unittest.TestCase):
             return f + np.uint8(int(t * 8) % 2 * 10)
         found = [bool(self.half_a_second(start, still)) for start in range(8)]
         self.assertLessEqual(sum(found), 2, "only two usual looks count, not the pictures next to each other")
+
+    def test_a_thing_is_learned_and_a_visitor_in_its_place_counts(self):
+        def look(c, t, conf, x=90):
+            c.wants(t, MOVE, SIZE)
+            return c.found(t, person(conf, x=x), 768)
+        c = PersonCheck()
+        for t in range(0, 600, 60):                        # a coat on its hook, recognised now and then
+            self.assertIsNone(look(c, t, .5))
+        self.assertIsNone(look(c, 700, .5)); self.assertIsNone(look(c, 704, .55, x=95), "the coat")
+        self.assertIsNone(look(c, 760, .72)); self.assertTrue(look(c, 762, .7), "somebody in front of it")
+        c = PersonCheck()
+        for t in range(0, 600, 60): look(c, t, .5, x=60)
+        self.assertIsNone(look(c, 700, .5, x=130)); self.assertTrue(look(c, 704, .5, x=130), "somebody beside it")
+        c = PersonCheck()                                  # somebody who stays: again after the quiet minute
+        self.assertIsNone(look(c, 0, .5)); self.assertTrue(look(c, 1, .5))
+        self.assertIsNone(look(c, 70, .5)); self.assertTrue(look(c, 71, .5))
+        for t in range(9000, 9600, 60): look(c, t, .5)
+        self.assertIsNone(look(c, 14000, .5)); self.assertTrue(look(c, 14001, .5), "forgotten after an hour")
 
     def test_a_visitor_who_is_not_recognised_at_once(self):
         c = PersonCheck()                                  # as in the recording of 2026-12-27: 10 s from the first move to the first find

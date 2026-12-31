@@ -24,6 +24,7 @@ def main():
     a.add_argument("--late", type=int, default=0, help="begin each series of looks so many pictures later: live, a look falls on any picture")
     a.add_argument("--skip", type=float, default=0, help="seconds to leave out at the beginning")
     a.add_argument("--length", type=float, default=0, help="seconds to search, 0 = all")
+    a.add_argument("--together", action="store_true", help="the recordings follow each other: keep what was learned")
     a.add_argument("--all", action="store_true")
     a.add_argument("recordings", nargs="+")
     a = a.parse_args()
@@ -36,8 +37,10 @@ def main():
     model = nanodet.NanoDet(a.model)
     conf = person_check.PERSON_CONF if a.conf is None else a.conf
     total = [0, 0, 0, 0.0]
+    motion = None
     for name in a.recordings:
-        motion, check = cam_nvr.Motion(), person_check.PersonCheck(conf)
+        if not motion or not a.together:
+            motion, check, base = cam_nvr.Motion(), person_check.PersonCheck(conf), 0.0
         looks = seen = alerts = n = moving = 0
         spent, near_at, last, put_off = 0.0, None, -99.0, False
         old = not hasattr(check, "next_near")      # rules from before 2026-12-31, to compare
@@ -45,7 +48,7 @@ def main():
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         print(f"== {Path(name).name}", flush=True)
         while len(b := p.stdout.read(W * H * 3)) == W * H * 3:
-            t, n = a.skip + n / FPS, n + 1
+            t, n = base + a.skip + n / FPS, n + 1
             frame = cam_nvr.np.frombuffer(b, cam_nvr.np.uint8).reshape(H, W, 3).copy()
             frame[H - 40:, :320] = 0
             boxes = motion._search(frame) or ([(0, 0, W, H)] if motion.flood else [])
@@ -74,13 +77,14 @@ def main():
                     what = f"{best['conf']:.2f}  height {100 * best['h'] // H} %, at {100 * (best['x'] + best['w'] // 2) // W} % of the width" if best else "nobody"
                     box = f"  box {best['x']},{best['y']} {best['w']}x{best['h']}" if best else ""
                     change = "" if old or check.change is None else f"  changed {100 * check.change:.0f} %"
-                    print(f"  {int(at // 60):2}:{at % 60:05.2f}  {what}{box}{change}{'   ALERT' if alert else ''}", flush=True)
+                    print(f"  {int((at - base) // 60):2}:{(at - base) % 60:05.2f}  {what}{box}{change}{'   ALERT' if alert else ''}", flush=True)
                 alerts += bool(alert)
                 if alert:
                     break
         p.wait()
         print(f"   {n / FPS / 60:.1f} min, {moving / FPS:.0f} s with motion, {looks} looks, {seen} with a person, {alerts} alerts, "
               f"{1000 * spent / max(looks, 1):.0f} ms per look", flush=True)
+        base += a.skip + n / FPS
         for i, v in enumerate((n / FPS / 60, looks, alerts, spent)):
             total[i] += v
     print(f"All: {total[0]:.0f} min, {total[1]} looks, {total[2]} alerts, detector busy {100 * total[3] / max(total[0] * 60, 1):.1f} % of the time")

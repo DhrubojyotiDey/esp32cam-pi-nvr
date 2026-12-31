@@ -18,8 +18,10 @@ AT_ONCE, REFILL = 60, 0.2    # so many quick looks in a row, and how many come b
                          # just before a visitor could be recognised (recording of 2026-12-31, 08:49)
 NEAR = (0.25, -0.25, 0.5)     # after a first picture with a person, those so many seconds from it are looked at as well:
                          # somebody half hidden is recognised for half a second only (same recording)
-CHANGED = 0.10           # of the person's box must differ between the two pictures then: a chair that looks like a person at
-                         # night does so in both
+CHANGED = 0.35           # of the person's box must differ between the two pictures then. Measured on recordings: the visitor
+                         # 0.43 to 0.67, a thing that looks like a person at night at most 0.26, from the noise alone
+THING, TIMES, SURER = 3600.0, 3, 0.1     # what was seen in the same place so often in the last hour, for five minutes or
+                         # longer, is a thing. There, only somebody who is recognised so much more clearly counts
 CELLS = (16, 12)         # the picture is divided into so many columns and rows, to learn where it usually moves
 MEMORY = 600.0           # seconds; how long that takes. With 120, a visitor's own place was "usual" after 6 s
 USUAL = 0.05             # share of the time from which on motion in a place is nothing special
@@ -46,6 +48,13 @@ def changed(a, b, box):
     return float((part > max(6.0, 3 * float(np.median(diff)))).mean()) if part.size else 0.0
 
 
+def same_place(a, b):
+    """Do two boxes (x, y, w, h) share half of the area that they cover together?"""
+    w = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+    h = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+    return w > 0 and h > 0 and 2 * w * h >= a[2] * a[3] + b[2] * b[3] - w * h
+
+
 class PersonCheck:
     def __init__(self, conf=PERSON_CONF, min_height=MIN_HEIGHT, quiet=QUIET):
         self.conf, self.min_height, self.quiet = conf, min_height, quiet
@@ -56,6 +65,7 @@ class PersonCheck:
         self.recent = deque()         # (time, picture) of the last two seconds, four per second, while something moves
         self.near = []                # times of the pictures still to be looked at, see NEAR
         self.first = self.second = None       # (time, picture) of the first find, and of the picture near it that is looked at
+        self.places = deque()         # (time, score, box) of what was seen in the last hour, also of what was unsure
         self.change = None            # what changed() said last, for tools/person_check_recordings.py
         self.looked = self.told = float("-inf")
         self.quick = float(AT_ONCE)   # quick looks left
@@ -101,12 +111,21 @@ class PersonCheck:
             self.recent.append((now, picture))
         return True
 
+    def _thing(self, now, score, box):
+        """Is this what has been standing there for a while? The last minute is left out: that can be the visitor."""
+        there = [(t, s) for t, s, b in self.places if now - t > 60 and same_place(b, box)]
+        return len(there) >= TIMES and now - there[0][0] >= 300 and score < max(s for _, s in there) + SURER
+
     def found(self, now, items, height, picture=None):
         """What the detector saw in a picture. Returns (score, picture) of the best one when it is time for an alert."""
         moved = [b for _, boxes, _ in list(self.moved) for b in boxes]
-        score, box = max(((d["conf"], (d["x"], d["y"], d["w"], d["h"])) for d in items if d["label"] == "person" and d["conf"] >= self.conf
-                          and d["h"] >= self.min_height * height
-                          and any(touch((d["x"], d["y"], d["w"], d["h"]), b) for b in moved)), default=(0, None))
+        while self.places and now - self.places[0][0] > THING:
+            self.places.popleft()
+        people = [(d["conf"], (d["x"], d["y"], d["w"], d["h"])) for d in items if d["label"] == "person"
+                  and d["conf"] >= min(self.conf, .35) and d["h"] >= self.min_height * height]
+        score, box = max(((s, b) for s, b in people if s >= self.conf and any(touch(b, m) for m in moved)
+                          and not self._thing(now, s, b)), default=(0, None))
+        self.places.extend((now, s, b) for s, b in people)
         second, self.second, self.change = self.second, None, None
         if not score:
             return None
