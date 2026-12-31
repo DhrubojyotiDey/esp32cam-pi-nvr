@@ -145,6 +145,16 @@ class Rules(unittest.TestCase):
         looks, alert = self.watch(c, 600, 30, lambda t: [(700, 100, 200, 300)], lambda t: person(x=750, y=150))
         self.assertTrue(alert and alert - 600 < 5, (looks, alert))
 
+    def test_the_cameras_own_find_makes_it_look_at_once(self):
+        tree = lambda t: [(700, 100, 200, 300)]
+        times = []
+        for hint in (False, True):
+            c = PersonCheck(); self.watch(c, 0, 600, tree)
+            c.looked = 600
+            if hint: c.hint(600)
+            times.append(self.watch(c, 600, 4, tree)[0][0])
+        self.assertEqual(times, [603, 600.5])
+
     def test_no_more_than_a_few_quick_looks_at_changing_places(self):
         c = PersonCheck()                                  # rain, or a light that goes on and off
         looks, _ = self.watch(c, 0, 600, lambda t: [(int(t * 7919) % 900, int(t * 104729) % 600, 100, 100)])
@@ -186,6 +196,23 @@ class FromPictureToAlert(unittest.TestCase):
         self.assertGreater(int(photo[200, 90, 1]) - int(photo[200, 90, 2]), 80, "the person is framed")
         self.assertFalse(hub.DOORBELL.person("cam-a", .9, b""), "quiet for a minute, whoever saw the person")
         self.assertFalse(hub.DOORBELL.person("cam-b", .9, b""))
+
+    def test_the_boards_own_finds_raise_no_alert_here(self):
+        told = []
+        observe, hub.DOORBELL.observe = hub.DOORBELL.observe, lambda *a: told.append(a[0])
+        model, hub.MODEL_PATH = hub.MODEL_PATH, W / "model"
+        conf = W / "conf" / "cam-a.env"; before = conf.read_text()
+        try:
+            hub.esp32_doorbell("cam-a", person(.9)); self.assertEqual(told, ["cam-a"], "without PERSON_CHECK, the board decides")
+            conf.write_text(before + "PERSON_CHECK=1\n")
+            hub.esp32_doorbell("cam-a", person(.9)); self.assertEqual(len(told), 1)
+            hub.MODEL_PATH = W / "none"
+            hub.esp32_doorbell("cam-a", person(.9)); self.assertEqual(len(told), 2, "the Pi can't look without its model")
+        finally:
+            hub.DOORBELL.observe, hub.MODEL_PATH = observe, model; conf.write_text(before)
+        cam_nvr.PI_AI.person.hinted = 0
+        cam_nvr.PI_AI.hint(person(label="dog")); self.assertEqual(cam_nvr.PI_AI.person.hinted, 0)
+        cam_nvr.PI_AI.hint(person()); self.assertGreater(cam_nvr.PI_AI.person.hinted, 0)
 
     def test_unknown_camera(self):
         with self.assertRaises(urllib.error.HTTPError) as e:

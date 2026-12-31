@@ -68,7 +68,7 @@ class PersonCheck:
         self.first = self.second = None       # (time, picture) of the first find, and of the picture near it that is looked at
         self.places = deque()         # (time, score, box) of what was seen in the last hour, also of what was unsure
         self.change = None            # what changed() said last, for tools/person_check_recordings.py
-        self.looked = self.told = float("-inf")
+        self.looked = self.told = self.hinted = float("-inf")
         self.quick = float(AT_ONCE)   # quick looks left
 
     def _cells(self, box, size):
@@ -88,6 +88,10 @@ class PersonCheck:
         self.quick = min(AT_ONCE, self.quick + passed * REFILL)
         return special
 
+    def hint(self, now):
+        """The camera itself thinks that it sees a person: look quickly, also where it moves all the time."""
+        self.hinted = now
+
     def wants(self, now, boxes, size, picture=None):
         """Is this picture worth a look? boxes: where something moves in it, as (x, y, w, h). size: its width and height.
         picture: kept for two seconds, for next_near()."""
@@ -103,7 +107,8 @@ class PersonCheck:
             self.recent.append((now, picture))
             while now - self.recent[0][0] > 2:
                 self.recent.popleft()
-        quick = self.quick >= 1 and (bool(self.hits) and now - self.hits[-1][0] < WINDOW or any(m[2] for m in self.moved))
+        quick = self.quick >= 1 and (bool(self.hits) and now - self.hits[-1][0] < WINDOW or now - self.hinted < STILL
+                                     or any(m[2] for m in self.moved))
         if now - self.looked < (QUICK if quick else SLOW):
             return False
         self.quick -= quick

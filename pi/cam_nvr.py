@@ -459,6 +459,12 @@ class PiDetector:
             try: self.q.put_nowait(item)
             except queue.Full: pass
 
+    def hint(self, items):
+        """What the camera's own detector found. It is wrong too often to raise an alert, but it's a reason to look."""
+        if self.person and any(d["label"] == "person" for d in items):
+            with self.lock:
+                self.person.hint(time.time())
+
     def look_for_person(self, frame, seen, items):
         """After each look: raises the alert when somebody was seen often enough."""
         shown = annotate(frame, [], ai_snapshot=place_boxes("pi", [d for d in items if d["label"] == "person"],
@@ -1336,6 +1342,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:items.append({"label":str(d.get("label","?"))[:32],"conf":max(0,min(1,float(d.get("conf",0)))),"x":int(d.get("x",0)),"y":int(d.get("y",0)),"w":max(1,int(d.get("w",1))),"h":max(1,int(d.get("h",1)))})
                 except (ValueError,TypeError):pass
             store_detections(engine,items,iw,ih,float(msg.get("inference_ms",0)))
+            if engine=="esp32":PI_AI.hint(items)
             self._send(200,"application/json",json.dumps({"ok":True,"engine":engine,"accepted":len(items)}).encode())
         except Exception as e:self._send(400,"application/json",json.dumps({"error":str(e)}).encode())
 
