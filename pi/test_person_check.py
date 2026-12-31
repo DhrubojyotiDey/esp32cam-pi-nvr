@@ -77,6 +77,32 @@ class Rules(unittest.TestCase):
         looks, alert = self.watch(c, 600, 30, came, lambda t: person(x=95, y=390, w=70, h=180) if t > 601 else [])
         self.assertTrue(alert and alert - 601 < 1.2, (looks, alert))
 
+    def test_somebody_recognised_for_half_a_second_only(self):
+        for start in range(8):                             # the look can fall on any of these pictures (recording of 2026-12-31, 08:49)
+            c, alert, sure = PersonCheck(), None, lambda t: person(.55) if 5 + start / 8 <= t <= 5.5 + start / 8 else person(.37)
+            due = None
+            for i in range(120):
+                t = i / 8
+                looks = [(t, t)] if c.wants(t, MOVE, SIZE, t) else []
+                if due and t >= due:                       # the look at the first picture is over
+                    due = None
+                    while n := c.next_near(): looks.append(n)
+                for at, picture in looks:
+                    self.assertEqual(at, picture)
+                    alert = alert or c.found(at, sure(at), 768)
+                    due = at + .625 if c.near and not due else due
+            self.assertTrue(alert, start)
+
+    def test_a_single_picture_is_still_no_person(self):
+        c = PersonCheck()
+        for i in range(8): c.wants(i / 8, MOVE, SIZE, i)
+        self.assertIsNone(c.found(.5, person(.6), 768))
+        near = []
+        while n := c.next_near():
+            near.append(n[0]); self.assertIsNone(c.found(n[0], [], 768))
+        self.assertEqual(near, [.75, .25, 1.0][:len(near)]); self.assertGreaterEqual(len(near), 2)
+        self.assertIsNone(c.next_near())
+
     def test_a_visitor_who_is_not_recognised_at_once(self):
         c = PersonCheck()                                  # as in the recording of 2026-12-27: 10 s from the first move to the first find
         self.watch(c, 0, 600, lambda t: [(700, 100, 200, 300)] if t % 6 < 2 else [])
@@ -120,7 +146,7 @@ class FromPictureToAlert(unittest.TestCase):
         d = cam_nvr.PI_AI.person
         hub_url, cam_nvr.HUB_URL = cam_nvr.HUB_URL, "http://127.0.0.1:9"      # the hub is just restarting
         self.run_camera(1.2)
-        self.assertEqual((cam_nvr.PI_AI.person_alerts, hub.DOORBELL.recent()), (1, []))
+        self.assertGreaterEqual(cam_nvr.PI_AI.person_alerts, 1); self.assertEqual(hub.DOORBELL.recent(), [])
         self.assertEqual(d.told, float("-inf"), "an alert that got lost is sent again")
         cam_nvr.HUB_URL = hub_url
         self.run_camera(2.5)

@@ -446,7 +446,7 @@ class PiDetector:
     def offer(self, frame, boxes=()):
         now = time.time()
         with self.lock:
-            look = self.person is not None and self.person.wants(now, list(boxes), frame.shape[1::-1])
+            look = self.person is not None and self.person.wants(now, list(boxes), frame.shape[1::-1], frame)
             enabled = self.enabled and now - self.last >= PI_DETECT_INTERVAL
         if not enabled and not look: return
         self.last = now
@@ -467,7 +467,7 @@ class PiDetector:
             self.person_looks += 1
             best = self.person.found(seen, items, frame.shape[0], shown)
         if not best:
-            return
+            return False
         score, picture = best
         self.person_alerts += 1
         log(f"person seen by the Pi, score {score:.2f}")
@@ -480,6 +480,19 @@ class PiDetector:
             log("person alert not delivered:", e)
             with self.lock:
                 self.person.told = float("-inf")      # try again as soon as the person is seen again
+        return True
+
+    def look_near(self, detect, conf):
+        """After a first find: the pictures just before and after it, see NEAR in person_check.py."""
+        while not STOP.is_set():
+            with self.lock:
+                near = self.person.next_near()
+            if not near:
+                return
+            with PI_INFER_LOCK:
+                items = detect(self.model, near[1], conf, ["person"])
+            if self.look_for_person(near[1], near[0], items):
+                return
 
     def run(self):
         if self.person:      # the recorders go first
@@ -511,7 +524,8 @@ class PiDetector:
                     S.pi_queue_wait_ms = max(0, (started-queued_at)*1000)
                     S.pi_skipped += skipped
                 if self.person:
-                    self.look_for_person(frame, queued_at, items)
+                    if not self.look_for_person(frame, queued_at, items):
+                        self.look_near(detect, min(PERSON_CONF, .35))
             except Exception as e:
                 with self.lock: self.errors += 1
                 log("NanoDet inference failed:", e)

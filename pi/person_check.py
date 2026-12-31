@@ -15,6 +15,8 @@ MIN_HEIGHT = 0.12        # of the picture. With a wide lens somebody a few metre
 NEEDED, WINDOW = 2, 6.0  # so many pictures with a person within so many seconds
 QUICK, SLOW = 0.5, 3.0   # seconds between two looks
 AT_ONCE, REFILL = 30, 0.2    # so many quick looks in a row, and how many come back per second
+NEAR = (0.25, -0.25, 0.5)     # after a first picture with a person, those so many seconds from it are looked at as well:
+                         # somebody half hidden is recognised for half a second only (recording of 2026-12-31, 08:49)
 CELLS = (16, 12)         # the picture is divided into so many columns and rows, to learn where it usually moves
 MEMORY = 600.0           # seconds; how long that takes. With 120, a visitor's own place was "usual" after 6 s
 USUAL = 0.05             # share of the time from which on motion in a place is nothing special
@@ -34,6 +36,8 @@ class PersonCheck:
         self.seen = None              # when wants() was last asked
         self.moved = deque()          # (time, boxes, is it special?) of the last moves
         self.hits = deque()           # (time, score, picture)
+        self.recent = deque()         # (time, picture) of the last two seconds, four per second, while something moves
+        self.near = []                # times of the pictures still to be looked at, see NEAR
         self.looked = self.told = float("-inf")
         self.quick = float(AT_ONCE)   # quick looks left
 
@@ -54,15 +58,21 @@ class PersonCheck:
         self.quick = min(AT_ONCE, self.quick + passed * REFILL)
         return special
 
-    def wants(self, now, boxes, size):
-        """Is this picture worth a look? boxes: where something moves in it, as (x, y, w, h). size: its width and height."""
+    def wants(self, now, boxes, size, picture=None):
+        """Is this picture worth a look? boxes: where something moves in it, as (x, y, w, h). size: its width and height.
+        picture: kept for two seconds, for next_near()."""
         special = self._learn(now, boxes, size)
         if boxes:
             self.moved.append((now, boxes, special))
         while self.moved and now - self.moved[0][0] > STILL:
             self.moved.popleft()
         if not self.moved or now - self.told < self.quiet:
+            self.recent.clear()
             return False
+        if picture is not None and (not self.recent or now - self.recent[-1][0] >= .2):
+            self.recent.append((now, picture))
+            while now - self.recent[0][0] > 2:
+                self.recent.popleft()
         quick = self.quick >= 1 and (bool(self.hits) and now - self.hits[-1][0] < WINDOW or any(m[2] for m in self.moved))
         if now - self.looked < (QUICK if quick else SLOW):
             return False
@@ -79,6 +89,8 @@ class PersonCheck:
         if not score:
             return None
         self.quick = max(self.quick, 4.0)      # make sure soon
+        if not self.hits or now - self.hits[-1][0] > WINDOW:       # the first one
+            self.near = [now + s for s in NEAR]
         self.hits.append((now, score, picture))
         while now - self.hits[0][0] > WINDOW:
             self.hits.popleft()
@@ -86,5 +98,15 @@ class PersonCheck:
             return None
         best = max(self.hits, key=lambda h: h[1])
         self.hits.clear()
+        self.near = []
         self.told = now
         return best[1:]
+
+    def next_near(self):
+        """(time, picture) of the next picture to look at right after a first find, or None. Call found() with it."""
+        while self.near:
+            at = self.near.pop(0)
+            t, picture = min(self.recent, key=lambda r: abs(r[0] - at), default=(float("inf"), None))
+            if abs(t - at) <= .13:
+                return t, picture
+        return None

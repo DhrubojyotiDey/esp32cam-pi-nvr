@@ -21,6 +21,9 @@ def main():
     a.add_argument("--model", default="/opt/esp32cam-nvr/models/object_detection_nanodet_2022nov.onnx")
     a.add_argument("--conf", type=float, default=None)
     a.add_argument("--fps", type=float, default=8)
+    a.add_argument("--late", type=int, default=0, help="begin each series of looks so many pictures later: live, a look falls on any picture")
+    a.add_argument("--skip", type=float, default=0, help="seconds to leave out at the beginning")
+    a.add_argument("--length", type=float, default=0, help="seconds to search, 0 = all")
     a.add_argument("--all", action="store_true")
     a.add_argument("recordings", nargs="+")
     a = a.parse_args()
@@ -36,29 +39,43 @@ def main():
     for name in a.recordings:
         motion, check = cam_nvr.Motion(), person_check.PersonCheck(conf)
         looks = seen = alerts = n = moving = 0
-        spent = 0.0
-        p = subprocess.Popen(["ffmpeg", "-v", "error", "-threads", "1", "-i", name, "-vf", f"fps={FPS},scale={W}:{H}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
+        spent, near_at, last, put_off = 0.0, None, -99.0, False
+        old = not hasattr(check, "next_near")      # rules from before 2026-12-31, to compare
+        p = subprocess.Popen(["ffmpeg", "-v", "error", "-threads", "1", "-ss", str(a.skip), "-i", name, *(["-t", str(a.length)] if a.length else []), "-vf", f"fps={FPS},scale={W}:{H}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         print(f"== {Path(name).name}", flush=True)
         while len(b := p.stdout.read(W * H * 3)) == W * H * 3:
-            t, n = n / FPS, n + 1
+            t, n = a.skip + n / FPS, n + 1
             frame = cam_nvr.np.frombuffer(b, cam_nvr.np.uint8).reshape(H, W, 3).copy()
             frame[H - 40:, :320] = 0
             boxes = motion._search(frame) or ([(0, 0, W, H)] if motion.flood else [])
             moving += bool(boxes)
-            if not check.wants(t, boxes, (W, H)):
-                continue
-            t0 = time.time()
-            items = nanodet.detect(model, frame, .25, ["person"])
-            spent += time.time() - t0
-            looks += 1
-            best = max(items, key=lambda d: d["conf"], default=None)
-            alert = check.found(t, items, H)
-            if best and best["conf"] >= conf or alert or a.all:
-                seen += bool(best and best["conf"] >= conf)
-                what = f"{best['conf']:.2f}  height {100 * best['h'] // H} %, at {100 * (best['x'] + best['w'] // 2) // W} % of the width" if best else "nobody"
-                print(f"  {int(t // 60):2}:{t % 60:04.1f}  {what}{'   ALERT' if alert else ''}", flush=True)
-            alerts += bool(alert)
+            todo = [(t, frame)] if check.wants(t, boxes, (W, H), *(() if old else (frame,))) else []
+            if todo and a.late and not put_off and t - last > 2:           # the first of a series: put off
+                check.looked, todo = t - person_check.QUICK + (a.late - .5) / FPS, []
+                put_off = True
+            elif todo:
+                last, put_off = t, False
+            if near_at is not None and t >= near_at:      # live, these pictures have come in while the detector was busy
+                near_at = None
+                while near := check.next_near():
+                    todo.append(near)
+            for at, picture in todo:
+                t0 = time.time()
+                items = nanodet.detect(model, picture, .25, ["person"])
+                spent += time.time() - t0
+                looks += 1
+                best = max(items, key=lambda d: d["conf"], default=None)
+                alert = check.found(at, items, H)
+                if not old and check.near and near_at is None:
+                    near_at = at + max(person_check.NEAR) + 1 / FPS
+                if best and best["conf"] >= conf or alert or a.all:
+                    seen += bool(best and best["conf"] >= conf)
+                    what = f"{best['conf']:.2f}  height {100 * best['h'] // H} %, at {100 * (best['x'] + best['w'] // 2) // W} % of the width" if best else "nobody"
+                    print(f"  {int(at // 60):2}:{at % 60:04.1f}  {what}{'   ALERT' if alert else ''}", flush=True)
+                alerts += bool(alert)
+                if alert:
+                    break
         p.wait()
         print(f"   {n / FPS / 60:.1f} min, {moving / FPS:.0f} s with motion, {looks} looks, {seen} with a person, {alerts} alerts, "
               f"{1000 * spent / max(looks, 1):.0f} ms per look", flush=True)
