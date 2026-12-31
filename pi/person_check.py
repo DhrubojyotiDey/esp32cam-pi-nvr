@@ -33,14 +33,14 @@ def touch(a, b):
 
 
 def cells(picture):
-    """The picture's brightness in cells of 8 x 8 points, which averages the noise away."""
+    """The picture's colours in cells of 8 x 8 points, which averages the noise away."""
     h, w = picture.shape[0] // 8, picture.shape[1] // 8
-    return picture[:h * 8, :w * 8].reshape(h, 8, w, -1).mean((1, 3), dtype=np.float32)
+    return picture[:h * 8, :w * 8].reshape(h, 8, w, 8, -1).mean((1, 3), dtype=np.float32)
 
 
 def changed(a, b, box):
     """The share of a box (x, y, w, h) in which two pictures differ, more than the pictures do as a whole."""
-    diff = np.abs(cells(a) - cells(b))
+    diff = np.abs(cells(a) - cells(b)).max(2)
     x, y, w, h = (max(0, int(v)) for v in box)
     part = diff[y // 8:(y + h) // 8 + 1, x // 8:(x + w) // 8 + 1]
     return float((part > max(6.0, 3 * float(np.median(diff)))).mean()) if part.size else 0.0
@@ -130,7 +130,8 @@ class PersonCheck:
         return best[1:]
 
     def next_near(self):
-        """(time, picture) of the next picture to look at right after a first find, or None. Call found() with it."""
+        """(time, picture) of the next picture to look at right after a first find, or None. Call found() with it before
+        asking for another one."""
         while self.near:
             at = self.near.pop(0)
             t, picture = min(self.recent, key=lambda r: abs(r[0] - at), default=(float("inf"), None))

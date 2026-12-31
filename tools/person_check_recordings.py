@@ -56,11 +56,11 @@ def main():
                 put_off = True
             elif todo:
                 last, put_off = t, False
-            if near_at is not None and t >= near_at:      # live, these pictures have come in while the detector was busy
+            near_now = near_at is not None and t >= near_at      # live, these pictures have come in while the detector was busy
+            if near_now:
                 near_at = None
-                while near := check.next_near():
-                    todo.append(near)
-            for at, picture in todo:
+            while todo or near_now and (near := check.next_near()):      # one after the other: found() must hear of each at once
+                at, picture = todo.pop(0) if todo else near
                 t0 = time.time()
                 items = nanodet.detect(model, picture, .25, ["person"])
                 spent += time.time() - t0
