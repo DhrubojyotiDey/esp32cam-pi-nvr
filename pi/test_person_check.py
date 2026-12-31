@@ -77,31 +77,38 @@ class Rules(unittest.TestCase):
         looks, alert = self.watch(c, 600, 30, came, lambda t: person(x=95, y=390, w=70, h=180) if t > 601 else [])
         self.assertTrue(alert and alert - 601 < 1.2, (looks, alert))
 
-    def test_somebody_recognised_for_half_a_second_only(self):
-        for start in range(8):                             # the look can fall on any of these pictures (recording of 2026-12-31, 08:49)
-            c, alert, sure = PersonCheck(), None, lambda t: person(.55) if 5 + start / 8 <= t <= 5.5 + start / 8 else person(.37)
-            due = None
-            for i in range(120):
-                t = i / 8
-                looks = [(t, t)] if c.wants(t, MOVE, SIZE, t) else []
-                if due and t >= due:                       # the look at the first picture is over
-                    due = None
-                    while n := c.next_near(): looks.append(n)
-                for at, picture in looks:
-                    self.assertEqual(at, picture)
-                    alert = alert or c.found(at, sure(at), 768)
-                    due = at + .625 if c.near and not due else due
-            self.assertTrue(alert, start)
+    def half_a_second(self, start, picture):
+        """Somebody is recognised for half a second only (recording of 2026-12-31, 08:49). start: in which picture first."""
+        c, alert, due = PersonCheck(), None, None
+        sure = lambda t: person(.55 if 5 + start / 8 <= t <= 5.5 + start / 8 else .37)
+        for i in range(120):
+            t = i / 8
+            looks = [(t, None)] if c.wants(t, MOVE, SIZE, picture(t)) else []
+            if due and t >= due:                           # the look at the first picture is over
+                due = None
+                while n := c.next_near():
+                    alert = alert or c.found(n[0], sure(n[0]), 768)
+            for at, _ in looks:
+                alert = alert or c.found(at, sure(at), 768)
+                due = at + .625 if c.near and not due else due
+        return alert
 
-    def test_a_single_picture_is_still_no_person(self):
-        c = PersonCheck()
-        for i in range(8): c.wants(i / 8, MOVE, SIZE, i)
-        self.assertIsNone(c.found(.5, person(.6), 768))
-        near = []
-        while n := c.next_near():
-            near.append(n[0]); self.assertIsNone(c.found(n[0], [], 768))
-        self.assertEqual(near, [.75, .25, 1.0][:len(near)]); self.assertGreaterEqual(len(near), 2)
-        self.assertIsNone(c.next_near())
+    def test_somebody_recognised_for_half_a_second_only(self):
+        rng = np.random.default_rng(1)
+        def walking(t):
+            f = rng.integers(20, 30, (768, 1024, 3), np.uint8); x = 90 + int(t * 40) % 60
+            f[60:340, x:x + 40] += 60
+            return f
+        for start in range(8):                             # the look can fall on any of these pictures
+            self.assertTrue(self.half_a_second(start, walking), start)
+
+    def test_a_thing_that_looks_like_a_person(self):
+        rng = np.random.default_rng(1)
+        def still(t):                                      # noise, and the light changes a little
+            f = rng.integers(20, 30, (768, 1024, 3), np.uint8); f[60:340, 100:140] += 60
+            return f + np.uint8(int(t * 8) % 2 * 10)
+        found = [bool(self.half_a_second(start, still)) for start in range(8)]
+        self.assertLessEqual(sum(found), 2, "only two usual looks count, not the pictures next to each other")
 
     def test_a_visitor_who_is_not_recognised_at_once(self):
         c = PersonCheck()                                  # as in the recording of 2026-12-27: 10 s from the first move to the first find

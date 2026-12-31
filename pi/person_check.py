@@ -14,9 +14,12 @@ PERSON_CONF = 0.45       # how sure the detector must be. A person close to the 
 MIN_HEIGHT = 0.12        # of the picture. With a wide lens somebody a few metres away has 0.22 to 0.27 (2026-12-27)
 NEEDED, WINDOW = 2, 6.0  # so many pictures with a person within so many seconds
 QUICK, SLOW = 0.5, 3.0   # seconds between two looks
-AT_ONCE, REFILL = 30, 0.2    # so many quick looks in a row, and how many come back per second
+AT_ONCE, REFILL = 60, 0.2    # so many quick looks in a row, and how many come back per second. With 30 they were used up
+                         # just before a visitor could be recognised (recording of 2026-12-31, 08:49)
 NEAR = (0.25, -0.25, 0.5)     # after a first picture with a person, those so many seconds from it are looked at as well:
-                         # somebody half hidden is recognised for half a second only (recording of 2026-12-31, 08:49)
+                         # somebody half hidden is recognised for half a second only (same recording)
+CHANGED = 0.10           # of the person's box must differ between the two pictures then: a chair that looks like a person at
+                         # night does so in both
 CELLS = (16, 12)         # the picture is divided into so many columns and rows, to learn where it usually moves
 MEMORY = 600.0           # seconds; how long that takes. With 120, a visitor's own place was "usual" after 6 s
 USUAL = 0.05             # share of the time from which on motion in a place is nothing special
@@ -29,6 +32,20 @@ def touch(a, b):
     return a[0] < b[0] + b[2] and b[0] < a[0] + a[2] and a[1] < b[1] + b[3] and b[1] < a[1] + a[3]
 
 
+def cells(picture):
+    """The picture's brightness in cells of 8 x 8 points, which averages the noise away."""
+    h, w = picture.shape[0] // 8, picture.shape[1] // 8
+    return picture[:h * 8, :w * 8].reshape(h, 8, w, -1).mean((1, 3), dtype=np.float32)
+
+
+def changed(a, b, box):
+    """The share of a box (x, y, w, h) in which two pictures differ, more than the pictures do as a whole."""
+    diff = np.abs(cells(a) - cells(b))
+    x, y, w, h = (max(0, int(v)) for v in box)
+    part = diff[y // 8:(y + h) // 8 + 1, x // 8:(x + w) // 8 + 1]
+    return float((part > max(6.0, 3 * float(np.median(diff)))).mean()) if part.size else 0.0
+
+
 class PersonCheck:
     def __init__(self, conf=PERSON_CONF, min_height=MIN_HEIGHT, quiet=QUIET):
         self.conf, self.min_height, self.quiet = conf, min_height, quiet
@@ -38,6 +55,8 @@ class PersonCheck:
         self.hits = deque()           # (time, score, picture)
         self.recent = deque()         # (time, picture) of the last two seconds, four per second, while something moves
         self.near = []                # times of the pictures still to be looked at, see NEAR
+        self.first = self.second = None       # (time, picture) of the first find, and of the picture near it that is looked at
+        self.change = None            # what changed() said last, for tools/person_check_recordings.py
         self.looked = self.told = float("-inf")
         self.quick = float(AT_ONCE)   # quick looks left
 
@@ -78,19 +97,27 @@ class PersonCheck:
             return False
         self.quick -= quick
         self.looked = now
+        if picture is not None and self.recent[-1][0] != now:
+            self.recent.append((now, picture))
         return True
 
     def found(self, now, items, height, picture=None):
         """What the detector saw in a picture. Returns (score, picture) of the best one when it is time for an alert."""
         moved = [b for _, boxes, _ in list(self.moved) for b in boxes]
-        score = max((d["conf"] for d in items if d["label"] == "person" and d["conf"] >= self.conf
-                     and d["h"] >= self.min_height * height
-                     and any(touch((d["x"], d["y"], d["w"], d["h"]), b) for b in moved)), default=0)
+        score, box = max(((d["conf"], (d["x"], d["y"], d["w"], d["h"])) for d in items if d["label"] == "person" and d["conf"] >= self.conf
+                          and d["h"] >= self.min_height * height
+                          and any(touch((d["x"], d["y"], d["w"], d["h"]), b) for b in moved)), default=(0, None))
+        second, self.second, self.change = self.second, None, None
         if not score:
             return None
+        if second and second[0] == now:
+            self.change = changed(self.first[1], second[1], box)
+            if self.change < CHANGED:
+                return None
         self.quick = max(self.quick, 4.0)      # make sure soon
         if not self.hits or now - self.hits[-1][0] > WINDOW:       # the first one
-            self.near = [now + s for s in NEAR]
+            self.first = next((r for r in self.recent if r[0] == now), None)
+            self.near = [now + s for s in NEAR] if self.first else []
         self.hits.append((now, score, picture))
         while now - self.hits[0][0] > WINDOW:
             self.hits.popleft()
@@ -98,7 +125,7 @@ class PersonCheck:
             return None
         best = max(self.hits, key=lambda h: h[1])
         self.hits.clear()
-        self.near = []
+        self.near, self.first = [], None
         self.told = now
         return best[1:]
 
@@ -108,5 +135,7 @@ class PersonCheck:
             at = self.near.pop(0)
             t, picture = min(self.recent, key=lambda r: abs(r[0] - at), default=(float("inf"), None))
             if abs(t - at) <= .13:
-                return t, picture
+                self.second = t, picture
+                return self.second
+        self.first = None
         return None

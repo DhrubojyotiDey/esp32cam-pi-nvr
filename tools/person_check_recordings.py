@@ -72,7 +72,9 @@ def main():
                 if best and best["conf"] >= conf or alert or a.all:
                     seen += bool(best and best["conf"] >= conf)
                     what = f"{best['conf']:.2f}  height {100 * best['h'] // H} %, at {100 * (best['x'] + best['w'] // 2) // W} % of the width" if best else "nobody"
-                    print(f"  {int(at // 60):2}:{at % 60:04.1f}  {what}{'   ALERT' if alert else ''}", flush=True)
+                    box = f"  box {best['x']},{best['y']} {best['w']}x{best['h']}" if best else ""
+                    change = "" if old or check.change is None else f"  changed {100 * check.change:.0f} %"
+                    print(f"  {int(at // 60):2}:{at % 60:05.2f}  {what}{box}{change}{'   ALERT' if alert else ''}", flush=True)
                 alerts += bool(alert)
                 if alert:
                     break
