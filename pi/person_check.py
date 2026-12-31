@@ -20,8 +20,9 @@ NEAR = (0.25, -0.25, 0.5)     # after a first picture with a person, those so ma
                          # somebody half hidden is recognised for half a second only (same recording)
 CHANGED = 0.35           # of the person's box must differ between the two pictures then. Measured on recordings: the visitor
                          # 0.43 to 0.67, a thing that looks like a person at night at most 0.26, from the noise alone
-THING, TIMES, SURER = 3600.0, 3, 0.1     # what was seen in the same place so often in the last hour, for five minutes or
-                         # longer, is a thing. There, only somebody who is recognised so much more clearly counts
+THING, TIMES, SURER, SURE = 3600.0, 3, 0.1, 0.75     # what was seen in the same place so often in the last hour, for five minutes or
+                         # longer, is a thing. There, only somebody who is recognised so much more clearly counts, or
+                         # whoever is recognised for sure: things reached at most 0.65, people who had stayed there 0.81
 CELLS = (16, 12)         # the picture is divided into so many columns and rows, to learn where it usually moves
 MEMORY = 600.0           # seconds; how long that takes. With 120, a visitor's own place was "usual" after 6 s
 USUAL = 0.05             # share of the time from which on motion in a place is nothing special
@@ -114,7 +115,7 @@ class PersonCheck:
     def _thing(self, now, score, box):
         """Is this what has been standing there for a while? The last minute is left out: that can be the visitor."""
         there = [(t, s) for t, s, b in self.places if now - t > 60 and same_place(b, box)]
-        return len(there) >= TIMES and now - there[0][0] >= 300 and score < max(s for _, s in there) + SURER
+        return len(there) >= TIMES and now - there[0][0] >= 300 and score < min(SURE, max(s for _, s in there) + SURER)
 
     def found(self, now, items, height, picture=None):
         """What the detector saw in a picture. Returns (score, picture) of the best one when it is time for an alert."""

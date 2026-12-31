@@ -123,6 +123,9 @@ class Rules(unittest.TestCase):
         c = PersonCheck()
         for t in range(0, 600, 60): look(c, t, .5, x=60)
         self.assertIsNone(look(c, 700, .5, x=130)); self.assertTrue(look(c, 704, .5, x=130), "somebody beside it")
+        c = PersonCheck()                                  # the place where somebody sat for ten minutes (25 December, 18:14)
+        for t in range(0, 600, 10): look(c, t, .86)
+        self.assertIsNone(look(c, 700, .81)); self.assertTrue(look(c, 701, .8), "the next visitor")
         c = PersonCheck()                                  # somebody who stays: again after the quiet minute
         self.assertIsNone(look(c, 0, .5)); self.assertTrue(look(c, 1, .5))
         self.assertIsNone(look(c, 70, .5)); self.assertTrue(look(c, 71, .5))
