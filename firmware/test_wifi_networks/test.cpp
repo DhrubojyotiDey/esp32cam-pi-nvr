@@ -226,5 +226,11 @@ int main() {
   fresh({A, B}); old_firmware("Home", "password-a"); power(); run(10); ask("do=add&ssid=Upstairs&pass=password-b"); held = true;
   home[0].up = false; run(1); home[0].up = true; run(6); CHECK(where() == "Home/1");
 
+  TEST("why there is no Wi-Fi, for a new version on trial");
+  { char w[64]; const auto why = [&] { wn_trouble(w, sizeof(w)); return std::string(w); };
+    fresh({A}); old_firmware("Home", "password-a"); power(); run(10); CHECK(why() == "");
+    home[0].up = false; power(); run(60); CHECK(why() == "no Wi-Fi, reason 201, not in range");
+    home[0].up = true; home[0].pass = "x"; power(); run(60); CHECK(why() == "no Wi-Fi, reason 15, " + std::to_string(A.rssi) + " dBm"); }
+
   printf("ALL PASSED\n");
 }

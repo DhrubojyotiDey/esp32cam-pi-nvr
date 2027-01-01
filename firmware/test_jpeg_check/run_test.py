@@ -155,9 +155,10 @@ def main():
         print(f"stream: {len(held & joined)} of {len(joined)} damaged pictures held back, {len(held - joined)} good ones, "
               f"{checked} of {len(shots)} checked")
         assert len(held & joined) >= .95 * len(joined) and not held - joined
-        r = run(safe, [flip(b)[:20000] + b"\xff\xd9" for b in shots[:100]], "filter").split()[0]
-        assert r.rstrip("0").count("1") == 12 and r.endswith("0" * 80), r
-        print("a camera whose pictures never pass: the check switches itself off after 12")
+        torn = [b[:20000] + b"\xff\xd9" for b in base]
+        r = run(safe, torn * 5 + base * 2 + torn[:1] + base, "filter").split()[0]
+        assert r == "1" * 12 + "0" * 128 + "1" + "0" * 20, r
+        print("a camera whose pictures never pass: everything is sent after 12. When they are good again, so is the check")
 
         # Nonsense must not make it read or write outside: the sanitizers would stop it.
         wild = []
