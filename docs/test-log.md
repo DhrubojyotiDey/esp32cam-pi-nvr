@@ -800,3 +800,22 @@ ok    installing an older version works, the old failure is forgotten
 ```
 
 `firmware/test_wifi_networks` passes too. The longer attempts themselves need a real board: the emulator has no Wi-Fi.
+
+### 2026-12-31: `s3-2.6` and `motion-15` on the cameras
+Both installed from the page and kept. Measured on the Pi, times in IST:
+
+| | S3, `s3-2.6` | ESP32-CAM, `motion-15` |
+|---|---|---|
+| Update | 20:34:15 to 20:35:07 | file sent in 26 s, confirmed 23:46:18, 28 s without pictures |
+| "Restart camera" on the page, until the first new picture | 16.7 s | 16.7 s |
+| `restart_why` after it | `asked by the Pi` | `asked by the Pi` |
+| `/info` as seen by the Pi | `"pair":"you"`, also after the restart | the same |
+| Wi-Fi | -49 dBm | -74 dBm |
+| Pictures per second, camera and sent | 17 to 19 sent in the evening, 8.6 in night mode | 12.5 and 1.1 to 1.8 |
+| Damaged pictures | 1 of 1,365, then 0 of 531 | - |
+
+The S3 with `s3-2.4` at the same place by day, 06:49: camera 26.4, sent 22.5, recorder 21.9 pictures per second, 954 KB/s, 21 damaged of 85,286.
+
+The first start of `s3-2.6` after `s3-2.4` noted "3 after 4294965105s": it read the check value of the run time (all bits inverted), because the two lay the other way round in the older version. It was 2190 s. This can only happen at that change.
+
+The ESP32-CAM is held back by its Wi-Fi: with the other two cameras switched off, all 12.5 pictures per second arrived. That a second address is refused with 409 while the Pi is there was only tested in the emulator.
