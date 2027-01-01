@@ -819,3 +819,26 @@ The S3 with `s3-2.4` at the same place by day, 06:49: camera 26.4, sent 22.5, re
 The first start of `s3-2.6` after `s3-2.4` noted "3 after 4294965105s": it read the check value of the run time (all bits inverted), because the two lay the other way round in the older version. It was 2190 s. This can only happen at that change.
 
 The ESP32-CAM is held back by its Wi-Fi: with the other two cameras switched off, all 12.5 pictures per second arrived. That a second address is refused with 409 while the Pi is there was only tested in the emulator.
+
+### 2026-12-31: person alerts of the S3, and new rules for the Pi's check
+The alerts of 28 December, by the colour of the box in the saved photo:
+
+| Camera | Alerts | Confirmed by the Pi's detector (0.45 or more) |
+|---|---|---|
+| S3, its own detector (0.70 to 0.89) | 258 | 0; two of 20 photos looked at show part of a person |
+| S3, the Pi's check | 4 | 1 |
+| MaixDuino, its own detector (0.60 to 0.84) | 231 | 0; no person in 20 of 20 photos, all of them dark |
+
+On 31 December (the S3 had power from 04:51 to 11:07 and from 19:58) three visits were found in the recordings, all of people who were partly hidden. None gave an alert, and there was no false one. At 08:49 the detector was sure for half a second only.
+
+The new rules in `pi/person_check.py` on the same recordings (`tools/person_check_recordings.py`, 4 and 8 pictures per second, looks moved by 0 to 3 pictures):
+
+| Recording | Old rules | New rules |
+|---|---|---|
+| Visit of 31 December, 08:49 | 1 of 6 runs alert | every run |
+| Visit of 27 December, 15:17 | every run | every run |
+| Night of 31 December, 04:50 to 05:50, a thing that reaches 0.65 | no alert in the runs made | no alert in 4 runs |
+| 25 December, 18:14, where people had been sitting before | alert | alert at the same times |
+| Visit of 31 December, 10:39, head hidden | no alert | no alert: 0.42 at most |
+
+Two earlier versions of the rules gave a false alert at night. Looking at neighbouring pictures alone is weak proof, because noise changes up to 26 % of the box of a still thing (a visitor 43 to 67 %, one visitor only 7 to 30 %). Hence the limit of 35 % and the learning of things. Not installed yet at the time of writing.
