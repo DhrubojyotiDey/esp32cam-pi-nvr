@@ -1,6 +1,6 @@
 # Wi-Fi networks of the cameras
 
-A camera with `motion-13` (ESP32-CAM) or `s3-2.0` (ESP32-S3) or newer remembers up to **5 networks** and moves between them, by itself or when you say so. The page shows how strong each camera's signal is. The MaixDuino can't take part: its Wi-Fi chip only sends pictures and can't receive settings, so its Wi-Fi is set over USB.
+A camera with `motion-13` (ESP32-CAM) or `s3-2.0` (ESP32-S3) or newer remembers up to **5 networks** and moves between them, by itself or when you say so. The page shows how strong each camera's signal is. The MaixDuino takes part from `maixlink-5` on; with older firmware its Wi-Fi is set over USB.
 
 **Not yet tried on a real camera** (2026-12-27). What was tested, and how, is in [test-log.md](test-log.md).
 
@@ -9,6 +9,7 @@ A camera with `motion-13` (ESP32-CAM) or `s3-2.0` (ESP32-S3) or newer remembers 
 - Camera > **Details** > **Wi-Fi**: the network in use, the saved networks, and adding one. "Look for networks" lists what the camera itself can see; the picture may pause for some seconds.
 - **Also save it on** gives the same network to your other cameras in one go. They stay where they are.
 - **Use now** changes the network, and the camera then stays on that one while it works. **Choose the network by itself** gives the choice back to the camera.
+- **All cameras**: "All use …" sends every camera to one saved network, one after the other, and shows how far it is. It stops at the first camera that doesn't get there and leaves the rest where they are. A camera that doesn't have the network saved, or doesn't answer, is skipped and named. "Each chooses by itself" undoes it.
 
 Every network must lead to the same home network as the Pi: a second router set up as an access point, or a mesh. A guest network usually keeps devices apart, and then the Pi can't reach the camera. The cameras use 2.4 GHz only.
 
@@ -34,4 +35,4 @@ If the camera gets another address on the new network, the web app and the recor
 ## For developers
 - Firmware: `firmware/common/wifi_networks.h`, copied into both firmwares by `tools/sync_wireless_update.sh`. The starter keeps its own small code for one network (`starter_wifi.inc`). Test without a board: the command is at the top of `firmware/test_wifi_networks/test.cpp`.
 - Camera: `GET /wifi`, and `POST /wifi` with a form: `do=add&ssid=…&pass=…[&use=1]`, `do=use&ssid=…`, `do=auto`, `do=forget&ssid=…`, `do=scan`. Only the paired Pi may ask.
-- Pi: `pi/wifi_networks.py`, `GET` and `POST /api/v2/cameras/<id>/wifi`. It asks a camera every 30 s while the page is open, every 10 s with the Wi-Fi window open, every 2 s during a move, and otherwise not at all. Test: `python3 pi/test_wifi_networks.py`, with the pretend cameras of `pi/pretend_camera.py`.
+- Pi: `pi/wifi_networks.py`, `GET` and `POST /api/v2/cameras/<id>/wifi`. It asks a camera every 30 s while the page is open, every 10 s with the Wi-Fi window open, every 2 s during a move, and otherwise not at all. `{"do":"use","ssid":"…","all":true}` and `{"do":"auto","all":true}` are for all cameras. Tests: `python3 pi/test_wifi_networks.py` and `python3 pi/test_checkin.py`, with the pretend cameras of `pi/pretend_camera.py`.

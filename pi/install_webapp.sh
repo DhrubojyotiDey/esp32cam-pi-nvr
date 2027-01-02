@@ -13,13 +13,15 @@ port() { grep '^STREAM_PORT=' "$CONF/$1.env" | cut -d= -f2 | tr -d '\r'; }
 online() { curl -s -m 10 "http://127.0.0.1:$(port "$1")/health" | python3 -c 'import json,sys
 a=json.load(sys.stdin).get("last_frame_age_s"); sys.exit(not (a is not None and a<10))' 2>/dev/null; }
 
-PAGE="webapp.py outages.py wifi_networks.py camera_address.py fw_update.py fw_build.py setup_camera.py web firmware source"      # what the page needs besides the recorder's files
+PAGE="webapp.py outages.py notices.py reach.py wifi_networks.py camera_address.py fw_update.py fw_build.py setup_camera.py cam_discover.py web firmware source"      # what the page needs besides the recorder's files
 
 # Puts the recorder, the settings files and the page back. A backup from before the first install has no page: then the page is switched off.
 undo() {
   local f changed=0
   [ -f "$1/cam_nvr.py" ] && [ -d "$1/conf" ] || { echo "$1 is not a backup"; return 1; }
   echo "restoring $1"
+  # Only the newer cam_discover.py takes this request away; with an older one the search would start over and over.
+  systemctl disable --now esp32cam-discover.path 2>/dev/null || true; rm -f "$STATE/discover-now"
   for f in cam_nvr.py view.py person_check.py; do [ ! -f "$1/$f" ] || cmp -s "$1/$f" "$OPT/$f" || changed=1; done
   for f in "$1"/conf/*.env; do cmp -s "$f" "$CONF/$(basename "$f")" || changed=1; done
   cp -a "$1/cam_nvr.py" "$OPT/"; cp -a "$1"/conf/* "$CONF/"; for f in view.py person_check.py; do [ ! -f "$1/$f" ] || cp -a "$1/$f" "$OPT/"; done
@@ -58,7 +60,7 @@ echo "online before: ${was[*]:-none}"
 restart=0
 cmp -s "$HERE/cam_nvr.py" "$OPT/cam_nvr.py" && cmp -s "$HERE/view.py" "$OPT/view.py" && cmp -s "$HERE/person_check.py" "$OPT/person_check.py" || restart=1
 
-install -m 644 "$HERE/view.py" "$HERE/fw_update.py" "$HERE/fw_build.py" "$HERE/webapp.py" "$HERE/outages.py" "$HERE/wifi_networks.py" "$HERE/camera_address.py" "$HERE/person_check.py" "$HERE/cam_nvr.py" "$OPT/"
+install -m 644 "$HERE/view.py" "$HERE/fw_update.py" "$HERE/fw_build.py" "$HERE/webapp.py" "$HERE/outages.py" "$HERE/notices.py" "$HERE/reach.py" "$HERE/wifi_networks.py" "$HERE/camera_address.py" "$HERE/person_check.py" "$HERE/cam_nvr.py" "$HERE/cam_discover.py" "$OPT/"
 [ ! -f "$HERE/setup_camera.py" ] || install -m 644 "$HERE/setup_camera.py" "$OPT/"
 if ls "$HERE"/firmware/*.bin >/dev/null 2>&1; then install -d "$OPT/firmware"; install -m 644 "$HERE"/firmware/*.bin "$OPT/firmware/"; fi
 # The source of the camera firmware, from which the Pi builds (the tools for it: install_builder.sh).
@@ -77,8 +79,8 @@ sed -i 's|"control_url": *"http://192.168.0.129"|"control_url": "http://esp32cam
 python3 -m json.tool "$CONF/cameras.json" >/dev/null
 
 if [ "$restart" = 1 ]; then for i in $(instances); do systemctl restart "esp32cam-nvr@$i"; done; else echo "recorder unchanged, not restarted"; fi
-install -m 644 "$HERE"/esp32cam-{web.service,build.service,build.path} /etc/systemd/system/
-systemctl daemon-reload; systemctl enable --now esp32cam-build.path; systemctl enable esp32cam-web.service; systemctl restart esp32cam-web.service
+install -m 644 "$HERE"/esp32cam-{web.service,build.service,build.path,discover.path} /etc/systemd/system/
+systemctl daemon-reload; systemctl enable --now esp32cam-build.path esp32cam-discover.path; systemctl enable esp32cam-web.service; systemctl restart esp32cam-web.service
 
 for i in "${was[@]}"; do
   ok=0; for _ in $(seq 30); do sleep 2; online "$i" && { ok=1; break; }; done

@@ -27,7 +27,7 @@ A home surveillance system built from cheap boards.
 | Wi-Fi setup without editing code | Open captive portal `ESP32CAM-Setup`; pick your network from a scan list |
 | One firmware for every board | Each board names itself `esp32cam-<mac>` from its MAC address; no fixed IPs |
 | Pi finds cameras automatically | `cam_discover.py` scans the LAN every 2 min, makes a recorder service per camera |
-| Camera finds the Pi | The Pi calls the camera's `/pair`; the camera then redirects browsers to the Pi page |
+| Camera finds the Pi | The Pi calls the camera's `/pair` and repeats it ([docs](docs/pi.md)); the camera then redirects browsers to the Pi page |
 | Pi is the only stream client | Camera stream accepts the paired Pi only; port 80 redirects everyone else |
 | 24-hour video files | 10-minute segments merged without re-encoding at 00:30 |
 | Motion detection with boxes | OpenCV MOG2 on a downscaled frame; boxes only on the live view, recording stays clean |

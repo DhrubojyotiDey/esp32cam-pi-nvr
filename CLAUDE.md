@@ -46,7 +46,7 @@ MaixDuino (K210) --fetches /small.jpg--> runs YOLO --> (planned) posts labels to
 - Conclusion so far: routing all video through the MaixDuino is not viable at ~2 fps. Recommended design: MaixDuino sends labels/boxes only, the Pi draws them and keeps full-rate recording. A microSD card may cut the decode time; the owner has not said whether they have one.
 
 ## Device access
-- ESP32 / MaixDuino flashing is by USB from the owner's Windows PC. Pi-side agents cannot reach them unless the boards are moved to the Pi's USB ports.
+- ESP32 / MaixDuino flashing is by USB from the owner's Windows PC. Pi-side agents cannot reach them and the boards must not go onto the Pi's USB ports: on 2026-12-27 the recordings disk dropped off there. Exception: wireless updates from the Pi (docs/wireless-updates.md, docs/maixduino-updates.md for the MaixDuino's Wi-Fi chip and camera program from maixlink-2), which the owner asked for.
 
 ## Suggested first checks for whoever takes over
 1. `systemctl status esp32cam-nvr@esp32cam-643200` and `curl -s localhost:8081/health` (expect `recording: true`).

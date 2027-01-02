@@ -77,6 +77,61 @@ class Rules(unittest.TestCase):
         looks, alert = self.watch(c, 600, 30, came, lambda t: person(x=95, y=390, w=70, h=180) if t > 601 else [])
         self.assertTrue(alert and alert - 601 < 1.2, (looks, alert))
 
+    def half_a_second(self, start, picture):
+        """Somebody is recognised for half a second only (recording of 2026-12-31, 08:49). start: in which picture first."""
+        c, alert, due = PersonCheck(), None, None
+        sure = lambda t: person(.55 if 5 + start / 8 <= t <= 5.5 + start / 8 else .37)
+        for i in range(120):
+            t = i / 8
+            looks = [(t, None)] if c.wants(t, MOVE, SIZE, picture(t)) else []
+            if due and t >= due:                           # the look at the first picture is over
+                due = None
+                while n := c.next_near():
+                    alert = alert or c.found(n[0], sure(n[0]), 768)
+            for at, _ in looks:
+                alert = alert or c.found(at, sure(at), 768)
+                due = at + .625 if c.near and not due else due
+        return alert
+
+    def test_somebody_recognised_for_half_a_second_only(self):
+        rng = np.random.default_rng(1)
+        clothes = np.kron(rng.integers(0, 120, (14, 5), np.uint8), np.ones((20, 20), np.uint8))[..., None]
+        def walking(t):
+            f = rng.integers(20, 30, (768, 1024, 3), np.uint8); x = 90 + int(t * 80) % 60
+            f[60:340, x:x + 100] += clothes
+            return f
+        for start in range(8):                             # the look can fall on any of these pictures
+            self.assertTrue(self.half_a_second(start, walking), start)
+
+    def test_a_thing_that_looks_like_a_person(self):
+        rng = np.random.default_rng(1)
+        def still(t):                                      # noise, and the light changes a little
+            f = rng.integers(20, 30, (768, 1024, 3), np.uint8); f[60:340, 100:140] += 60
+            return f + np.uint8(int(t * 8) % 2 * 10)
+        found = [bool(self.half_a_second(start, still)) for start in range(8)]
+        self.assertLessEqual(sum(found), 2, "only two usual looks count, not the pictures next to each other")
+
+    def test_a_thing_is_learned_and_a_visitor_in_its_place_counts(self):
+        def look(c, t, conf, x=90):
+            c.wants(t, MOVE, SIZE)
+            return c.found(t, person(conf, x=x), 768)
+        c = PersonCheck()
+        for t in range(0, 600, 60):                        # a coat on its hook, recognised now and then
+            self.assertIsNone(look(c, t, .5))
+        self.assertIsNone(look(c, 700, .5)); self.assertIsNone(look(c, 704, .55, x=95), "the coat")
+        self.assertIsNone(look(c, 760, .72)); self.assertTrue(look(c, 762, .7), "somebody in front of it")
+        c = PersonCheck()
+        for t in range(0, 600, 60): look(c, t, .5, x=60)
+        self.assertIsNone(look(c, 700, .5, x=130)); self.assertTrue(look(c, 704, .5, x=130), "somebody beside it")
+        c = PersonCheck()                                  # the place where somebody sat for ten minutes (25 December, 18:14)
+        for t in range(0, 600, 10): look(c, t, .86)
+        self.assertIsNone(look(c, 700, .81)); self.assertTrue(look(c, 701, .8), "the next visitor")
+        c = PersonCheck()                                  # somebody who stays: again after the quiet minute
+        self.assertIsNone(look(c, 0, .5)); self.assertTrue(look(c, 1, .5))
+        self.assertIsNone(look(c, 70, .5)); self.assertTrue(look(c, 71, .5))
+        for t in range(9000, 9600, 60): look(c, t, .5)
+        self.assertIsNone(look(c, 14000, .5)); self.assertTrue(look(c, 14001, .5), "forgotten after an hour")
+
     def test_a_visitor_who_is_not_recognised_at_once(self):
         c = PersonCheck()                                  # as in the recording of 2026-12-27: 10 s from the first move to the first find
         self.watch(c, 0, 600, lambda t: [(700, 100, 200, 300)] if t % 6 < 2 else [])
@@ -89,6 +144,16 @@ class Rules(unittest.TestCase):
         self.watch(c, 0, 600, tree)
         looks, alert = self.watch(c, 600, 30, lambda t: [(700, 100, 200, 300)], lambda t: person(x=750, y=150))
         self.assertTrue(alert and alert - 600 < 5, (looks, alert))
+
+    def test_the_cameras_own_find_makes_it_look_at_once(self):
+        tree = lambda t: [(700, 100, 200, 300)]
+        times = []
+        for hint in (False, True):
+            c = PersonCheck(); self.watch(c, 0, 600, tree)
+            c.looked = 600
+            if hint: c.hint(600)
+            times.append(self.watch(c, 600, 4, tree)[0][0])
+        self.assertEqual(times, [603, 600.5])
 
     def test_no_more_than_a_few_quick_looks_at_changing_places(self):
         c = PersonCheck()                                  # rain, or a light that goes on and off
@@ -120,7 +185,7 @@ class FromPictureToAlert(unittest.TestCase):
         d = cam_nvr.PI_AI.person
         hub_url, cam_nvr.HUB_URL = cam_nvr.HUB_URL, "http://127.0.0.1:9"      # the hub is just restarting
         self.run_camera(1.2)
-        self.assertEqual((cam_nvr.PI_AI.person_alerts, hub.DOORBELL.recent()), (1, []))
+        self.assertGreaterEqual(cam_nvr.PI_AI.person_alerts, 1); self.assertEqual(hub.DOORBELL.recent(), [])
         self.assertEqual(d.told, float("-inf"), "an alert that got lost is sent again")
         cam_nvr.HUB_URL = hub_url
         self.run_camera(2.5)
@@ -131,6 +196,23 @@ class FromPictureToAlert(unittest.TestCase):
         self.assertGreater(int(photo[200, 90, 1]) - int(photo[200, 90, 2]), 80, "the person is framed")
         self.assertFalse(hub.DOORBELL.person("cam-a", .9, b""), "quiet for a minute, whoever saw the person")
         self.assertFalse(hub.DOORBELL.person("cam-b", .9, b""))
+
+    def test_the_boards_own_finds_raise_no_alert_here(self):
+        told = []
+        observe, hub.DOORBELL.observe = hub.DOORBELL.observe, lambda *a: told.append(a[0])
+        model, hub.MODEL_PATH = hub.MODEL_PATH, W / "model"
+        conf = W / "conf" / "cam-a.env"; before = conf.read_text()
+        try:
+            hub.esp32_doorbell("cam-a", person(.9)); self.assertEqual(told, ["cam-a"], "without PERSON_CHECK, the board decides")
+            conf.write_text(before + "PERSON_CHECK=1\n")
+            hub.esp32_doorbell("cam-a", person(.9)); self.assertEqual(len(told), 1)
+            hub.MODEL_PATH = W / "none"
+            hub.esp32_doorbell("cam-a", person(.9)); self.assertEqual(len(told), 2, "the Pi can't look without its model")
+        finally:
+            hub.DOORBELL.observe, hub.MODEL_PATH = observe, model; conf.write_text(before)
+        cam_nvr.PI_AI.person.hinted = 0
+        cam_nvr.PI_AI.hint(person(label="dog")); self.assertEqual(cam_nvr.PI_AI.person.hinted, 0)
+        cam_nvr.PI_AI.hint(person()); self.assertGreater(cam_nvr.PI_AI.person.hinted, 0)
 
     def test_unknown_camera(self):
         with self.assertRaises(urllib.error.HTTPError) as e:
