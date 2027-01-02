@@ -2,7 +2,7 @@
 
 The Pi is in charge. Every camera reports to it every few seconds and gets its orders with the answer. So a camera whose address has changed is found at once, and an order reaches a camera that the Pi can't call right now.
 
-**State 2027-01-02:** the Pi's part is in this repository and tested with pretend cameras. Firmware that reports comes with `motion-16` and `s3-2.7`. Older firmware works as before: the Pi calls the camera.
+**State 2027-01-02:** the Pi's part runs on the Pi since 18:25. Firmware that reports is built: `s3-2.7` and `motion-16`, and `maixlink-5` for the MaixDuino. None of them has run on a real board yet. Older firmware works as before: the Pi calls the camera.
 
 ## Restart connection
 The button is on the card of every camera without a picture, in its enlarged view and under **Details**. It tries one thing after the other until there are pictures again, and the page shows each step:

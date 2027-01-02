@@ -32,7 +32,6 @@
 #include "esp_camera.h"
 #include "esp_jpeg_dec.h"
 #include "esp_jpeg_enc.h"
-#include "esp_http_client.h"
 #include "lwip/sockets.h"
 #include "lwip/api.h"
 #include "lwip/tcp.h"
@@ -49,13 +48,14 @@ extern "C" {                              // these two lack it
 #include "camera_module.h"
 #include "jpeg_check.h"
 #include "wifi_networks.h"
+#include "checkin.h"
 
 #ifdef BUILD_BOARD                       // built by the Pi for one board, see camera_module.h
 #define FW_BOARD   BUILD_BOARD
 #else
 #define FW_BOARD   "esp32s3cam-n16r8"   // wireless updates are accepted only for the same board type
 #endif
-#define FW_VERSION "s3-2.6"
+#define FW_VERSION "s3-2.7"
 #ifndef BUILD_DETECT
 #define BUILD_DETECT 1                   // 0 = without face and person detection, for boards with little memory
 #endif
@@ -434,26 +434,21 @@ static size_t take_frame(uint32_t *seq, uint8_t **buf, size_t *cap, uint16_t *w,
     return n;
 }
 
-// ---- detection poster: sends the newest person detection to the hub, never blocks detection ----
+// ---- to the Pi: check-ins, and the newest person detection, which never blocks the detection ----
 static void post_task(void *)
 {
-    char url[96], body[768];
+    static char body[sizeof g_post_body];
     while (1) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        char ip[16]; int port;
-        if (!pr_get(ip, sizeof ip, &port)) continue;
-        xSemaphoreTake(g_mux, portMAX_DELAY);
-        strlcpy(body, g_post_body, sizeof body);
-        xSemaphoreGive(g_mux);
-        snprintf(url, sizeof url, "http://%s:%d/api/v1/detections", ip, port);
-        esp_http_client_config_t hc = {};
-        hc.url = url; hc.method = HTTP_METHOD_POST; hc.timeout_ms = 1500;
-        esp_http_client_handle_t cl = esp_http_client_init(&hc);
-        esp_http_client_set_header(cl, "Content-Type", "application/json");
-        esp_http_client_set_post_field(cl, body, strlen(body));
-        if (esp_http_client_perform(cl) == ESP_OK && esp_http_client_get_status_code(cl) == 200) c_post_ok++;
-        else c_post_fail++;
-        esp_http_client_cleanup(cl);
+        const bool found = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+        char ip[16]; int port; const char *answer;
+        if (found && pr_get(ip, sizeof ip, &port)) {
+            xSemaphoreTake(g_mux, portMAX_DELAY);
+            strlcpy(body, g_post_body, sizeof body);
+            xSemaphoreGive(g_mux);
+            if (ci_post(ip, port, "/api/v1/detections", body, 1500, &answer) == 200) c_post_ok++;
+            else c_post_fail++;
+        }
+        ci_poll();
     }
 }
 
@@ -661,6 +656,15 @@ static bool send_all(int fd, const uint8_t *p, size_t n)
     return !n;
 }
 
+// The stream that is running, -1 = none. Before the camera leaves a network it ends the stream: otherwise both sides would
+// wait for the old connection, here for up to 10 s, before a new one can begin.
+static volatile int g_stream_fd = -1;
+static void end_stream(void)
+{
+    const int fd = g_stream_fd;
+    if (fd >= 0) shutdown(fd, SHUT_RDWR);
+}
+
 static esp_err_t stream_handler(httpd_req_t *req)
 {
     // Written straight to the connection, one block per picture: the server's chunked sending makes six small pieces of it.
@@ -676,6 +680,7 @@ static esp_err_t stream_handler(httpd_req_t *req)
     from_pi(req);                                    // anyone may watch, but the Pi's recorder counts for wifi_networks.h
     bool ok = send_all(fd, (const uint8_t *)HEAD, sizeof HEAD - 1);
     g_clients++;
+    g_stream_fd = fd;
     int64_t next = 0;
     while (ok && !g_updating) {
         const int64_t now = esp_timer_get_time();
@@ -703,8 +708,9 @@ static esp_err_t stream_handler(httpd_req_t *req)
         nodelay = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof nodelay);
         if (ok && tail) ok = send_all(fd, p + all - tail, tail);
-        if (ok) { c_sent++; pr_heard(who); }
+        if (ok) { c_sent++; if (pr_heard(who)) ci_sent(); }
     }
+    g_stream_fd = -1;
     g_clients--;
     free(buf);
     return ESP_FAIL;                                   // tells the server to close this connection
@@ -747,20 +753,6 @@ static uint32_t c_wifi_down = 0;            // connections to the router lost si
 static int g_wifi_reason = 0;               // why the last one was lost (wifi_err_reason_t)
 static volatile bool g_wifi_up = false;
 static volatile bool g_try_watchdog = false;
-static const char *wifi_mode(void)          // what was agreed with the router
-{
-    wifi_phy_mode_t m;
-    if (esp_wifi_sta_get_negotiated_phymode(&m) != ESP_OK) return "";
-    switch (m) {
-    case WIFI_PHY_MODE_LR:   return "LR";
-    case WIFI_PHY_MODE_11B:  return "b";
-    case WIFI_PHY_MODE_11G:  return "g";
-    case WIFI_PHY_MODE_HT20: return "n 20 MHz";
-    case WIFI_PHY_MODE_HT40: return "n 40 MHz";
-    default:                 return "?";
-    }
-}
-
 static uint32_t s_last_cap = 0, s_last_sent = 0, s_last_det = 0, s_last_bytes = 0, s_last_wait = 0;
 static int64_t s_last_t = 0;
 static esp_err_t status_handler(httpd_req_t *req)
@@ -804,10 +796,10 @@ static esp_err_t status_handler(httpd_req_t *req)
         "\"sat\":%d,\"con\":%d,\"bri\":%d,\"sharp\":%d,\"awb\":%d,\"awb_gain\":%d,\"wbmode\":%d,\"aec\":%d,"
         "\"aec2\":%d,\"ae_level\":%d,\"aec_value\":%d,\"agc\":%d,\"agc_gain\":%d,\"gainceiling\":%d,\"lenc\":%d,"
         "\"bpc\":%d,\"wpc\":%d,\"raw_gma\":%d,\"denoise\":%d,\"hmirror\":%d,\"vflip\":%d,"
-        "\"hub\":\"%s:%d\",\"post_ok\":%lu,\"post_fail\":%lu,\"heap\":%u,\"psram\":%u,\"up_s\":%lld}",
+        "\"hub\":\"%s:%d\",\"post_ok\":%lu,\"post_fail\":%lu,\"checkins\":%lu,\"checkins_failed\":%lu,\"did\":%lu,\"heap\":%u,\"psram\":%u,\"up_s\":%lld}",
         g_id, g_board ? g_board->name : "", g_sensor, rssi, fc, fsent, c_last_bytes / 1024.0f, g_night.on ? "true" : "false",
         g_night.gain, g_light, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (long long)(now / 1000000),
-        wifi_mode(), channel, (unsigned long)c_wifi_down, g_wifi_reason, kbps, wait, g_packets, g_video,
+        ci_wifi_mode(), channel, (unsigned long)c_wifi_down, g_wifi_reason, kbps, wait, g_packets, g_video,
         (int)esp_reset_reason(), rl_why, (unsigned long)rl_starts, rl_last,
         (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
@@ -824,7 +816,7 @@ static esp_err_t status_handler(httpd_req_t *req)
         s ? s->status.agc : 0, s ? s->status.agc_gain : 0, s ? s->status.gainceiling : 0, s ? s->status.lenc : 0,
         s ? s->status.bpc : 0, s ? s->status.wpc : 0, s ? s->status.raw_gma : 0, s ? s->status.denoise : 0,
         s ? s->status.hmirror : 0, s ? s->status.vflip : 0, hub, hub_port, (unsigned long)c_post_ok,
-        (unsigned long)c_post_fail,
+        (unsigned long)c_post_fail, (unsigned long)ci.ok, (unsigned long)ci.failed, (unsigned long)ci_kept.did,
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
         (long long)(now / 1000000));
     httpd_resp_set_type(req, "application/json");
@@ -1146,6 +1138,8 @@ static void on_wifi(void *, esp_event_base_t base, int32_t id, void *data)
 }
 static void radio_join(const WnNet &net, const WnSeen *ap)
 {
+    if (g_wifi_up) { end_stream(); vTaskDelay(pdMS_TO_TICKS(100)); }      // the Pi should still hear of it
+    s_sent = seconds();                              // a new chance for "connection stuck"
     esp_wifi_disconnect();
     vTaskDelay(pdMS_TO_TICKS(100));                  // until the old connection is gone
     wifi_config_t wc = {};
@@ -1224,7 +1218,10 @@ extern "C" void app_main(void)
     wifi_start();
     link_watch_start();
     xTaskCreatePinnedToCore(cap_task, "cap", 6144, nullptr, 6, nullptr, 0);
-    xTaskCreatePinnedToCore(post_task, "post", 6144, nullptr, 2, &g_post_task, 0);
+    static const CheckIn checkin = {g_id, FW_VERSION, [](CiNumbers *n) { *n = {c_cap, c_sent, send_us(), g_clients}; },
+                                    [] { return (bool)g_updating; }};
+    ci_begin(checkin);
+    xTaskCreatePinnedToCore(post_task, "post", 4608, nullptr, 2, &g_post_task, 0);
     xTaskCreatePinnedToCore(det_task, "det", 16384, nullptr, 3, nullptr, 1);
     http_start();
     uint32_t lc = 0, ls = 0;
@@ -1234,6 +1231,7 @@ extern "C" void app_main(void)
         if (g_try_watchdog) { g_try_watchdog = false; printf("WATCHDOG_TEST\n"); vTaskDelay(pdMS_TO_TICKS(300000)); }
         wn_tick(esp_timer_get_time() / 1000);        // also during an update, to come back after a short loss
         if (g_updating) continue;
+        ci_tick(esp_timer_get_time() / 1000);
         if (turn % 20) continue;                     // the rest every 5 s
         if (turn % 1200 == 0) rl_alive(seconds());
         wu_poll();

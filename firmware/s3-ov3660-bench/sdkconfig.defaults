@@ -36,6 +36,8 @@ CONFIG_LWIP_TCP_SND_BUF_DEFAULT=46720
 CONFIG_LWIP_TCP_WND_DEFAULT=16060
 CONFIG_LWIP_TCP_RECVMBOX_SIZE=13
 CONFIG_LWIP_TCP_MSS=1460
+# Two web servers keep 6, the ping to the router 1; the rest is for connections (the default 10 was just enough before checkin.h)
+CONFIG_LWIP_MAX_SOCKETS=14
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
 # Wireless updates: go back to the old version when a new one does not work.
 # A sdkconfig made before this line was added must be deleted once, or it wins.

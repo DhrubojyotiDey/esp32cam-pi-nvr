@@ -842,3 +842,10 @@ The new rules in `pi/person_check.py` on the same recordings (`tools/person_chec
 | Visit of 31 December, 10:39, head hidden | no alert | no alert: 0.42 at most |
 
 Two earlier versions of the rules gave a false alert at night. Looking at neighbouring pictures alone is weak proof, because noise changes up to 26 % of the box of a still thing (a visitor 43 to 67 %, one visitor only 7 to 30 %). Hence the limit of 35 % and the learning of things. Not installed yet at the time of writing.
+
+### 2027-01-02: `s3-2.7` and `motion-16`, check-ins and orders (emulator and pretend home, NOT yet on a board)
+- `firmware/test_wifi_networks`, a pretend home with several Wi-Fi boxes: ALL PASSED. A box that takes the connection but passes nothing on: the camera is on the other one after 93 s, without a restart. The Pi off for 24 hours, with one, two and three saved networks: 49 restarts, the first after 5 minutes, then 10, 20 and 30 minutes apart; every network has its turn; contact again within 75 s when the Pi is back.
+- `firmware/test_checkin`, the real request code in the QEMU emulator against a pretended Pi: ALL PASSED. A report every 3 s in the first minute and while there are no pictures, otherwise every 10.1 s; each order carried out once, also the restart; a stream that hangs ends within 16 ms; silent during an update; an older Pi (404) asked once a minute; damaged answers do no harm. Pi gone: joins again after 29 s, the other network after 90 s, restart after 303 s, then from the beginning. The most stack used was 2,744 of 4,608 bytes.
+- `firmware/test_wireless_update`, both halves, and `firmware/test_restart_log` (now also the number of the last order, over 41 starts): ALL PASSED.
+- The ESP32-CAM's real program starts in the emulator up to the camera search. Its Wi-Fi and the S3's program can't run there.
+- Free internal memory on the boards before the update (Pi, 18:43 to 18:45 IST, streams running): ESP32-CAM 43,488 to 59,024, lowest 28,968; S3 43,515 to 61,203, lowest 31,855. The first build of `motion-16` had a task of its own for the check-ins and would have taken about 7 KB of that, so it was changed.
