@@ -1,0 +1,8 @@
+# maixlink-2: two app slots for wireless updates. nvs and phy_init stay where the single-app
+# table had them, so the Wi-Fi password and the restart diary survive the first USB flash.
+# Name,   Type, SubType, Offset,   Size
+nvs,      data, nvs,     0x9000,   0x6000
+phy_init, data, phy,     0xf000,   0x1000
+otadata,  data, ota,     0x10000,  0x2000
+app0,     app,  ota_0,   0x20000,  0x1E0000
+app1,     app,  ota_1,   0x200000, 0x1E0000

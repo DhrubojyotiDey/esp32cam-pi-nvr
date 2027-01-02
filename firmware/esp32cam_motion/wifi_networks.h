@@ -355,7 +355,7 @@ static void wn_online() {
     if (wn.link_ok) wn.rssi = wn.rssi ? wn.rssi * 0.8f + wn.link.rssi * 0.2f : wn.link.rssi;
     if (wn.link_ok) wn.linked_at = wn.now;
     else if (wn.now - wn.linked_at > WN_LINK_MS) { if (wn.trial) wn_go_back(WN_FAILED); else wn_offline(); return; }
-    if (!wn.link_ok || wn.rssi >= WN_WEAK_DBM) wn.weak_since = 0; else if (!wn.weak_since) wn.weak_since = wn.now | 1;
+    if (!wn.link_ok || wn.rssi >= WN_WEAK_DBM) wn.weak_since = 0; else if (!wn.weak_since) wn.weak_since = wn.now ? wn.now : 1;   // not "| 1": that can be 1 ms ahead, and "weak for 30 s" is then true at once
   }
   if (wn.begin_switch && wn.target < 0) wn.begin_switch = false;             // overtaken by a lost connection
   if (wn.begin_switch) {
