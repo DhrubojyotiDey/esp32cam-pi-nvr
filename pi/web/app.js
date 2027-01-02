@@ -206,7 +206,7 @@ function drawTab() {
     t.innerHTML = `<p class="soft">Loading…</p>`; drawDetect(c.id);
   } else {
     t.innerHTML = `<div class="field"><label class="lab" for="cam-name">Name</label><input type="text" id="cam-name" maxlength="40" value="${esc(c.name)}"></div>`
-      + (c.push ? "" : `<button class="netrow" id="net" data-a="wifi"><span class="place"></span><span>Wi-Fi<small></small></span><i data-i="right"></i></button>`)
+      + (!c.wifi ? "" : `<button class="netrow" id="net" data-a="wifi"><span class="place"></span><span>Wi-Fi<small></small></span><i data-i="right"></i></button>`)
       + `<div class="field" id="fwbox"><div class="lab">Firmware</div><div id="fwb-now" aria-live="polite"><p class="soft">Loading…</p></div><details id="fwb-more" hidden><summary>Version history</summary><div id="fwb-list"></div></details></div>`
       + `<div class="field"><div class="lab">Pairing</div><p id="pairing" class="soft"></p></div><div class="field"><div class="lab">Connection</div><div class="btns">${connectButton}<button class="btn" data-a="restart">Restart camera</button></div><p class="hint" id="feed-hint"></p></div>`
       + (k.framesize ? `<div class="field"><label class="lab" for="f-size">Resolution</label><select id="f-size" data-sel="framesize">${k.framesize.options.map(o => `<option>${o}</option>`).join("")}</select><p class="hint">The new picture can take about 20 seconds to appear. The recording has a short gap meanwhile.</p><p class="err" hidden></p></div>` : "")
@@ -247,7 +247,7 @@ function syncViewer() {
   $$("[data-sel]", v).forEach(s => { if (document.activeElement === s) return; const x = val(c, s.dataset.sel); s.value = x; if (s.dataset.sel === "quality") s.value = [10, 15, 25, 40].reduce((a, b) => Math.abs(b - x) < Math.abs(a - x) ? b : a) });
   $$(".err", v).forEach(e => { const f = e.closest(".field").querySelector("[data-k],[data-sel]"), m = f && c.errors[f.dataset.k || f.dataset.sel]; if (!f) return; e.hidden = !m; e.textContent = m || "" });
   const kv = $("#kv", v);
-  if (kv) kv.innerHTML = [["Camera ID", c.id], ...(c.push ? [["Wi-Fi", "Set over USB only"]] : []), ["Sensor", c.sensor || "Unknown"], ["Picture", c.width ? `${c.width} × ${c.height}` : "–"], ["Settings in step", c.errors.camera || c.errors.pi || (Object.keys(c.errors).length ? "Not all" : "Yes")],
+  if (kv) kv.innerHTML = [["Camera ID", c.id], ...(c.wifi ? [] : [["Wi-Fi", "Set over USB only"]]), ["Sensor", c.sensor || "Unknown"], ["Picture", c.width ? `${c.width} × ${c.height}` : "–"], ["Settings in step", c.errors.camera || c.errors.pi || (Object.keys(c.errors).length ? "Not all" : "Yes")],
     ...(dev ? [["Picture work on Pi", c.view_ms != null ? c.view_ms + " ms per frame" : "–"], ["Pi object check", c.pi_inference_ms ? Math.round(c.pi_inference_ms) + " ms" : "–"], ["Viewers", c.viewers ?? "–"], ["Pi processor", sys.cpu_pct != null ? sys.cpu_pct + " %" : "–"], ["Pi load", sys.load != null ? `${sys.load} on ${sys.cores} cores` : "–"], ["Pi temperature", sys.temp_c ? sys.temp_c + " °C" : "–"], ...boardRows] : [])]
     .map(([a, b]) => `<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join("");
 }
@@ -633,7 +633,7 @@ function put(box, html) { if (box.dataset.html !== html) { box.innerHTML = html;
 const barsAt = r => r ? `<span data-rssi="${Number(r)}"></span>` : "";
 function wifiSheet(c) {
   wf = { id: c.id, data: null };
-  const others = cams.filter(x => x.id !== c.id && !x.push);
+  const others = cams.filter(x => x.id !== c.id && x.wifi);
   sheet(`Wi-Fi of ${esc(c.name)}`, `<div id="wf"><div id="wf-now"><p class="soft">Loading…</p></div><div id="wf-move" aria-live="polite"></div><div id="wf-all" aria-live="polite"></div><div id="wf-list"></div>
     <form id="wf-add" hidden autocomplete="off"><h3>Add a network</h3><div id="wf-found"></div>
       <div class="field"><label class="lab" for="wf-ssid">Network name</label><input type="text" id="wf-ssid" maxlength="32" autocapitalize="off" autocorrect="off" spellcheck="false" required></div>
@@ -649,7 +649,7 @@ async function loadWifi() {
   if (wfOpen()) { drawWifi(); clearTimeout(wfTimer); wfTimer = setTimeout(loadWifi, 2000) }
 }
 function drawWifi() {
-  const d = wf.data, m = d?.move, run = m?.state === "running", lock = run || wfBusy || d?.all?.running ? "disabled" : "", more = cams.filter(x => !x.push).length > 1;
+  const d = wf.data, m = d?.move, run = m?.state === "running", lock = run || wfBusy || d?.all?.running ? "disabled" : "", more = cams.filter(x => x.wifi).length > 1;
   if (!d || d.loading) return put($("#wf-now"), `<p class="${wf.error ? "err" : "soft"}">${wf.error ? "Not available: " + esc(wf.error) : "Asking the camera…"}</p>`);
   const s = d.rssi && signal(d.rssi);
   put($("#wf-now"), `<div class="netnow">${barsAt(d.rssi)}<div><strong>${esc(d.network || (s ? s.text : "Not connected"))}</strong><span class="soft">${s ? `${d.network ? s.text + ", " : ""}${d.rssi} dBm${d.channel ? `, channel ${Number(d.channel)}` : ""}` : run ? "The camera is changing its network" : "The camera does not answer right now"}</span></div></div>`

@@ -226,6 +226,28 @@ class AllCameras(Base):
         self.assertEqual(self.finished(), [(B, "ok", ""), (A, "failed", "password"), (C, "skipped", "stopped")])
         self.assertEqual([c.now for c in self.cams], ["Home", "Upstairs", "Home"])
 
+    def test_the_maixduino(self):
+        """It sends its pictures by itself. From maixlink-5 on it changes its network like the others."""
+        door = self.camera(DOOR, {"Home": ("127.0.0.41", "homehome", -66), "Upstairs": ("127.0.0.42", PASS, -50)}, "Home", fw="maixlink-4")
+        door.old = True
+        fw._HOSTS[DOOR] = "127.0.0.41"
+        w = webapp.workers()
+        self.assertFalse(webapp.camera_json(DOOR, w[DOOR])["wifi"])
+        self.assertIn("USB", self.post(f"/api/v2/cameras/{DOOR}/wifi", {"do": "auto"})[1]["error"])
+        real, fw.wireless_seen = fw.wireless_seen, lambda cid: cid == DOOR
+        self.addCleanup(lambda: setattr(fw, "wireless_seen", real))
+        self.assertTrue(webapp.camera_json(DOOR, w[DOOR])["wifi"])
+        self.assertIn("maixlink-5", self.post(f"/api/v2/cameras/{DOOR}/wifi", {"do": "auto"})[1]["error"])
+        door.fw, door.old = "maixlink-5", False
+        wifi._CAMS.clear()
+        door.saved.append({"ssid": "Upstairs", "pass": PASS, "last": "new"})
+        door.knock(f"127.0.0.1:{self.srv.server_port}")
+        self.assertTrue(until(lambda: checkin.listens(DOOR)))
+        self.assertEqual(webapp.camera_json(DOOR, w[DOOR])["rssi"], -66)
+        self.wifi({"do": "use", "ssid": "Upstairs", "all": True})
+        self.assertEqual(self.finished(), [(B, "ok", ""), (DOOR, "ok", ""), (A, "ok", ""), (C, "ok", "")])
+        self.assertEqual(door.now, "Upstairs")
+
     def test_cameras_that_cannot_change(self):
         self.a.saved.pop()
         self.c.close()

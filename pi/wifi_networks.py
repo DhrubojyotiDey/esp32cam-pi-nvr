@@ -19,7 +19,7 @@ EVERY, EVERY_OPEN, EVERY_MOVE = 30, 10, 2          # seconds between questions: 
 MOVE_MOST = 240                                    # joining, the camera's own 120 s trial and the way back
 SEARCH_AFTER, SEARCH_EVERY = 20, 40                # a camera may get a new address with its new network
 STALE = 100                                        # an older signal strength is not shown
-FIRST_VERSION = {"s3": "s3-2.0", "motion": "motion-13"}
+FIRST_VERSION = {"s3": "s3-2.0", "maixlink": "maixlink-5", "motion": "motion-13"}
 
 _LOCK = threading.Lock()
 _CAMS = {}                                         # cid -> what is known, see _new()
@@ -38,9 +38,19 @@ def _cam(cid):
         return _CAMS.setdefault(cid, _new())
 
 
+def _needs(version):
+    return FIRST_VERSION[next((k for k in FIRST_VERSION if version.startswith(k)), "motion")]
+
+
+def able(cid, cam):
+    """Can this camera be asked at all? The MaixDuino sends its pictures by itself, and only newer firmware of it takes questions."""
+    return not cam["push"] or fw.wireless_seen(cid)
+
+
 # ------------------------------------------------------------------ asking a camera
 def _hosts(cid, cam):
-    return list(dict.fromkeys(h for h in (fw._HOSTS.get(cid), camera_address.get(cid), cam["host"], cid + ".local") if h))
+    last = () if cam["push"] else (cam["host"], cid + ".local")        # looking up an unknown name takes 5 s
+    return list(dict.fromkeys(h for h in (fw._HOSTS.get(cid), camera_address.get(cid), *last) if h))
 
 
 def _ask_one(cid, host):
@@ -106,7 +116,7 @@ def _follow(cid, c, m, got, now):
 def signal(cid):
     """Signal strength in dBm for the camera list, None when unknown."""
     c = _cam(cid)
-    return c["rssi"] if time.time() - c["seen"] < STALE else None
+    return c["rssi"] if time.time() - c["seen"] < STALE else checkin.SEEN[cid]["rssi"] if checkin.listens(cid) else None
 
 
 def view(cid, cam):
@@ -120,7 +130,7 @@ def view(cid, cam):
     out = {"push": cam["push"], "loading": not c["asked"], "reached": now - c["seen"] < STALE and c["seen"] >= c["asked"] - 1,
            "rssi": signal(cid), "problem": c["problem"], "needs": "", "move": None}
     if c["old"]:
-        out["needs"] = FIRST_VERSION["s3" if c["version"].startswith("s3") else "motion"]
+        out["needs"] = _needs(c["version"])
         out["version"] = c["version"]
     for k in ("network", "channel", "auto", "fixed", "max", "saved", "found", "scanning", "scan_age_s"):
         if k in d:
@@ -142,7 +152,7 @@ def _text(value, least, most, problem):
 
 def _send(cid, cam, form):
     """Gives a camera one instruction. Raises Problem with a text for the person."""
-    if cam["push"]:
+    if not able(cid, cam):
         raise fw.Problem("This camera's Wi-Fi can only be changed over USB")
     if fw.running():
         raise fw.Problem("Wait until the firmware update has finished", 409)
@@ -152,9 +162,9 @@ def _send(cid, cam, form):
     if time.time() - c["seen"] > 5:                # its address may have changed since
         poll(cid, cam)
     if c["old"]:
-        raise fw.Problem(f"This camera needs firmware {FIRST_VERSION['s3' if c['version'].startswith('s3') else 'motion']} or newer for this", 409)
+        raise fw.Problem(f"This camera needs firmware {_needs(c['version'])} or newer for this", 409)
     host = fw._HOSTS.get(cid)
-    knocks = form["do"] in ("use", "auto") and checkin.listens(cid)     # then it can take the order with its next report
+    knocks = form["do"] in ("use", "auto") and not cam["push"] and checkin.listens(cid)     # then it can take the order with its next report
     if not knocks and (not host or not c["data"] or time.time() - c["seen"] > EVERY + 5):
         raise fw.Problem("The camera does not answer right now", 502)
     try:
@@ -211,7 +221,7 @@ def use_everywhere(cid, cams, do, obj):
     """Every camera changes to one saved network, or chooses by itself again. The camera whose window is open comes first."""
     if _ALL and not _ALL["end"]:
         raise fw.Problem("The cameras are changing their network. Wait until they have finished", 409)
-    which = [x for x in dict.fromkeys([cid, *cams]) if not cams[x]["push"]]
+    which = [x for x in dict.fromkeys([cid, *cams]) if able(x, cams[x])]
     if do == "auto":
         others = {}
         for x in which:
@@ -296,7 +306,7 @@ def _loop():
         try:
             now, page = time.time(), PAGE_OPEN[0]()
             for cid, cam in fw.cameras().items():
-                if not cam["push"] and not fw.updating(cid) and _due(cid, now, page) and not _cam(cid)["busy"].locked():
+                if able(cid, cam) and not fw.updating(cid) and _due(cid, now, page) and not _cam(cid)["busy"].locked():
                     pool.submit(poll, cid, cam)
         except Exception as e:
             fw.log("Wi-Fi loop:", e)

@@ -1,6 +1,6 @@
 # Wi-Fi networks of the cameras
 
-A camera with `motion-13` (ESP32-CAM) or `s3-2.0` (ESP32-S3) or newer remembers up to **5 networks** and moves between them, by itself or when you say so. The page shows how strong each camera's signal is. The MaixDuino can't take part: its Wi-Fi chip only sends pictures and can't receive settings, so its Wi-Fi is set over USB.
+A camera with `motion-13` (ESP32-CAM) or `s3-2.0` (ESP32-S3) or newer remembers up to **5 networks** and moves between them, by itself or when you say so. The page shows how strong each camera's signal is. The MaixDuino takes part from `maixlink-5` on; with older firmware its Wi-Fi is set over USB.
 
 **Not yet tried on a real camera** (2026-12-27). What was tested, and how, is in [test-log.md](test-log.md).
 

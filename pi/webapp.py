@@ -401,7 +401,7 @@ def camera_json(cid, w):
     return {"id": cid, "name": rec.get("name") or w["name"], "board": board.get("board") or w["board"], "push": w["push"],
             "sensor": board.get("sensor") or ("GC0328" if w["push"] else ""),
             "updating": fw_update.updating(cid), "online": is_online(h), "recording": bool(h.get("recording")) and is_online(h), "motion": bool(h.get("motion")),
-            "rssi": wifi_networks.signal(cid), **reach.state(cid),
+            "rssi": wifi_networks.signal(cid), "wifi": wifi_networks.able(cid, w), **reach.state(cid),
             "pairing": h.get("pairing"), "fps": h.get("capture_fps", 0), "viewers": h.get("viewers"), "frame_age_s": h.get("last_frame_age_s"),
             "width": h.get("width"), "height": h.get("height"),
             "night_now": board.get("night_on"),        # real state when automatic; None: the firmware does not tell (before motion-10, s3-1.6)
