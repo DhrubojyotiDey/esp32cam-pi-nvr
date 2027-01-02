@@ -687,6 +687,13 @@ OK
 
 So it would have reported none of them, and a lower limit would not help. The pictures had been compressed twice, and people were close and cut off by the edge. NanoDet on the Pi gave the same pictures 0.38 to 0.59. Whether the board's model gets its picture in the right form is still being checked.
 
+### 2026-12-27 `s3-2.1` on the camera, and what `s3-2.2` changes
+- Installed from the page at 15:08 IST (81 s). In the first 47 s 27 of 1,204 pictures were dropped as damaged, later 232 of about 11,250 (2.1 %); the recorder logged one damaged picture since. 24 pictures/s sent.
+- About 100 pictures sent to `POST /detect`, up to 400 KB each, took the least free internal memory (`min_heap`) from 31,855 to 7,463 bytes: up to 64 KB per connection could be on the way. `s3-2.2` allows 16 KB. A wireless update receives the same way.
+- Person detection on the board, limit 0.70: a person standing still, 0.22 to 0.27 of the picture's height, got 0.58 to 0.68 (`det_best`), an empty scene 0.23 to 0.49. People close to the camera and cut off by its edge got 0.3 to 0.66 or nothing. Espressif's own code prepares the picture for the model in the same way (order of colours, squeezed to 224x224, no border), so this is what the model can do.
+
+`s3-2.2` also keeps the last dropped picture and the good one before it (`/capture?bad=1`, `/capture?before=1`), and counts those held back only for their size (`bad_size`). Both files compile, and `fw_update.inspect()` reads the right board, version and chip; not run on a camera yet.
+
 ### 2026-12-27 evening: damaged pictures under three conditions, bell notice, clean-up list
 **S3 on `s3-2.1`, `tools/broken_by_setting.py`,** three turns of about 65 s per condition, in the dark, RSSI -40 to -42, no restart:
 
@@ -706,3 +713,90 @@ Single turns range from 1.1 to 1.7 % in every condition, so none of them is the 
 The recorders were not restarted. Pi idle 39 % before and 40 % after.
 
 **Nightly clean-up, `merge_all.sh --list 2026-12-26` on the Pi, nothing changed:** all three cameras answered "has more than one picture size, keeping its segments unmerged", and there was no "would delete" line. The oldest recording and snapshot are from 10 December, so the first snapshots would go on 11 January (older than 30 full days) and the first unmerged recordings on 10 February (60). The `merge_daily.sh` on the Pi is the version of 10 December without the check for picture sizes: it would have joined 26 December into a file that does not play properly and deleted the segments. So the unit must not be repaired by hand; use `install_cleanup.sh`, which also brings the current scripts.
+
+### 2026-12-27 The watchdog of `s3-2.1` on the board, and 30 minutes to compare with
+`/set?try_watchdog=1&save=0`, IST:
+```
+19:54:17 command given; uptime 4008, starts 2, reset_reason 1
+19:56:47 last picture (after 150 s)
+19:57:02 /status answers: uptime 13, reset_reason 7, starts 3, last_starts "7 after 4155s,1 after ?,3 after ?"
+19:57:03 first picture in the recorder, by itself; 19:57:33 21.3 fps, min_heap 31855
+```
+30 minutes undisturbed in the dark, 19:22:17 to 19:52:18, -40 dBm: 852 of 43,966 pictures dropped as damaged (1.9 %), no "mjpeg error" in the recorder's log. `fps_camera` 23.9 and 23.1, `fps_sent` 21.8 and 22.5, recorder 22.0 pictures/s on average, `min_heap` 31855.
+
+### 2026-12-27 evening: what damages the S3's pictures, with `s3-2.2`
+Installed at 20:00:50 IST, 76 s from start to done. 57 KB padded to 200 KB sent to `/detect`: `min_heap` 31855 before and after, so the smaller receive window works.
+
+**Eight damaged pictures beside the good ones before them** (`tools/compare_broken_jpeg.py`): from some row between 13 and 80 on nothing matches any more, the data is twice as dense, and the averages stay wrong to the last row. All eight still hold one whole picture (6,143 or 6,144 of 6,144 blocks, with the data ending there). So nothing is lost on the way: the chip's compressor loses step with the picture.
+
+**`tools/broken_by_setting.py`,** three turns each: normal 108 of 4785 = 2.3 %, exposure and white balance held still 73 of 4885 = 1.5 %, the chip's own colour bars 16 of 5192 = 0.3 % (their pictures are half as large).
+
+**Clocks of the OV3660,** changed while it was running, counted on the Pi with `JpegCheck.check()` on about 40 % of all pictures, 60 s each:
+
+| Condition | Damaged | Camera's pictures per second |
+|---|---|---|
+| normal: chip 50 MHz, data handed over at 10 MHz | 50 of 1777 = 2.8 % | 23.6 to 25.1 |
+| data at 16.7 MHz | 112 of 1217 = 9.2 % | 27.4 to 27.6 |
+| data at 7.7 MHz | 54 of 1687 = 3.2 % | 24.1 to 24.7 |
+| chip 40 MHz, data at 8 MHz | 0 of 1217 | 19.7 to 20.1 |
+
+A first run of the same test on the camera's own counters was useless: 12 damaged pictures in a row had switched the check off, and it stayed off. 8 of 182 damaged pictures were less than 1/8 larger than usual, which the camera's check lets through.
+
+**Silence.** At 20:46:45 IST, as the clock was switched to 40 MHz for the sixth time, the S3 vanished: no picture, no ping, no ARP answer, also not after 10 minutes, though the watchdog should have reset it after 150 s. Both cameras had been slow for a moment at 20:45:00. After it was plugged in again at 21:01 it counted one start more, not several. It had been running from a power bank that may switch itself off, which most likely explains it.
+
+**`s3-2.3`** compiles for both boards, `fw_update.inspect()` reads board, version and chip, and the tests of the check for damaged pictures pass. Its question to the web server was tried in the emulator: 500 of 500 answered within 20 ms, and with a request that hangs for 40 s it reported 35 s without an answer and 0 again afterwards. Not run on a camera yet.
+
+### 2026-12-27 night: clock and line of the OV3660, with `s3-2.3`
+On the S3 since 22:10:10 IST with 40 MHz and 1840 steps per line: 13.6 to 13.9 pictures per second instead of about 24, 1 of 1,088 damaged. The chip reported 1,094 picture starts, so it skipped every second picture itself. Then with `/set?save=0&clock=..&line=..`, in the dark, the camera chip started again each time:
+
+| Clock, line | Pictures per second | Recorder | Damaged by the camera's check | Counted on the Pi |
+|---|---|---|---|---|
+| 40, 2300 | 20.7 (19.8 to 21.4) | 20.0 | 0 of 2521 | - |
+| 40, 2150 | 21.1 (19.6 to 22.6) | 19.6 | 0 of 1935 | - |
+| 45, 2150 | 22.7 (20.7 to 24.4) | 21.1 | 2 of 2776 | 0 of 383 |
+| 42, 2150 | not usable, night mode was switched on in between | | 2 | 0 of 341 |
+
+`min_heap` 31855, `gave_up` 0 throughout. `last_starts` proved itself: when the owner unplugged the board at 23:00 it read ">2730s" afterwards.
+
+`s3-2.4` starts with 45 and 2150. It compiles for both boards, `fw_update.inspect()` reads board, version and chip, and the tests pass. Before the update the same values ran for 10 more minutes in night mode on `s3-2.3`: 0 of 5,316 damaged by the camera's check, 0 of 3,944 counted on the Pi.
+
+**`s3-2.4` on the S3** since 23:42:27 IST, installed from the page in 51 s. On 28 December, at another place in the house, it ran 3 h 39 min without a restart: 1 of 115,412 pictures damaged, `gave_up` 0, `min_heap` 31855. The camera made 8.8 pictures per second (night mode), but only about 1 reached the Pi: `rssi` -65, 51 KB/s, `send_wait` 99, against about 600 KB/s at -41 the evening before. So the connection there was the limit. The rate by day at a good place is still to be measured with this version.
+
+### 2026-12-30: restart on request and pairing, in the emulator
+For `motion-14` and `s3-2.5`; both cameras were unplugged, so nothing ran on a real board. `firmware/test_wireless_update/run_test.py`, both halves, last lines `ALL PASSED`. New in it, with 12 s of silence instead of 60:
+
+```
+ok    not paired yet
+ok    the Pi pairs (200, 'you')
+ok    nobody else can while it is there (409, 12)
+ok    a stranger can't restart the camera
+ok    the Pi can
+ok    the pairing survives a restart, and the time counts from the start (409, 6)
+ok    each request of the Pi counts (409, 5)
+ok    the Pi comes from another address after some silence (200, 'you')
+ok    the new address may use everything, the old one nothing
+ok    and back again, without a port (200, 'you')
+ok    the address is saved 10.0.2.2
+ok    the Pi restarts it, asking twice does no harm [(200, None), (200, None)]
+ok    no update in the moment before the restart (409, 'the camera is restarting')
+ok    starts the new version on trial, and no restart then: it would undo the update ((200, None), (409, 'the last update is still on trial'))
+```
+
+`firmware/test_restart_log` over 41 starts: `ALL PASSED`, for example `last '3 asked by the Pi after 1234s,1 after ?'`. The emulator has no Wi-Fi and no camera: how long a real camera is away, and that a running stream counts as hearing from the Pi, is still to be seen on the boards.
+
+### 2026-12-31: `motion-14` on the ESP32-CAM, taken back by the board itself
+Started from the page at 04:42:38 IST. File sent 04:43:02, restarting 04:43:04, then no answer: no ping, and four searches of the network found nothing. `motion-13` answered again from 04:48:38 on. `GET /update` at 04:50:39: version `motion-13`, last `rolled_back`, uptime 131 s. `/status`: `reset_reason` 3, `rssi` -81.
+
+A crash would have brought the old version back after seconds, and a hang would have needed the plug. 20 s of trying plus 5 minutes of setup network fit to the second, so it most likely missed its one attempt to join. Nobody looked for the setup network, so this is concluded, not seen. In the emulator the real `motion-14` program went through 8 starts up to the search for the camera without a crash, like `motion-13`.
+
+For `motion-15` and `s3-2.6`, in the emulator (`firmware/test_wireless_update`, both halves `ALL PASSED`):
+
+```
+ok    a version without pictures: back to v2
+ok    it says why                                                   "failed":"v4: no pictures"
+ok    a version that gets no Wi-Fi: back to v2, and it says why     "failed":"v6: no Wi-Fi, reason 201, -81 dBm"
+ok    power cut during the trial: back to v2                        "failed":"restarted during the trial, reset reason ..."
+ok    installing an older version works, the old failure is forgotten
+```
+
+`firmware/test_wifi_networks` passes too. The longer attempts themselves need a real board: the emulator has no Wi-Fi.

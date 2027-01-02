@@ -11,9 +11,11 @@
 //     this update service again. If it crashes, or that does not happen in time, the old version comes back.
 //
 // HTTP, on the board's control port:
-//   GET  /update      state and a one-time number
+//   GET  /update      state and a one-time number. "failed" = why the last update failed, also if an older version ran since
 //   POST /update/key  body = 64 hex digits. Accepted only while the board has no key.
 //   POST /update      body = the .bin file. Headers X-Update-Board, X-Update-Sha256, X-Update-Mac
+//   POST /restart     restarts the board after 1.5 s. Only in firmware that sets "restart" below; GET /update then says
+//                     can_restart. Touches neither the camera nor the stream, so it works while they hang.
 //
 // Needs a partition table with two app areas and a bootloader with rollback (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE).
 #pragma once
@@ -47,14 +49,17 @@ struct WirelessUpdate {
   void (*stop_camera)(void);            // stop everything that uses the camera, the flash or much memory
   bool (*healthy)(void);                // true once the camera delivers pictures
   bool any_board = false;                       // only for the starter: takes files for every board type with the same chip
+  void (*restart)(const char* why) = nullptr;   // restarts the board and remembers why; see POST /restart
+  void (*trouble)(char* out, size_t n) = nullptr;       // why the Pi can't reach this board, "" = not known. For a trial that fails
 };
 
 static WirelessUpdate wu_cfg;
 static char  wu_nonce[33];              // one-time number, empty = none handed out
 static bool  wu_trial = false;          // running a new version that is not confirmed yet
-static volatile bool wu_pi_seen = false, wu_busy = false;
+static volatile bool wu_pi_seen = false, wu_busy = false, wu_restarting = false;
 static char  wu_last[16] = "none";      // result of the last update: none, trial, ok, rolled_back
 static char  wu_previous[32] = "";      // version that ran before the last update
+static char  wu_failed[96] = "";        // why the last failed update failed
 
 // ---- small helpers ----
 static void wu_hex(const uint8_t* in, size_t n, char* out) {
@@ -116,6 +121,15 @@ static void wu_save_result(const char* slot, const char* last, const char* previ
   nvs_close(h);
 }
 
+static void wu_save_failed(const char* text) {        // NULL = a new attempt begins
+  nvs_handle_t h;
+  strlcpy(wu_failed, text ? text : "", sizeof(wu_failed));
+  if (nvs_open("update", NVS_READWRITE, &h) != ESP_OK) return;
+  if (text) nvs_set_str(h, "failed", wu_failed); else nvs_erase_key(h, "failed");
+  nvs_commit(h);
+  nvs_close(h);
+}
+
 // ---- called by the firmware ----
 // Once at the start, after NVS is ready.
 static void wu_begin(const WirelessUpdate& cfg) {
@@ -130,11 +144,17 @@ static void wu_begin(const WirelessUpdate& cfg) {
     if (nvs_get_str(h, "slot", slot, &n) != ESP_OK) slot[0] = 0;
     n = sizeof(wu_last);     if (nvs_get_str(h, "last", wu_last, &n) != ESP_OK) strlcpy(wu_last, "none", sizeof(wu_last));
     n = sizeof(wu_previous); if (nvs_get_str(h, "previous", wu_previous, &n) != ESP_OK) wu_previous[0] = 0;
+    n = sizeof(wu_failed);   if (nvs_get_str(h, "failed", wu_failed, &n) != ESP_OK) wu_failed[0] = 0;
     nvs_close(h);
   }
   if (slot[0] && !wu_trial) {                          // an update was waiting for its result
     strlcpy(wu_last, strcmp(slot, run->label) ? "rolled_back" : "ok", sizeof(wu_last));
     wu_save_result(NULL, wu_last, NULL);
+    if (!strcmp(wu_last, "rolled_back") && !wu_failed[0]) {       // the new version could not say why
+      char text[64];
+      snprintf(text, sizeof(text), "restarted during the trial, reset reason %d", (int)esp_reset_reason());
+      wu_save_failed(text);
+    }
   }
   printf("firmware %s for %s, running from %s%s, last update: %s\n", cfg.version, cfg.board, run->label,
          wu_trial ? " (on trial)" : "", wu_last);
@@ -150,7 +170,12 @@ static void wu_poll() {
     wu_save_result(NULL, "ok", NULL);
     printf("update: version %s works, keeping it\n", wu_cfg.version);
   } else if (esp_timer_get_time() / 1000 > WU_TRIAL_MS) {
-    printf("update: %s, going back to the old version\n", wu_pi_seen ? "no pictures" : "the Pi did not reach this board");
+    char why[64] = "", text[96];
+    if (wu_pi_seen) strcpy(why, "no pictures");
+    else if (wu_cfg.trouble) wu_cfg.trouble(why, sizeof(why));
+    snprintf(text, sizeof(text), "%s: %s", wu_cfg.version, why[0] ? why : "the Pi did not reach this board");
+    printf("update: %s, going back to the old version\n", text);
+    wu_save_failed(text);
     esp_ota_mark_app_invalid_rollback_and_reboot();     // returns only when there is nothing to go back to
     wu_trial = false;
   }
@@ -174,14 +199,15 @@ static esp_err_t wu_state_handler(httpd_req_t* req) {
   wu_hex(r, sizeof(r), wu_nonce);
   const esp_partition_t* next = esp_ota_get_next_update_partition(NULL);
   if (next == esp_ota_get_running_partition()) next = NULL;
-  char j[480], build[17];
+  char j[640], build[17], failed[112] = "";
+  if (wu_failed[0]) snprintf(failed, sizeof(failed), ",\"failed\":\"%s\"", wu_failed);
   wu_hex(esp_app_get_description()->app_elf_sha256, 8, build);     // tells two builds of the same version apart
   snprintf(j, sizeof(j),
            "{\"id\":\"%s\",\"board\":\"%s\",\"version\":\"%s\",\"build\":\"%s\",\"max_size\":%u,\"has_key\":%s,\"trial\":%s,\"last\":\"%s\","
-           "\"previous\":\"%s\",\"uptime_s\":%u,\"nonce\":\"%s\"}",
+           "\"previous\":\"%s\",\"uptime_s\":%u%s%s,\"nonce\":\"%s\"}",
            wu_cfg.id, wu_cfg.board, wu_cfg.version, build, next ? (unsigned)next->size : 0u, wu_load_key(key) ? "true" : "false",
            wu_trial ? "true" : "false", wu_trial ? "trial" : wu_last, wu_previous,
-           (unsigned)(esp_timer_get_time() / 1000000), wu_nonce);
+           (unsigned)(esp_timer_get_time() / 1000000), wu_cfg.restart ? ",\"can_restart\":true" : "", failed, wu_nonce);
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   return httpd_resp_send(req, j, HTTPD_RESP_USE_STRLEN);
@@ -208,11 +234,24 @@ static esp_err_t wu_key_handler(httpd_req_t* req) {
   return wu_reply(req, "200 OK", NULL);
 }
 
-static void wu_restart_cb(void*) { esp_restart(); }
-static void wu_restart_soon() {                       // leaves time for the answer to reach the Pi
+static void wu_restart_cb(void* why) {
+  if (wu_cfg.restart) wu_cfg.restart((const char*)why);
+  esp_restart();
+}
+static void wu_restart_soon(const char* why) {        // leaves time for the answer to reach the Pi
+  wu_restarting = true;
   esp_timer_handle_t t; esp_timer_create_args_t a = {};
-  a.callback = wu_restart_cb; a.name = "wu_restart";
-  if (esp_timer_create(&a, &t) != ESP_OK || esp_timer_start_once(t, 1500000) != ESP_OK) esp_restart();
+  a.callback = wu_restart_cb; a.arg = (void*)why; a.name = "wu_restart";
+  if (esp_timer_create(&a, &t) != ESP_OK || esp_timer_start_once(t, 1500000) != ESP_OK) wu_restart_cb((void*)why);
+}
+
+static esp_err_t wu_restart_handler(httpd_req_t* req) {
+  if (!wu_cfg.from_pi(req)) return wu_reply(req, "403 Forbidden", "only the paired Pi may do this");
+  if (wu_busy) return wu_reply(req, "409 Conflict", "an update is running");
+  if (wu_trial) return wu_reply(req, "409 Conflict", "the last update is still on trial");      // a restart now would undo it
+  const esp_err_t e = wu_reply(req, "200 OK", NULL);
+  if (!wu_restarting) wu_restart_soon("asked by the Pi");
+  return e;
 }
 
 // Returns NULL when the new version is in place, otherwise what went wrong.
@@ -237,6 +276,7 @@ static const char* wu_install(httpd_req_t* req, const esp_partition_t* to, const
   if (!err && (psa_hash_finish(&hash, got, 32, &len) != PSA_SUCCESS || !wu_equal(got, want, 32))) err = "the file was damaged on the way";
   if (err) { psa_hash_abort(&hash); esp_ota_abort(ota); return err; }
   if (esp_ota_end(ota) != ESP_OK) return "this is not valid firmware for this chip";
+  wu_save_failed(NULL);
   // Written first: if the switch then fails, the next start reports it as rolled back, which is true.
   wu_save_result(to->label, "trial", wu_cfg.version);
   if (esp_ota_set_boot_partition(to) != ESP_OK) return "could not switch to the new version";
@@ -259,6 +299,7 @@ static esp_err_t wu_update_handler(httpd_req_t* req) {
   if (!wu_hmac(key, text, right) || !wu_equal(mac, right, 32)) return wu_reply(req, "403 Forbidden", "wrong key");
   if (!wu_cfg.any_board && strcmp(board, wu_cfg.board)) return wu_reply(req, "409 Conflict", "this file is for another board");
   if (wu_trial) return wu_reply(req, "409 Conflict", "the last update is still on trial");
+  if (wu_restarting) return wu_reply(req, "409 Conflict", "the camera is restarting");
   const esp_partition_t* to = esp_ota_get_next_update_partition(NULL);
   if (!to || to == esp_ota_get_running_partition()) return wu_reply(req, "409 Conflict", "no second firmware area: flash once by USB");
   if (req->content_len < 1024 || req->content_len > to->size) return wu_reply(req, "413 Content Too Large", "the file does not fit");
@@ -269,15 +310,17 @@ static esp_err_t wu_update_handler(httpd_req_t* req) {
   const char* err = wu_install(req, to, sha);
   printf("update: %s, restarting\n", err ? err : "installed");
   const esp_err_t e = wu_reply(req, err ? "500 Internal Server Error" : "200 OK", err);
-  wu_restart_soon();                                  // also after a failure: the camera was stopped
+  wu_restart_soon(err ? "update failed" : "update");    // also after a failure: the camera was stopped
   return err ? ESP_FAIL : e;
 }
 
-// Register before any wildcard address. Uses 3 handlers.
+// Register before any wildcard address. Uses 4 handlers.
 static void wu_register(httpd_handle_t server) {
   static const httpd_uri_t uris[] = {
     {"/update",     HTTP_GET,  wu_state_handler,  NULL},
     {"/update",     HTTP_POST, wu_update_handler, NULL},
     {"/update/key", HTTP_POST, wu_key_handler,    NULL}};
   for (const httpd_uri_t& u : uris) httpd_register_uri_handler(server, &u);
+  static const httpd_uri_t restart = {"/restart", HTTP_POST, wu_restart_handler, NULL};
+  if (wu_cfg.restart) httpd_register_uri_handler(server, &restart);
 }
