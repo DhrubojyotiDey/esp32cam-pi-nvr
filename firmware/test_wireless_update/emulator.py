@@ -6,6 +6,8 @@ CID = "esp32cam-000000"                                            # the emulato
 W = Path(tempfile.mkdtemp())
 with socket.socket() as s:
     s.bind(("127.0.0.1", 0)); PORT = s.getsockname()[1]
+with socket.socket() as s:
+    s.bind(("127.0.0.1", 0)); PORT81 = s.getsockname()[1]
 (W / "conf").mkdir()
 os.environ.update(CONF_DIR=str(W / "conf"), FIRMWARE_DIR=str(W / "fw"), FIRMWARE_BUNDLED=str(W / "none"), BOARD_PORT=str(PORT),
                   FIRMWARE_CHECK_EVERY="9999", FIRMWARE_POLL_EVERY="1", FIRMWARE_RESULT_WAIT="60", SETUP_HOSTS="127.0.0.1")
@@ -35,7 +37,7 @@ def power(on):
     if on:
         vm = subprocess.Popen([a.qemu, "-machine", "esp32", "-m", "4M", "-nographic", "-no-reboot", "-drive", f"file={flash},if=mtd,format=raw",
                                "-global", "driver=timer.esp32.timg,property=wdt_disable,value=true",
-                               "-nic", f"user,model=open_eth,hostfwd=tcp:127.0.0.1:{PORT}-:80"],
+                               "-nic", f"user,model=open_eth,hostfwd=tcp:127.0.0.1:{PORT}-:80,hostfwd=tcp:127.0.0.1:{PORT81}-:81"],
                               stdin=subprocess.DEVNULL, stdout=logf, stderr=logf)
 
 def _restarter():

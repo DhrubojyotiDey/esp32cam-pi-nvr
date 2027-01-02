@@ -1,4 +1,4 @@
-// Runs firmware/common/restart_log.h in the QEMU emulator, over several restarts of the emulated chip. The last line on
+// Runs firmware/common/restart_log.h, and what checkin.h remembers over a restart, in the QEMU emulator, over several restarts of the emulated chip. The last line on
 // the serial port is ALL PASSED, or FAIL lines come before it.
 //   idf.py set-target esp32 build, esptool merge-bin --pad-to-size 4MB, then
 //   qemu-system-xtensa -machine esp32 -nographic -drive file=flash.bin,if=mtd,format=raw
@@ -6,6 +6,13 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
+// Of the check-in only the part that remembers: no network here.
+#define CI_NO_HTTP
+#define WN_NO_HTTP
+static uint32_t pr_heard_s; static bool wu_trial, wu_restarting;
+static bool pr_paired() { return true; }
+static void wu_restart_soon(const char*) {}
+#include "checkin.h"
 
 static int bad = 0;
 static void check(const char* what, bool ok) { printf("%s %s: why '%s', starts %lu, last '%s'\n", ok ? "ok   " : "FAIL ", what, rl_why, (unsigned long)rl_starts, rl_last); bad += !ok; }
@@ -13,6 +20,7 @@ static void check(const char* what, bool ok) { printf("%s %s: why '%s', starts %
 extern "C" void app_main() {
   nvs_flash_init();
   rl_begin();
+  ci_recall(esp_reset_reason() == ESP_RST_POWERON);
   nvs_handle_t h; uint32_t step = 0, failed = 0;
   nvs_open("test", NVS_READWRITE, &h);
   nvs_get_u32(h, "step", &step); nvs_get_u32(h, "bad", &failed);
@@ -27,6 +35,10 @@ extern "C" void app_main() {
     case 6: check("a text without an end is left out", !rl_why[0] && !strncmp(rl_last, "3 after 9s,", 11)); break;
     default: check("many starts", rl_starts == step + 1 && !strcmp(rl_why, "no Wi-Fi") && strlen(rl_last) < sizeof(rl_last) && !strncmp(rl_last, "3 no Wi-Fi after 4294967295s,3 ", 31));
   }
+  // The last order and the restarts without contact stay known, except after a power cut or when the memory was damaged.
+  check("check-in", step == 0 || step == 9 ? !ci_kept.did && !ci_kept.fails : ci_kept.did == 1798900000 + step - 1 && ci_kept.fails == step % 4);
+  ci_keep(1798900000 + step, (step + 1) % 4);
+  if (step == 8) ci_kept.did ^= 1;
   nvs_set_u32(h, "bad", failed += bad);
   nvs_commit(h); nvs_close(h);
   if (step == 40) { puts(failed ? "FAILED" : "ALL PASSED"); for (;;) vTaskDelay(1000); }

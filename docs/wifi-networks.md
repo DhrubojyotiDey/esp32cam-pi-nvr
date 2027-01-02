@@ -17,7 +17,7 @@ Every network must lead to the same home network as the Pi: a second router set 
 |---|---|
 | Signal below -72 dBm for 30 s | Looks around. Moves if a saved network, or another access point with the same name, is at least 10 dB stronger. Looks again after 5 minutes, then ever more rarely, up to once an hour |
 | The connection is lost | Tries the same network once more after 3 s, then looks around and tries all saved networks in reach, the best first. The waits between rounds grow: 5, 8, 13, then 20 s |
-| Connected, but no sign of the Pi for 3 minutes | Tries the other saved networks |
+| Connected, but the Pi can't be reached | From `s3-2.7` and `motion-16`: joins again after 30 s, tries the other saved networks after 90 s, a minute each, and restarts after 5 minutes, see [firmware.md](firmware.md#check-in-and-orders). Before: tries the other saved networks after 3 minutes |
 | A network that worked before refuses the password, or the Pi isn't reachable there | Gives it another chance after 30 minutes, then ever more rarely (the pause doubles, up to 16 hours). A network that never worked is not tried again until you choose it, or until nothing else is left |
 | Nothing works | Restarts after 60 s with one saved network, plus 20 s for each saved network with more than one |
 

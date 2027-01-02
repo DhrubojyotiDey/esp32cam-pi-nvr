@@ -1,11 +1,12 @@
 // Which Pi the camera belongs to. Shared by both camera firmwares.
 //
 //   GET /pair?port=N   the caller becomes the paired Pi, N is the port of its hub. The paired Pi may call it at any time.
+//                      &app=M: the port of its camera page, which takes the check-ins (checkin.h); 8092 if never given.
 //                      Another address is accepted only when the paired Pi has not been heard for a minute, so a Pi that got
 //                      a new address finds its camera again, and nobody takes the camera away while the Pi is there.
 //                      Otherwise 409 with wait_s, the seconds the paired Pi would still have to stay silent.
 //
-// The pairing is kept in NVS, namespace "pair" (ip, port), as the first firmwares did. The minute has to be shorter than
+// The pairing is kept in NVS, namespace "pair" (ip, port, app), as the first firmwares did. The minute has to be shorter than
 // WN_TRIAL_MS in wifi_networks.h: behind another router the Pi may arrive from another address.
 //
 // The master copy is firmware/common/pairing.h: run tools/sync_wireless_update.sh after changing it.
@@ -26,7 +27,8 @@
 static portMUX_TYPE pr_mux = portMUX_INITIALIZER_UNLOCKED;
 static char pr_ip[16] = "";               // the paired Pi, "" = none
 static int  pr_port = 0;
-static uint32_t pr_heard_s = 0;           // when it was last heard, in seconds since the start
+static volatile int pr_app = 8092;
+static volatile uint32_t pr_heard_s = 0;           // when it was last heard, in seconds since the start
 static void (*pr_seen)(void) = nullptr;   // called at each of its requests
 
 static uint32_t pr_now() { return (uint32_t)(esp_timer_get_time() / 1000000); }
@@ -93,15 +95,20 @@ static esp_err_t pr_handler(httpd_req_t* req) {
     return httpd_resp_sendstr(req, j);
   }
   pr_get(cur, sizeof(cur), &port);
-  int want = httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK && httpd_query_key_value(q, "port", v, sizeof(v)) == ESP_OK ? atoi(v) : 0;
-  if (want < 1 || want > 65535) want = port ? port : 8080;
-  if (strcmp(cur, who) || want != port) {
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK) q[0] = 0;
+  const auto number = [&](const char* key, int other) {
+    const int n = httpd_query_key_value(q, key, v, sizeof(v)) == ESP_OK ? atoi(v) : 0;
+    return n < 1 || n > 65535 ? other : n;
+  };
+  const int want = number("port", port ? port : 8080), app = number("app", pr_app);
+  if (strcmp(cur, who) || want != port || app != pr_app) {
+    pr_app = app;
     portENTER_CRITICAL(&pr_mux);
     strlcpy(pr_ip, who, sizeof(pr_ip)); pr_port = want;
     portEXIT_CRITICAL(&pr_mux);
     nvs_handle_t h;
     if (nvs_open("pair", NVS_READWRITE, &h) == ESP_OK) {
-      nvs_set_str(h, "ip", who); nvs_set_i32(h, "port", want);
+      nvs_set_str(h, "ip", who); nvs_set_i32(h, "port", want); nvs_set_i32(h, "app", app);
       nvs_commit(h); nvs_close(h);
     }
     printf("paired with the Pi %s:%d\n", who, want);
@@ -113,11 +120,12 @@ static esp_err_t pr_handler(httpd_req_t* req) {
 
 // Once, after NVS is ready. seen() is called at each request of the paired Pi.
 static void pr_begin(void (*seen)(void)) {
-  nvs_handle_t h; char ip[40] = ""; size_t n = sizeof(ip); int32_t port = 0;
+  nvs_handle_t h; char ip[40] = ""; size_t n = sizeof(ip); int32_t port = 0, app = 0;
   pr_seen = seen;
   if (nvs_open("pair", NVS_READONLY, &h) != ESP_OK) return;
   if (nvs_get_str(h, "ip", ip, &n) != ESP_OK || strlen(ip) >= sizeof(pr_ip)) ip[0] = 0;
   if (nvs_get_i32(h, "port", &port) != ESP_OK || port < 1 || port > 65535) port = 8080;
+  if (nvs_get_i32(h, "app", &app) == ESP_OK && app > 0 && app < 65536) pr_app = app;
   nvs_close(h);
   strlcpy(pr_ip, ip, sizeof(pr_ip)); pr_port = ip[0] ? port : 0;
 }

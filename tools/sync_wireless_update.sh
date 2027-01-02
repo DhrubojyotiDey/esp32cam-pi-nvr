@@ -12,7 +12,7 @@ for d in firmware/esp32cam_motion firmware/s3-ov3660-bench/src firmware/camera_s
   for f in wireless_update.h camera_module.h; do put "firmware/common/$f" "$d/$f"; done
 done
 for d in firmware/esp32cam_motion firmware/s3-ov3660-bench/src; do
-  for f in wifi_networks.h restart_log.h pairing.h; do put "firmware/common/$f" "$d/$f"; done
+  for f in wifi_networks.h restart_log.h pairing.h checkin.h; do put "firmware/common/$f" "$d/$f"; done
 done
 put firmware/common/jpeg_check.h firmware/s3-ov3660-bench/src/jpeg_check.h
 # The starter needs one network only: it has its own small Wi-Fi code, and the clean start of the ESP32-CAM sketch as it is.

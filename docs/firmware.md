@@ -42,6 +42,7 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 - OV2640/OV3660/OV5640: camera JPEG, default XGA. Modules without JPEG (GC2145 and others): YUV capture, JPEG made on both cores, default VGA, at most SVGA.
 - Motion detection on a 40x30 grid, about 5 checks/s. Reports go to `POST /api/v1/detections` on the paired Pi (`engine: esp32`, `label: motion`).
 - The board restarts by itself after every 24 hours of running (`REBOOT_EVERY_MS`). `/status` then shows `reset_reason` 3.
+- `motion-16` (not yet on the board): **reports to the Pi and takes its orders**, and looks for the Pi by itself when it is gone, see [below](#check-in-and-orders). `/status` has more about the Wi-Fi, as on the S3: `wifi` (what was agreed with the router), `channel`, `wifi_down` and `wifi_reason`, `send_kBps`, `send_wait` (percent of the time that sending waited, over the last 10 s). Before it leaves a network it ends the stream, so the Pi doesn't wait for a connection that is gone.
 - `motion-15` (on the board since 2026-12-31, 23:46 IST) is `motion-14` with **more patience for the Wi-Fi**. Up to `motion-14` the board tried its saved networks for only 20 s after a start, which is about one attempt, and then opened its setup network for 5 minutes. Now it tries for 90 s, and 30 s more for each further saved network. The setup network closes after 2 minutes without a guest, after 10 in any case, and the saved networks are tried again. While a new version is on trial there is no setup network at all: the board keeps trying until the trial is over.
 - `motion-14` (tried on 2026-12-31, 04:43 IST, for 5 minutes; it did not get onto the Wi-Fi at about -80 dBm, and the board went back to `motion-13`): **restarts when the Pi asks** (`POST /restart`) and **keeps the Pi it is paired with**, see [below](#restart-and-pairing). `/status` has `restart_why`, `starts` and `last_starts` as on the S3, for example `once a day`, `no Wi-Fi`, `no pictures`, `asked by the Pi`. A restart no longer waits for a Wi-Fi that hangs.
 - `motion-13` (on the board since 2026-12-27, about 15:09 IST; `motion-12` was never installed): up to 5 saved Wi-Fi networks and changing between them, see [wifi-networks.md](wifi-networks.md).
@@ -69,6 +70,8 @@ A replacement sketch that works with whichever camera module is fitted. `motion-
 ## ESP32-S3 camera (`firmware/s3-ov3660-bench`)
 ESP-IDF v6.0. `s3-1.6` (on the board since 2026-12-27) has the same `/settings`, `/info` and `/ai` as the ESP32-CAM, night mode, a frame rate limit (`fps`), wiring detection for two S3 boards (the one that worked is remembered),
 and works with modules without JPEG (YUV, compressed on the board, at most VGA). `/set` and `/status` still work; `sat`, `con` and `ae_level` there are the base picture, `/settings` works on top of it.
+
+`s3-2.7` (not yet on the board) is `s3-2.6` that **reports to the Pi and takes its orders**, and looks for the Pi by itself when it is gone, see [below](#check-in-and-orders). It has room for 14 network connections instead of 10. `connection stuck` counts from the last time it joined a network, so that it first tries again without a restart.
 
 `s3-2.6` (on the board since 2026-12-31, 20:34 IST; `s3-2.5` was never installed) is `s3-2.4` with `POST /restart` and `GET /pair`, see [below](#restart-and-pairing). Until now the S3 only knew the Pi's address that its very first firmware had saved, so a Pi with a new address was refused for good.
 
@@ -129,3 +132,43 @@ Both cameras, from `motion-15` and `s3-2.6`. The code is in `firmware/common/`: 
 - The restart needs neither the camera chip nor the stream, so it also works while the picture hangs. It can't reach a board without power or Wi-Fi.
 - The Pi counts as heard with each request on port 80 and with each picture that reaches it. The 60 s are shorter than the 120 s a camera gives the Pi on a new network, because behind a second router the Pi arrives from another address.
 - Any device in the home network can pair with a camera whose Pi has been silent for a minute. It gets the settings, but can't install firmware without the Pi's key, and the Pi gets the camera back a minute after the other one stops.
+
+## Check-in and orders
+Both cameras, from `motion-16` and `s3-2.7`. The Pi's side and the button on the page: [check-in.md](check-in.md). The code is [checkin.h](../firmware/common/checkin.h). The Pi doesn't need to reach the camera for this: the camera asks.
+
+`POST http://<paired Pi>:<app>/api/v2/checkin`, JSON, every 10 s. Every 3 s in the first minute on a network, while the Pi gets no pictures (`picture_age_s` above 10 or `null`), and while nobody answers. `app` is 8092, or what the Pi gave with `GET /pair?port=8080&app=N`.
+```
+{"id":"esp32cam-643200","fw":"motion-16","up_s":812,"rssi":-70,"channel":2,"streams":1,"sent_age_s":0,
+ "fps_camera":12.5,"fps_sent":11.1,"send_wait":43,"why":"once a day","did":1798894500}
+{"ok":true,"picture_age_s":1,"do":{"n":1798894741,"cmd":"reconnect"}}
+```
+| Field | Meaning |
+|---|---|
+| `sent_age_s` | seconds since a picture left completely for the paired Pi, -1 = none since the start |
+| `why` | why the firmware itself restarted the board, as `restart_why` |
+| `did` | `n` of the last order. It survives restarts, except a power cut |
+| `err` | only if that order was not possible: why, as a text for the person |
+| `trial` | `true` while a new version is on trial. Orders wait until it is over |
+
+| Order (`cmd`) | What the camera does |
+|---|---|
+| `reconnect` | looks around and joins as after a start: the fixed network first, else the strongest saved one where the Pi has been before. About 5 s without pictures |
+| `restart` | as `POST /restart` |
+| `use` with `ssid` | moves to this saved network, as `POST /wifi` with `do=use`; comes back if the Pi isn't reached there within 2 minutes |
+| `auto` | chooses the network by itself again |
+
+Each `n` is carried out once, so it must never repeat: the Pi takes its clock. While the camera is changing networks it leaves an order for a later check-in.
+
+**When the Pi is gone**, the camera does this by itself and never gives up:
+
+| Without contact for | |
+|---|---|
+| 30 s | joins the Wi-Fi again, with a look around |
+| 90 s | the other saved networks, a minute each. The one left longest ago comes first |
+| 5 min | restarts (`no contact with the Pi`), and then again after 10, 20 and 30 minutes, and every 30 from there on. In between it repeats the two steps above every 5 minutes |
+
+- It costs no memory: the check-ins run in the task that already sends the detections, and both use one small piece of code instead of a library. `motion-16` has about 4.4 KB more free internal memory than `motion-15`, `s3-2.7` about 1.7 KB more than `s3-2.6` (calculated from the builds).
+- Contact is: a picture that gets out to the Pi, a request of the Pi, or the Pi's computer answering at all, also with 404 or by refusing the connection. Then the network is fine and only the program is missing; a 4xx is asked again after a minute.
+- Only `"ok":true` proves on a new network that the Pi is there. Another device may have the Pi's address in another network.
+- None of this happens during an update, its trial, or while a move to another network is being checked. The rules for a lost Wi-Fi are unchanged.
+
