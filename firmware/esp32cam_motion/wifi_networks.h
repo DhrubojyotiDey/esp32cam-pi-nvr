@@ -7,6 +7,7 @@
 //   * Weak signal for a while: looks around, and moves if a saved network (or another access point of the same
 //     one) is clearly stronger. Looking around interrupts the video for about 2 seconds, so it is done rarely.
 //   * On request from the Pi: moves to a chosen network and stays with it ("fixed"), or chooses by itself again.
+//   * On request from checkin.h: joins again as after a start, or tries the other networks because the Pi is gone.
 //
 // HOW A CAMERA DOES NOT GET LOST
 //   A move counts only once the paired Pi has reached the camera on the new network. If joining fails or the Pi
@@ -92,7 +93,7 @@ static struct {
   // last move, for the page
   WnMove move; char move_to[33], old_prefer[33]; uint8_t move_why; bool move_auto;
   // from other tasks
-  volatile bool ev_ip, ev_lost, ev_pi; volatile uint8_t ev_reason, ev_password;
+  volatile bool ev_ip, ev_lost, ev_pi, ev_again, ev_elsewhere; volatile uint8_t ev_reason, ev_password;
   uint32_t offline_since; bool started;
 } wn;
 
@@ -259,6 +260,7 @@ static void wn_next() {                                 // the next network to t
 }
 
 static void wn_joined() {
+  wn.ev_again = false; wn.ev_elsewhere = false;
   printf("Wi-Fi: connected, saved network %d of %d%s\n", wn.cur + 1, wn.n, wn.trial ? ", waiting for the Pi" : "");
   wn.pi = false; wn.ev_pi = false;
   wn.rssi = 0; wn.weak_since = 0; wn.sampled = 0; wn.link_ok = false;
@@ -309,7 +311,7 @@ static void wn_scan_done() {
   wn.looked = wn.now;
   wn.look_wait = wn.look_wait * 2 > WN_LOOK_MAX_MS ? WN_LOOK_MAX_MS : wn.look_wait * 2;
   if (!ok) return;
-  int to = -1, ap = -1;
+  int to = -1, ap = -1; uint32_t to_left = 0;
   for (int i = 0; i < wn.n; i++) {
     const int k = wn_best_ap(wn.net[i].ssid);
     if (k < 0) continue;
@@ -320,10 +322,16 @@ static void wn_scan_done() {
     else if (wn.prefer[0] && !here && !fixed) continue;                       // a fixed network: no others
     else if (wn.prefer[0] && !here) { to = i; ap = k; break; }               // it is back
     else if (s.rssi < wn.rssi + WN_BETTER_DB || (here && wn.link_ok && !memcmp(s.bssid, wn.link.bssid, 6))) continue;
-    if (to < 0 || s.rssi > wn.found[ap].rssi) { to = i; ap = k; }
+    // Without the Pi: the one that was left longest ago, so that each has its turn. Else the strongest.
+    const uint32_t left = wn.why == WN_AWAY && wn.bad[i].away ? (wn.now - wn.bad[i].at) | 1 : UINT32_MAX;
+    if (to < 0 || left > to_left || (left == to_left && s.rssi > wn.found[ap].rssi)) { to = i; ap = k; to_left = left; }
   }
   if (to < 0) return;
-  if (wn.why == WN_AWAY) { wn_result(wn.cur, WN_NO_PI); wn_join(to, ap); return; }
+  if (wn.why == WN_AWAY) {                              // the Pi may just be off: a network where it was before stays a good one
+    if (wn.net[wn.cur].proven) wn_failed(wn.cur, WN_NO_PI, true); else wn_result(wn.cur, WN_NO_PI);
+    wn_join(to, ap);
+    return;
+  }
   if (to != wn.cur) wn_start_move(to, true); else wn.keep_wait = wn.look_wait;
   wn_join(to, ap);
 }
@@ -364,7 +372,14 @@ static void wn_online() {
     if (!wn_scan(WN_SWITCH)) wn_join(wn.target, -1);
     return;
   }
-  if (wn.trial || wn.radio.hold()) return;
+  if (wn.trial || wn.radio.hold()) { wn.ev_again = false; wn.ev_elsewhere = false; return; }
+  if (wn.ev_again) {
+    wn.ev_again = false; wn.ev_elsewhere = false;
+    wn.step = 0; wn.quick = false;
+    if (!wn_scan(WN_FIND)) { wn.found_n = 0; wn_rank(); wn_next(); }
+    return;
+  }
+  if (wn.ev_elsewhere) { wn.ev_elsewhere = false; if (wn.n > 1 && wn_scan(WN_AWAY)) return; }
   if (!wn.pi) {
     if (wn.n > 1 && wn.now - wn.on_since > WN_NO_PI_MS && (wn.looked == wn.on_since || wn.now - wn.looked > wn.look_wait)) wn_scan(WN_AWAY);
     return;
@@ -416,6 +431,8 @@ static void wn_on_lost(uint8_t reason) {
   wn.ev_lost = true;
 }
 static void wn_pi_seen() { wn.ev_pi = true; }
+static void wn_reconnect() { wn.ev_again = true; }       // look around and join the best saved network again, also if it is the same one
+static void wn_elsewhere() { wn.ev_elsewhere = true; }   // the Pi can't be reached here: another saved network, if there is one
 static bool wn_is_online() { return wn.state == WN_ON || (wn.state == WN_SCAN && wn.why != WN_FIND); }
 // Why the camera is offline, for a new version on trial: "" = it isn't. No names, this is shown to others.
 static void wn_trouble(char* out, size_t n) {
@@ -529,6 +546,9 @@ static const char* wn_use(int i) {                      // under the lock
   return NULL;
 }
 
+static bool wn_moving() { return wn.state != WN_ON || wn.trial || wn.begin_switch || wn.ev_again || wn.ev_elsewhere; }
+static bool wn_busy() { return wn_moving() || wn.radio.hold(); }         // true = a request would be refused now
+
 // Carries out a request. NULL = done, else what to tell the person.
 static const char* wn_command(const char* body) {
   char what[8] = "", ssid[33] = "", pass[65] = "", use[4] = "";
@@ -537,7 +557,7 @@ static const char* wn_command(const char* body) {
   xSemaphoreTake(wn.lock, portMAX_DELAY);
   const char* err = NULL;
   const int i = named ? wn_find(ssid) : -1;
-  if (wn.state != WN_ON || wn.trial || wn.begin_switch) err = "The camera is busy with its Wi-Fi. Try again in a moment";
+  if (wn_moving()) err = "The camera is busy with its Wi-Fi. Try again in a moment";
   else if (wn.radio.hold()) err = "The camera is still testing its new firmware. Try again in a few minutes";
   else if (!strcmp(what, "scan")) { if (!wn_scan(WN_ASKED)) err = "The camera can't look for networks right now"; }
   else if (!strcmp(what, "auto")) { wn.prefer[0] = 0; wn.looked = wn.now - WN_LOOK_MIN_MS; wn.look_wait = WN_LOOK_MIN_MS; wn_save(); }

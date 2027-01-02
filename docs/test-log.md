@@ -800,3 +800,52 @@ ok    installing an older version works, the old failure is forgotten
 ```
 
 `firmware/test_wifi_networks` passes too. The longer attempts themselves need a real board: the emulator has no Wi-Fi.
+
+### 2026-12-31: `s3-2.6` and `motion-15` on the cameras
+Both installed from the page and kept. Measured on the Pi, times in IST:
+
+| | S3, `s3-2.6` | ESP32-CAM, `motion-15` |
+|---|---|---|
+| Update | 20:34:15 to 20:35:07 | file sent in 26 s, confirmed 23:46:18, 28 s without pictures |
+| "Restart camera" on the page, until the first new picture | 16.7 s | 16.7 s |
+| `restart_why` after it | `asked by the Pi` | `asked by the Pi` |
+| `/info` as seen by the Pi | `"pair":"you"`, also after the restart | the same |
+| Wi-Fi | -49 dBm | -74 dBm |
+| Pictures per second, camera and sent | 17 to 19 sent in the evening, 8.6 in night mode | 12.5 and 1.1 to 1.8 |
+| Damaged pictures | 1 of 1,365, then 0 of 531 | - |
+
+The S3 with `s3-2.4` at the same place by day, 06:49: camera 26.4, sent 22.5, recorder 21.9 pictures per second, 954 KB/s, 21 damaged of 85,286.
+
+The first start of `s3-2.6` after `s3-2.4` noted "3 after 4294965105s": it read the check value of the run time (all bits inverted), because the two lay the other way round in the older version. It was 2190 s. This can only happen at that change.
+
+The ESP32-CAM is held back by its Wi-Fi: with the other two cameras switched off, all 12.5 pictures per second arrived. That a second address is refused with 409 while the Pi is there was only tested in the emulator.
+
+### 2026-12-31: person alerts of the S3, and new rules for the Pi's check
+The alerts of 28 December, by the colour of the box in the saved photo:
+
+| Camera | Alerts | Confirmed by the Pi's detector (0.45 or more) |
+|---|---|---|
+| S3, its own detector (0.70 to 0.89) | 258 | 0; two of 20 photos looked at show part of a person |
+| S3, the Pi's check | 4 | 1 |
+| MaixDuino, its own detector (0.60 to 0.84) | 231 | 0; no person in 20 of 20 photos, all of them dark |
+
+On 31 December (the S3 had power from 04:51 to 11:07 and from 19:58) three visits were found in the recordings, all of people who were partly hidden. None gave an alert, and there was no false one. At 08:49 the detector was sure for half a second only.
+
+The new rules in `pi/person_check.py` on the same recordings (`tools/person_check_recordings.py`, 4 and 8 pictures per second, looks moved by 0 to 3 pictures):
+
+| Recording | Old rules | New rules |
+|---|---|---|
+| Visit of 31 December, 08:49 | 1 of 6 runs alert | every run |
+| Visit of 27 December, 15:17 | every run | every run |
+| Night of 31 December, 04:50 to 05:50, a thing that reaches 0.65 | no alert in the runs made | no alert in 4 runs |
+| 25 December, 18:14, where people had been sitting before | alert | alert at the same times |
+| Visit of 31 December, 10:39, head hidden | no alert | no alert: 0.42 at most |
+
+Two earlier versions of the rules gave a false alert at night. Looking at neighbouring pictures alone is weak proof, because noise changes up to 26 % of the box of a still thing (a visitor 43 to 67 %, one visitor only 7 to 30 %). Hence the limit of 35 % and the learning of things. Not installed yet at the time of writing.
+
+### 2027-01-02: `s3-2.7` and `motion-16`, check-ins and orders (emulator and pretend home, NOT yet on a board)
+- `firmware/test_wifi_networks`, a pretend home with several Wi-Fi boxes: ALL PASSED. A box that takes the connection but passes nothing on: the camera is on the other one after 93 s, without a restart. The Pi off for 24 hours, with one, two and three saved networks: 49 restarts, the first after 5 minutes, then 10, 20 and 30 minutes apart; every network has its turn; contact again within 75 s when the Pi is back.
+- `firmware/test_checkin`, the real request code in the QEMU emulator against a pretended Pi: ALL PASSED. A report every 3 s in the first minute and while there are no pictures, otherwise every 10.1 s; each order carried out once, also the restart; a stream that hangs ends within 16 ms; silent during an update; an older Pi (404) asked once a minute; damaged answers do no harm. Pi gone: joins again after 29 s, the other network after 90 s, restart after 303 s, then from the beginning. The most stack used was 2,744 of 4,608 bytes.
+- `firmware/test_wireless_update`, both halves, and `firmware/test_restart_log` (now also the number of the last order, over 41 starts): ALL PASSED.
+- The ESP32-CAM's real program starts in the emulator up to the camera search. Its Wi-Fi and the S3's program can't run there.
+- Free internal memory on the boards before the update (Pi, 18:43 to 18:45 IST, streams running): ESP32-CAM 43,488 to 59,024, lowest 28,968; S3 43,515 to 61,203, lowest 31,855. The first build of `motion-16` had a task of its own for the check-ins and would have taken about 7 KB of that, so it was changed.

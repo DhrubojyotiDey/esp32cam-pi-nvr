@@ -126,7 +126,8 @@ class Doorbell:
                 except (ValueError, KeyError, TypeError):              # the first line can be cut off
                     continue
                 found.append({"t": when, "camera": cid, "conf": conf, "title": "Person at the door", "photo": photo,
-                              "message": "%s saw a person at %s (confidence %.2f)" % (cid, when[11:19], conf)})
+                              "message": "%s saw a person at %s (confidence %.2f)" % (cid, when[11:19], conf),
+                              **({"by": r["by"]} if r.get("by") in ("camera", "pi") else {})})
         for a in sorted(found, key=lambda a: a["t"])[-self.alerts.maxlen:]:
             self.alerts.append({"id": self.next_id, **a})
             self.next_id += 1
@@ -191,7 +192,7 @@ class Doorbell:
                 self.last_alert[cid] = now
                 q.clear()
             photo = jpeg if (jpeg and str(ctype).lower().startswith("image/jpeg")) else None
-            threading.Thread(target=self._alert, args=(cid, conf, photo, now), daemon=True).start()
+            threading.Thread(target=self._alert, args=(cid, conf, photo, now, "camera"), daemon=True).start()
             return True
         except Exception as e:  # noqa: BLE001 - must never break ingest
             _log("observe error:", e)
@@ -209,7 +210,7 @@ class Doorbell:
                 return False
             self.last_alert[cid] = now
         photo = jpeg if jpeg and jpeg[:2] == b"\xff\xd8" else None
-        threading.Thread(target=self._alert, args=(cid, conf, photo, now), daemon=True).start()
+        threading.Thread(target=self._alert, args=(cid, conf, photo, now, "pi"), daemon=True).start()
         return True
 
     # ---------------------------------------------------------------- alert
@@ -236,7 +237,7 @@ class Doorbell:
         except OSError as e:
             _log("event log failed:", e)
 
-    def _alert(self, cid, conf, photo, now):
+    def _alert(self, cid, conf, photo, now, by):
         path = self._save_photo(cid, photo, now)
         when = datetime.fromtimestamp(now).strftime("%H:%M:%S")
         title = "Person at the door"
@@ -247,7 +248,7 @@ class Doorbell:
         with self.lock:
             rec = {"id": self.next_id, "t": datetime.fromtimestamp(now).isoformat(timespec="seconds"),
                    "camera": cid, "conf": round(conf, 3), "title": title, "message": msg,
-                   "photo": path.name if path else None}
+                   "photo": path.name if path else None, "by": by}      # by: whose detector it was
             self.next_id += 1
             self.alerts.append(rec)
             self.stats["alerts"] += 1
@@ -263,7 +264,7 @@ class Doorbell:
                 with self.lock:
                     self.stats["send_errors"] += 1
                     self.stats["last_error"] = err or "not sent"
-        self._event(cid, {"t": rec["t"], "conf": round(conf, 3), "photo": str(path) if path else None,
+        self._event(cid, {"t": rec["t"], "conf": round(conf, 3), "photo": str(path) if path else None, "by": by,
                           "pushed": ok, "error": err})
         _log("alert", cid, "conf=%.2f" % conf, "photo=%s" % (path.name if path else None),
              "" if ok is None else ("pushed" if ok else "push FAILED " + (err or "")))

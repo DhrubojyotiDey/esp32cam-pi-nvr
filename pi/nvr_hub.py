@@ -84,7 +84,7 @@ def workers():
   except ValueError: continue
   if ID_RE.fullmatch(cid) and 1<=port<=65535:
    m=cams.get(cid,{})
-   out[cid]={"camera":cid,"port":port,"push_mode":e.get("PUSH_MODE")=="1","cam_url":e.get("CAM_URL",""),
+   out[cid]={"camera":cid,"port":port,"push_mode":e.get("PUSH_MODE")=="1","person_check":e.get("PERSON_CHECK")=="1","cam_url":e.get("CAM_URL",""),
              "name":m.get("name",cid),"board_type":m.get("board_type",""),
              "stream_url":m.get("stream_url",""),"control_url":m.get("control_url","")}
  return out
@@ -274,6 +274,9 @@ def esp32_doorbell(cid,dets):
  # alerts. A snapshot is fetched only for frames with a person, so an alert carries a photo.
  try:
   if not DOORBELL: return
+  # 2026-12-31: where the recorder looks for people itself (PERSON_CHECK=1), the board's finds only make it look at once:
+  # of the board's 258 alerts of 28 December, the Pi's detector confirmed none.
+  if workers().get(cid,{}).get("person_check") and MODEL_PATH.exists(): return
   items=clean_dets(dets);photo=None
   if any(d["label"]=="person" for d in items):
    try:
@@ -543,7 +546,12 @@ class Handler(BaseHTTPRequestHandler):
     if isinstance(meta.get("X-Detections"),list):meta["X-Detections"]=json.dumps(meta["X-Detections"])
     try:
      code,_=ingest_frame(cid,meta,raw)
-     if code==200:ok+=1
+     if code==200:
+      ok+=1
+      if ok==1:   # where real pictures come from (not just anyone naming the camera): fw_update.py asks its ESP32 there
+       try:
+        import camera_address;camera_address.put(cid,self.client_address[0])
+       except Exception:pass
      else:bad+=1
     except Exception as e:  # noqa: BLE001 - keep the stream alive
      bad+=1;err=str(e)[:120]

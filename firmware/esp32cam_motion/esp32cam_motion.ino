@@ -41,7 +41,6 @@
 #include "esp_camera.h"
 #include "jpeg_decoder.h"
 #include <WiFi.h>
-#include <HTTPClient.h>
 #include <DNSServer.h>
 #include <Preferences.h>
 #include <ESPmDNS.h>
@@ -69,7 +68,7 @@ extern "C" {
 #include "camera_module.h"
 
 // ---------------- SETTINGS ----------------
-#define FW_VERSION        "motion-15"
+#define FW_VERSION        "motion-16"
 #ifdef BUILD_BOARD                                // built by the Pi for one board, see camera_module.h
 #define FW_BOARD          BUILD_BOARD
 #else
@@ -100,6 +99,7 @@ extern "C" {
 // ------------------------------------------
 
 #include "wifi_networks.h"              // uses the waits above
+#include "checkin.h"
 
 #define FLASH_LED_GPIO  4       // AI-Thinker
 
@@ -435,7 +435,12 @@ static uint32_t          g_motion_events = 0, g_posts_ok = 0, g_posts_bad = 0;
 static volatile uint32_t g_motion_us = 0, g_encode_us = 0, g_capture_n = 0, g_sent_n = 0;
 static volatile int      g_packets = 0;       // packets in flight allowed on the current stream
 static volatile uint32_t g_last_len = 0, g_dropped = 0;
-static float             g_fps_cam = 0, g_fps_sent = 0;
+static float             g_fps_cam = 0, g_fps_sent = 0, g_send_kbps = 0, g_send_wait = 0;      // over the last 10 s
+static uint32_t          g_sent_bytes = 0, g_send_us = 0;       // sent to the stream, and the time spent waiting for the network
+static volatile uint32_t g_send_since = 0;   // start of the sending that is going on now, 0 = none
+static volatile uint32_t g_wifi_down = 0;    // connections to the router lost since the start
+static volatile int      g_wifi_reason = 0;  // why the last one was lost (wifi_err_reason_t)
+static volatile int      g_stream_fd = -1;   // the stream that is running, -1 = none
 
 static void make_host() {
   char b[24]; uint64_t m = ESP.getEfuseMac();
@@ -807,21 +812,16 @@ static bool post_motion(bool moving) {
     j += s;
   }
   j += "]}";
-  HTTPClient http;
-  http.setConnectTimeout(1000);
-  http.setTimeout(1500);
-  if (!http.begin("http://" + String(ip) + ":" + String(port) + "/api/v1/detections")) return false;
-  http.addHeader("Content-Type", "application/json");
-  int code = http.POST(j);
-  http.end();
-  return code == 200;
+  const char* answer;
+  return ci_post(ip, port, "/api/v1/detections", j.c_str(), 1500, &answer) == 200;
 }
 
-static void report_task(void*) {                     // tells the Pi: once a second while moving, once at the end
+static void report_task(void*) {                     // tells the Pi: once a second while moving, once at the end. Also the check-ins
   bool told = false; uint32_t next = 0;
   for (;;) {
     park_for_update();
     vTaskDelay(pdMS_TO_TICKS(100));
+    ci_poll();
     bool m = g_motion && g_ai_on;
     if ((!m && !told) || (int32_t)(millis() - next) < 0) continue;
     if (post_motion(m)) { g_posts_ok++; told = m; next = millis() + 1000; }
@@ -928,7 +928,7 @@ static bool start_pipeline() {
     if (xTaskCreatePinnedToCore(encoder_task, "enc0", 6144, NULL, 4, &g_enc_task, 0) != pdPASS) return false;
   } else if (xTaskCreatePinnedToCore(motion_jpeg_task, "motion", 6144, NULL, 1, NULL, 0) != pdPASS) return false;
   if (xTaskCreatePinnedToCore(camera_task, "camera", 6144, NULL, 4, NULL, 1) != pdPASS) return false;
-  return xTaskCreatePinnedToCore(report_task, "report", 6144, NULL, 1, NULL, 0) == pdPASS;
+  return xTaskCreatePinnedToCore(report_task, "report", 4608, NULL, 1, NULL, 0) == pdPASS;
 }
 
 // ======================= HTTP helpers =======================
@@ -966,13 +966,28 @@ static int set_send_packets(int fd, int now, int want) {
   return now;
 }
 
+static uint32_t send_us() {                            // g_send_us including the sending that is going on now
+  const uint32_t since = g_send_since;
+  return g_send_us + (since ? (uint32_t)esp_timer_get_time() - since : 0);
+}
+
 static bool send_all(int fd, const uint8_t* p, size_t n) {
+  g_send_since = (uint32_t)esp_timer_get_time() | 1;
   while (n) {
     int k = send(fd, p, n, 0);                       // waits at most 5 s (set by the HTTP server)
-    if (k <= 0) return false;
+    if (k <= 0) break;
     p += k; n -= k;
+    g_sent_bytes += k;
   }
-  return true;
+  g_send_us = send_us();
+  g_send_since = 0;
+  return !n;
+}
+
+// Before the camera leaves a network. Otherwise both sides would wait for the old connection before a new one can begin.
+static void end_stream() {
+  const int fd = g_stream_fd;
+  if (fd >= 0) shutdown(fd, SHUT_RDWR);
 }
 
 static esp_err_t stream_handler(httpd_req_t* req) {
@@ -990,6 +1005,7 @@ static esp_err_t stream_handler(httpd_req_t* req) {
   int packets = TCP_SND_BUF / TCP_MSS;
   bool ok = send_all(fd, (const uint8_t*)HEAD, sizeof(HEAD) - 1);
   g_streaming = true;
+  g_stream_fd = fd;
   Serial.println("stream: client connected");
 
   uint32_t seq = 0; int empty = 0;
@@ -1018,8 +1034,9 @@ static esp_err_t stream_handler(httpd_req_t* req) {
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
     if (ok && tail) ok = send_all(fd, p + n - tail, tail);
     slot_release(k);
-    if (ok) { g_sent_n = g_sent_n + 1; pr_heard(who); }
+    if (ok) { g_sent_n = g_sent_n + 1; if (pr_heard(who)) ci_sent(); }
   }
+  g_stream_fd = -1;
   g_streaming = false;
   Serial.println("stream: ended");
   return ESP_FAIL;                                   // tells the server to close this connection
@@ -1084,7 +1101,7 @@ static String status_json() {
     for (uint8_t r : g_picture_regs) { snprintf(hex, sizeof(hex), "%02x", r); regs += hex; }
     regs += "\"";
   }
-  String j; j.reserve(1200);
+  String j; j.reserve(1500);
   j = "{\"id\":\"" + g_host + "\",\"fw\":\"" FW_VERSION "\",\"board\":\"" + g_board->name + "\",\"chip\":\"" + ESP.getChipModel() + "\",\"sensor\":\"" + g_sensor + "\",\"camera_makes_jpeg\":" + (g_raw ? "false" : "true") +
       ",\"width\":" + g_w + ",\"height\":" + g_h + ",\"fps_camera\":" + String(g_fps_cam, 1) + ",\"fps_sent\":" + String(g_fps_sent, 1) +
       ",\"jpeg_kb\":" + String(g_last_len / 1024.0f, 1) + ",\"encode_ms\":" + String(g_encode_us / 1000.0f, 1) +
@@ -1092,6 +1109,9 @@ static String status_json() {
       ",\"light\":" + g_light + ",\"colour\":" + g_colour + ",\"dropped\":" + g_dropped + ",\"motion_enabled\":" + (g_ai_on ? "true" : "false") + ",\"motion\":" + (g_motion ? "true" : "false") +
       ",\"motion_events\":" + g_motion_events + ",\"motion_ms\":" + String(g_motion_us / 1000.0f, 1) +
       ",\"reports_ok\":" + g_posts_ok + ",\"reports_failed\":" + g_posts_bad +
+      ",\"checkins\":" + ci.ok + ",\"checkins_failed\":" + ci.failed + ",\"did\":" + ci_kept.did +
+      ",\"wifi\":\"" + ci_wifi_mode() + "\",\"channel\":" + WiFi.channel() + ",\"wifi_down\":" + g_wifi_down + ",\"wifi_reason\":" + g_wifi_reason +
+      ",\"send_kBps\":" + String(g_send_kbps, 0) + ",\"send_wait\":" + String(g_send_wait, 0) +
       ",\"rssi\":" + WiFi.RSSI() + ",\"free_heap\":" + ESP.getFreeHeap() + ",\"min_heap\":" + ESP.getMinFreeHeap() +
       ",\"free_psram\":" + ESP.getFreePsram() + ",\"uptime_s\":" + (millis() / 1000) + ",\"reset_reason\":" + (int)esp_reset_reason() +
       ",\"restart_why\":\"" + rl_why + "\",\"starts\":" + rl_starts + ",\"last_starts\":\"" + rl_last + "\"" + regs + "}";
@@ -1559,6 +1579,7 @@ static void start_portal() {
 
 // ======================= Wi-Fi: the radio for wifi_networks.h =======================
 static void radio_join(const WnNet& net, const WnSeen* ap) {
+  if (WiFi.status() == WL_CONNECTED) { end_stream(); delay(100); }        // the Pi should still hear of it
   WiFi.disconnect(false);
   delay(100);                    // until the old connection is gone
   WiFi.begin(net.ssid, net.pass[0] ? net.pass : NULL, ap ? ap->channel : 0, ap ? ap->bssid : NULL);
@@ -1600,7 +1621,10 @@ static bool try_saved_wifi() {
   WiFi.setHostname(g_host.c_str());
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);               // the strongest access point, not the first one found
   WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t) { wn_on_ip(); }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
-  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) { wn_on_lost(info.wifi_sta_disconnected.reason); }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
+    if (wn.state == WN_ON) { g_wifi_down = g_wifi_down + 1; g_wifi_reason = info.wifi_sta_disconnected.reason; }      // else a failed attempt, or the camera left by itself
+    wn_on_lost(info.wifi_sta_disconnected.reason);
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   const uint32_t t0 = millis(), patience = 60000 + wn.n * 30000UL;
   while (!wn_is_online()) {
     rl_tick(millis() / 1000);
@@ -1700,6 +1724,9 @@ void setup() {
   }
   apply_sensor_settings();
   if (!try_saved_wifi()) { start_portal(); return; }
+  static const CheckIn checkin = {g_host.c_str(), FW_VERSION, [](CiNumbers* n) { *n = {g_capture_n, g_sent_n, send_us(), g_streaming ? 1 : 0}; },
+                                  [] { return (bool)g_updating; }};
+  ci_begin(checkin);
   if (!start_pipeline()) { Serial.println("start failed, restarting in 15 s"); delay(15000); rl_restart("start failed"); }
   start_stream_server();
   start_control_server();
@@ -1749,10 +1776,11 @@ void loop() {
   if (g_updating) { wn_tick(millis()); delay(50); return; }       // the update itself restarts the board
   wu_poll();
 
-  static uint32_t down_since = 0, last = 0, cam0 = 0, sent0 = 0;
+  static uint32_t down_since = 0, last = 0, cam0 = 0, sent0 = 0, bytes0 = 0, wait0 = 0;
   uint32_t now = millis();
   const bool online = WiFi.status() == WL_CONNECTED;
   wn_tick(now);
+  ci_tick(now);
   if (online || wu_trial) down_since = 0;                          // during a trial wu_poll decides
   else if (!down_since) down_since = now | 1;
   else if (now - down_since > wn_patience_ms()) rl_restart("no Wi-Fi");
@@ -1760,7 +1788,10 @@ void loop() {
     uint32_t cam = g_capture_n, sent = g_sent_n;
     g_fps_cam  = (cam - cam0) * 1000.0f / (now - last);
     g_fps_sent = (sent - sent0) * 1000.0f / (now - last);
-    cam0 = cam; sent0 = sent; last = now;
+    const uint32_t bytes = g_sent_bytes, waited = send_us();
+    g_send_kbps = (float)(bytes - bytes0) / (now - last);
+    g_send_wait = constrain((int32_t)(waited - wait0) / 10.0f / (now - last), 0.0f, 100.0f);
+    cam0 = cam; sent0 = sent; bytes0 = bytes; wait0 = waited; last = now;
     print_status();
   } else if (c == 'i') print_status();
   if (now > REBOOT_EVERY_MS && !g_updating) rl_restart("once a day");

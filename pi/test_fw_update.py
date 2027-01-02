@@ -26,6 +26,7 @@ class Cam:
     def __init__(self, cid, ip, behaviour="good", board="cam"):
         self.cid, self.behaviour, self.board = cid, behaviour, board
         self.version, self.build, self.key, self.last, self.trial = "v1", "11" * 8, None, "none", 0
+        self.failed = None      # what a board from s3-2.6 on says about its failed trial
         self.boot, self.nonce, self.got = time.time() - 100, "", []
         cam = self
 
@@ -45,7 +46,7 @@ class Cam:
                 if cam.trial and time.time() > cam.boot + .2: cam.trial, cam.last = 0, "ok"
                 self.out(200, {"id": cam.cid, "board": cam.board, "version": cam.version, "build": cam.build, "max_size": 1 << 20,
                                "has_key": cam.key is not None, "trial": bool(cam.trial), "last": cam.last,
-                               "uptime_s": int(time.time() - cam.boot), "nonce": cam.nonce})
+                               "uptime_s": int(time.time() - cam.boot), "nonce": cam.nonce, **({"failed": cam.failed} if cam.failed else {})})
             def do_POST(self):
                 b = self.rfile.read(int(self.headers["Content-Length"]))
                 if self.path == "/update/key":
@@ -138,6 +139,18 @@ class Test(unittest.TestCase):
         call("POST", "/update", {"file": f["id"], "cameras": "all"}); job = self.finish()
         self.assertEqual((job["state"], job["cameras"]["cam-a"]["state"], job["cameras"]["cam-b"]["state"]), ("failed", "failed", "skipped"))
         self.assertIn("went back to v1", job["cameras"]["cam-a"]["text"]); self.assertEqual(b.got, [])
+
+    def test_board_says_why(self):
+        for failed, says in (("v2: no Wi-Fi, reason 201, -81 dBm", "could not join the Wi-Fi (signal -81 dBm), so the camera went back to v1. Move"),
+                             ("v2: no Wi-Fi, reason 201, not in range", "not in range, so the camera went back to v1"),
+                             ("v2: no pictures", "ribbon cable"), ("v2: the Pi did not reach this board", "did not reach it"),
+                             ("restarted during the trial, reset reason 4", "restarted by itself"), ({"x": 1}, "restarted by itself")):
+            with self.subTest(failed=failed):
+                a = self.cam("cam-a", "127.0.0.1", "bad"); a.failed = failed
+                fw.refresh(); f = call("POST", "/files", raw=image())[1]["file"]
+                call("POST", "/update", {"file": f["id"], "cameras": "all"}); job = self.finish()
+                self.assertIn(says, job["cameras"]["cam-a"]["text"])
+                self.tearDown(); self.setUp()
 
     def test_low_voltage_is_named_and_logged(self):
         self.cam("cam-a", "127.0.0.1", "weak"); fw.refresh(); f = call("POST", "/files", raw=image())[1]["file"]
@@ -327,6 +340,84 @@ class Test(unittest.TestCase):
         for cid, word in (("cam-d", "USB"), ("push", "USB"), ("cam-n", "Add camera assets")):
             st, out = call("POST", "/check", {"camera": cid}); self.assertEqual(st, 400); self.assertIn(word, out["error"])
         self.assertEqual(asked, []); self.assertEqual(self.one("cam-n")["history"], [])
+
+    def test_maixduino_pushes_its_pictures_and_still_takes_updates(self):
+        """The MaixDuino has no stream server for the recorder, but from maixlink-2 on its ESP32 answers /update.
+        It is asked only once the hub has noted where its pictures come from (camera_address), never by a search."""
+        import camera_address
+        camera_address.DIR = W / "addr"
+        m = self.cam("maixduino-gc0328", "127.0.0.6", board="maixduino")
+        f = W / "conf" / "maixduino-gc0328.env"
+        f.write_text("CAM_ID=maixduino-gc0328\nPUSH_MODE=1\nSTREAM_PORT=9002\n")
+        fw.refresh()
+        self.assertIn("USB", self.one("maixduino-gc0328")["note"])          # address not known yet
+        self.assertEqual(call("POST", "/check", {"camera": "maixduino-gc0328"})[0], 400)
+        camera_address.put("maixduino-gc0328", "127.0.0.6")
+        fw.refresh()
+        page = self.one("maixduino-gc0328")
+        self.assertTrue(page["can_update"], page["note"])
+        self.assertIsNotNone(m.key)                                          # paired for updates
+        fid = call("POST", "/files", raw=image("maixduino", "maixlink-3"))[1]["file"]["id"]
+        self.assertEqual(self.one("maixduino-gc0328")["update"]["version"], "maixlink-3")
+        self.assertEqual(call("POST", "/update", {"file": fid, "cameras": ["maixduino-gc0328"]})[0], 202)
+        job = self.finish()
+        self.assertEqual(job["cameras"]["maixduino-gc0328"]["state"], "done", job)
+        self.assertEqual(m.version, "maixlink-3")
+        (W / "addr" / "maixduino-gc0328").unlink()
+        fw._HOSTS.clear()
+        fw.refresh()
+        self.assertEqual(self.one("maixduino-gc0328")["note"], "Offline")   # it ran maixlink-3: silent means off, not USB-only
+
+    def maixduino(self):
+        import camera_address
+        camera_address.DIR = W / "addr"
+        self.addCleanup(lambda: [p.unlink() for p in (W / "addr").glob("*")])   # the next test starts with no address known
+        m = self.cam("maixduino-gc0328", "127.0.0.6", board="maixduino")
+        (W / "conf" / "maixduino-gc0328.env").write_text("CAM_ID=maixduino-gc0328\nPUSH_MODE=1\nSTREAM_PORT=9002\n")
+        return m, camera_address
+
+    def test_maixduino_with_wireless_updates_is_offline_not_usb_only(self):
+        """Once it reported maixlink-2, a silent MaixDuino is "Offline" (503 on check), not "USB only"."""
+        m, addr = self.maixduino()
+        m.version = "maixlink-2"
+        addr.put("maixduino-gc0328", "127.0.0.6")
+        fw.refresh()
+        self.assertTrue(self.one("maixduino-gc0328")["can_update"])
+        addr.put("maixduino-gc0328", "127.0.0.250")                          # switched off: nothing answers there
+        fw._HOSTS.clear()
+        fw.refresh()
+        self.assertEqual(self.one("maixduino-gc0328")["note"], "Offline")
+        self.assertEqual(call("POST", "/check", {"camera": "maixduino-gc0328"})[0], 503)
+        (W / "addr" / "maixduino-gc0328").unlink()                          # the hub forgot its address too
+        fw.refresh()
+        self.assertEqual(self.one("maixduino-gc0328")["note"], "Offline")
+        self.assertEqual(call("POST", "/check", {"camera": "maixduino-gc0328"})[0], 503)
+
+    def test_maixduino_failure_names_its_camera_program_not_the_power(self):
+        m, addr = self.maixduino()
+        addr.put("maixduino-gc0328", "127.0.0.6")
+        fw.refresh()
+        m.behaviour = "bad"                                                  # back to the old version at once
+        fid = call("POST", "/files", raw=image("maixduino", "maixlink-3"))[1]["file"]["id"]
+        call("POST", "/update", {"file": fid, "cameras": ["maixduino-gc0328"]})
+        c = self.finish()["cameras"]["maixduino-gc0328"]
+        self.assertEqual(c["state"], "failed", c)
+        self.assertIn("camera program", c["text"])
+        self.assertNotIn("power", c["text"])
+
+    def test_maixduino_is_never_looked_up_by_name(self):
+        """A push camera is asked only at the addresses the Pi knows, never at its env host or <id>.local."""
+        m, addr = self.maixduino()
+        asked = []
+        real = fw._is
+        fw._is = lambda cid, host, **k: (asked.append(host), real(cid, host, **k))[1]
+        try:
+            fw.refresh()
+            addr.put("maixduino-gc0328", "127.0.0.6")
+            fw.refresh()
+        finally:
+            fw._is = real
+        self.assertEqual(set(asked), {"127.0.0.6"})
 
 
 if __name__ == "__main__":

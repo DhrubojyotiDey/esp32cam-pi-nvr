@@ -346,6 +346,26 @@ def log_ai_event(source, items):
         return False
 
 
+DISK_JOBS = queue.Queue(maxsize=30)
+
+
+def disk_loop():
+    """Writes events and snapshots. A disk that has gone away holds up its writer for good, so the pictures don't wait for it."""
+    while True:
+        what, job = DISK_JOBS.get()
+        try:
+            job()
+        except OSError as e:
+            log(f"{what} failed:", e)
+
+
+def to_disk(what, job):
+    try:
+        DISK_JOBS.put_nowait((what, job))
+    except queue.Full:
+        log(f"{what} left out, the disk doesn't keep up")
+
+
 class Events:
     def __init__(self):
         self.active = False
@@ -354,25 +374,25 @@ class Events:
         self.last_snap = 0.0
 
     def _log_event(self, kind, **extra):
-        try:
+        rec = {"t": datetime.now().isoformat(timespec="seconds"), "event": kind, **extra}
+
+        def job():
             STORAGE.mkdir(parents=True, exist_ok=True)
-            rec = {"t": datetime.now().isoformat(timespec="seconds"), "event": kind, **extra}
             with open(STORAGE / "events.jsonl", "a") as f:
                 f.write(json.dumps(rec) + "\n")
-        except OSError as e:
-            log("event log failed:", e)
+        to_disk("event log", job)
 
     def _snapshot(self, frame, boxes, now):
-        try:
+        self.last_snap = now
+        name = datetime.fromtimestamp(now).strftime("snap_%Y-%m-%d_%H-%M-%S.jpg")
+        jpg = encode_jpeg(annotate(frame, boxes), 85)
+
+        def job():
             d = STORAGE / "snapshots"
             d.mkdir(parents=True, exist_ok=True)
-            name = datetime.fromtimestamp(now).strftime("snap_%Y-%m-%d_%H-%M-%S.jpg")
-            jpg = encode_jpeg(annotate(frame, boxes), 85)
-            if jpg:
-                (d / name).write_bytes(jpg)
-            self.last_snap = now
-        except OSError as e:
-            log("snapshot failed:", e)
+            (d / name).write_bytes(jpg)
+        if jpg:
+            to_disk("snapshot", job)
 
     def update(self, frame, boxes, now):
         if boxes:
@@ -426,7 +446,7 @@ class PiDetector:
     def offer(self, frame, boxes=()):
         now = time.time()
         with self.lock:
-            look = self.person is not None and self.person.wants(now, list(boxes), frame.shape[1::-1])
+            look = self.person is not None and self.person.wants(now, list(boxes), frame.shape[1::-1], frame)
             enabled = self.enabled and now - self.last >= PI_DETECT_INTERVAL
         if not enabled and not look: return
         self.last = now
@@ -439,6 +459,12 @@ class PiDetector:
             try: self.q.put_nowait(item)
             except queue.Full: pass
 
+    def hint(self, items):
+        """What the camera's own detector found. It is wrong too often to raise an alert, but it's a reason to look."""
+        if self.person and any(d["label"] == "person" for d in items):
+            with self.lock:
+                self.person.hint(time.time())
+
     def look_for_person(self, frame, seen, items):
         """After each look: raises the alert when somebody was seen often enough."""
         shown = annotate(frame, [], ai_snapshot=place_boxes("pi", [d for d in items if d["label"] == "person"],
@@ -447,7 +473,7 @@ class PiDetector:
             self.person_looks += 1
             best = self.person.found(seen, items, frame.shape[0], shown)
         if not best:
-            return
+            return False
         score, picture = best
         self.person_alerts += 1
         log(f"person seen by the Pi, score {score:.2f}")
@@ -460,6 +486,19 @@ class PiDetector:
             log("person alert not delivered:", e)
             with self.lock:
                 self.person.told = float("-inf")      # try again as soon as the person is seen again
+        return True
+
+    def look_near(self, detect, conf):
+        """After a first find: the pictures just before and after it, see NEAR in person_check.py."""
+        while not STOP.is_set():
+            with self.lock:
+                near = self.person.next_near()
+            if not near:
+                return
+            with PI_INFER_LOCK:
+                items = detect(self.model, near[1], conf, ["person"])
+            if self.look_for_person(near[1], near[0], items):
+                return
 
     def run(self):
         if self.person:      # the recorders go first
@@ -491,7 +530,8 @@ class PiDetector:
                     S.pi_queue_wait_ms = max(0, (started-queued_at)*1000)
                     S.pi_skipped += skipped
                 if self.person:
-                    self.look_for_person(frame, queued_at, items)
+                    if not self.look_for_person(frame, queued_at, items):
+                        self.look_near(detect, min(PERSON_CONF, .35))
             except Exception as e:
                 with self.lock: self.errors += 1
                 log("NanoDet inference failed:", e)
@@ -507,9 +547,10 @@ _cam_ip = None
 
 
 CAM_ID = _env("CAM_ID", "")
+BOARD_PORT = int(_env("BOARD_PORT", "80"))      # where the camera answers everything but the stream
 
 
-def _is_cam(ip, port=80):
+def _is_cam(ip, port=BOARD_PORT):
     """Camera identity check on port 80 (/info), which is never blocked by the video stream."""
     try:
         with urllib.request.urlopen(f"http://{ip}:{port}/info", timeout=1.2) as r:
@@ -519,7 +560,7 @@ def _is_cam(ip, port=80):
         return False
 
 
-def _who_answers(ip, port=80):
+def _who_answers(ip, port=BOARD_PORT):
     """True: our camera is there. False: nobody, or something else. None: it answers too slowly to tell, so it may be busy."""
     try:
         s = socket.create_connection((ip, port), 2)
@@ -555,7 +596,8 @@ def _search():
 
 
 def _fixed_address(host, look):
-    """CAM_URL holds an address, but the camera may have another one since, for example on another Wi-Fi network."""
+    """CAM_URL holds an address, but the camera may have another one since, for example on another Wi-Fi network.
+    CAM_SCAN=0 only means that this recorder doesn't search itself; it follows what the web app has found."""
     global _cam_ip
     known = _cam_ip or camera_address.get(CAM_ID) or host
     if not look:
@@ -567,7 +609,7 @@ def _fixed_address(host, look):
             camera_address.put(CAM_ID, ip)
         if there is not False or on_hold():
             return ip
-    if camera_address.may_search(CAM_ID, 40):
+    if CAM_SCAN and camera_address.may_search(CAM_ID, 40):
         log(f"the camera is not at {known} any more, searching the network")
         ip = _search()
         if ip:
@@ -593,14 +635,19 @@ def current_cam_url(look=False):
     global _cam_ip
     u = urlparse(CAM_URL)
     host, port = u.hostname, u.port or 80   # port = the stream port; identity is checked on port 80
-    if CAM_SCAN and CAM_ID and re.fullmatch(r"[0-9.]+", host or ""):
+    if CAM_ID and re.fullmatch(r"[0-9.]+", host or ""):
         return urlunparse(u._replace(netloc=f"{_fixed_address(host, look)}:{port}"))
     try:
         ip = socket.getaddrinfo(host, port, socket.AF_INET)[0][4][0]   # resolve here: ffmpeg's own mDNS lookup is flaky
         _cam_ip = None
+        if CAM_ID and not ip.startswith("127."):
+            camera_address.put(CAM_ID, ip)      # for the times when the name doesn't resolve
         return urlunparse(u._replace(netloc=f"{ip}:{port}"))
     except OSError:
         pass
+    noted = CAM_ID and camera_address.get(CAM_ID)
+    if noted and _is_cam(noted):
+        return urlunparse(u._replace(netloc=f"{noted}:{port}"))
     if not CAM_SCAN:
         return CAM_URL
     if _cam_ip and _is_cam(_cam_ip):
@@ -647,14 +694,40 @@ def camera_registry():
     return [{"camera": camera, "port": port} for port, camera in sorted(items.items())]
 
 
+# A camera sends its stream only to the Pi it is paired with, and takes changes, updates and restarts only from there.
+# It knows the Pi by address. So the Pi pairs before every opening of the stream and keeps checking while it runs.
+PAIR = {"state": None, "at": 0.0, "host": None}    # ok, refused (paired with another device), old (its firmware can't), silent
+PAIR_LOCK = threading.Lock()
+PAIR_CHECK, PAIR_RETRY = 600, 30                    # seconds until the next request after a good one, and after a failed one
+
+
 def pair_camera(url):
-    """Tell the camera who we are, so http://<camera-ip>/ redirects to this Pi's live view."""
-    host = urlparse(url).hostname
-    try:
-        with urllib.request.urlopen(f"http://{host}/pair?port=8080", timeout=4) as r:
-            log(f"paired with camera ({r.read(20).decode(errors='replace')})")
-    except Exception as e:
-        log(f"camera pairing skipped: {e}")
+    """Tell the camera who we are, so http://<camera-ip>/ redirects to this Pi's live view. Returns the new state."""
+    host, text = urlparse(url).hostname, ""
+    with PAIR_LOCK:
+        try:
+            with urllib.request.urlopen(f"http://{host}:{BOARD_PORT}/pair?port=8080", timeout=4) as r:
+                answer = r.read(200).decode(errors="replace")
+            # Firmware without /pair may lead to another page. With it, newer cameras answer in JSON, older ones "paired".
+            state = "ok" if '"pair"' in answer or answer.startswith("paired") else "old"
+        except urllib.error.HTTPError as e:
+            state, text = ("refused" if e.code in (403, 409) else "old" if e.code in (404, 405) else "silent"), f"HTTP {e.code}"
+        except Exception as e:
+            state, text = "silent", str(e)
+        if (state, host) != (PAIR["state"], PAIR["host"]):
+            log({"ok": "paired with the camera", "refused": "the camera is paired with another device", "old": "the camera's firmware can't be paired again",
+                 "silent": "camera pairing skipped"}[state] + (f": {text}" if text else ""))
+        PAIR.update(state=state, at=time.monotonic(), host=host)
+        return state
+
+
+def pair_loop():
+    """While the stream runs. Without one, capture_loop pairs before each try."""
+    while not STOP.wait(min(5, PAIR_RETRY / 2)):
+        with S.lock:
+            running = S.raw is not None and time.time() - S.raw_ts < 10
+        if running and PAIR["host"] and not on_hold() and time.monotonic() - PAIR["at"] > (PAIR_CHECK if PAIR["state"] in ("ok", "old") else PAIR_RETRY):
+            pair_camera(f"http://{PAIR['host']}")
 
 
 # ------------------------------------------------------------------ capture (the only camera client)
@@ -705,14 +778,15 @@ def capture_loop():
         if on_hold():
             continue
         pair_camera(url)   # the camera only streams to the Pi it is paired with
+        REOPEN[0] = 0.0
         cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
         if not cap.isOpened():
             log(f"camera not reachable ({url}), retry in {backoff}s")
             cap.release()
             end = time.monotonic() + backoff
-            while time.monotonic() < end and not on_hold() and not STOP.wait(0.2):
+            while time.monotonic() < end and not on_hold() and not REOPEN[0] and not STOP.wait(0.2):
                 pass
-            backoff = min(backoff * 2, 30)
+            backoff = 1 if REOPEN[0] else min(backoff * 2, 30)
             continue
         log("camera connected")
         backoff = 1
@@ -746,7 +820,7 @@ def capture_loop():
                         S.cond.notify_all()
         cap.release()
         if again:
-            log("new resolution, opening the stream again")
+            log("opening the stream again")
         if again or on_hold():
             continue
         log("camera stream lost, reconnecting")
@@ -754,8 +828,28 @@ def capture_loop():
 
 
 # ------------------------------------------------------------------ recorder
+NOT_GROWING = 45       # seconds without a new byte in the file after which a recording counts as failed
+
+
+def recorded(pid):
+    """How far ffmpeg has got in its recording, as (file, bytes), or None. The kernel tells it without asking the disk,
+    because a disk that has gone away may never answer."""
+    try:
+        for fd in os.listdir(f"/proc/{pid}/fd"):
+            try:
+                name = os.path.basename(os.readlink(f"/proc/{pid}/fd/{fd}"))
+                if name.startswith("cam_") and name.endswith(".ts"):
+                    return name, int(re.search(r"^pos:\s*(\d+)", Path(f"/proc/{pid}/fdinfo/{fd}").read_text(), re.M)[1])
+            except OSError:      # just closed
+                pass
+    except OSError:
+        pass
+    return None
+
+
 class Recorder:
     def __init__(self):
+        self.grew = time.monotonic()      # when the file last grew, or since when it should
         self.proc = None
         self.shape = None
         self.yuv = False
@@ -815,6 +909,10 @@ class Recorder:
         """Stop recording but allow restart later (e.g. HDD unmounted)."""
         with self.lock:
             self._stop()
+        self.grew = time.monotonic()
+
+    def saving(self):
+        return time.monotonic() - self.grew < NOT_GROWING
 
     def shutdown(self):
         """Final stop: nothing can restart the recorder afterwards."""
@@ -831,6 +929,22 @@ class Recorder:
 
 
 REC = Recorder()
+
+
+def growth_loop(every=5):
+    """Watches from outside whether the recording really grows: with the disk gone, ffmpeg and the writer just wait."""
+    last, told = None, False
+    while not STOP.wait(every):
+        p = REC.proc
+        at = recorded(p.pid) if p else None
+        if at and at[1] and at != last:
+            last, REC.grew = at, time.monotonic()
+            if told:
+                told = False
+                log("the recording grows again")
+        elif S.recording and not told and not REC.saving():
+            told = True
+            log(f"the recording has not grown for {NOT_GROWING} s, is the disk still there?")
 
 
 def writer_loop():
@@ -862,6 +976,8 @@ def writer_loop():
         warned = False
         with S.lock:
             frame, ts, boxes, ai_snapshot = S.raw, S.raw_ts, list(S.boxes), S.frame_ai_boxes
+        if frame is None:
+            REC.grew = time.monotonic()          # nothing to record yet
         if frame is None or (ts == last_ts and time.monotonic() - last_write < 1.0):
             STOP.wait(0.05)
             continue
@@ -928,7 +1044,8 @@ class Handler(BaseHTTPRequestHandler):
                         "last_frame_age_s": age, "motion": S.motion,
                         "width": None if S.raw is None else S.raw.shape[1], "height": None if S.raw is None else S.raw.shape[0],
                         "view_ms": round(S.view_ms, 1),
-                        "recording": S.recording, "paused": on_hold(), "viewers": S.viewers,
+                        "recording": S.recording and REC.saving(), "paused": on_hold(), "viewers": S.viewers,
+                        "pairing": None if PUSH_MODE or not PAIR["state"] else {"state": PAIR["state"], "age_s": round(time.monotonic() - PAIR["at"])},
                         "ai_posts": S.ai_posts,
                         "engines": {k: {"labels": [d.get("label") for d in v["items"]], "age_s": round(time.time()-v["ts"], 1)} for k,v in S.detections.items()},
                         "pi_model_available": NANODET_MODEL.is_file(),
@@ -1079,7 +1196,15 @@ class Handler(BaseHTTPRequestHandler):
         if PUSH_MODE:
             self._send(404, "application/json", b'{"error":"this board has no web server"}'); return
         try:
-            with urllib.request.urlopen("http://%s%s" % (self._camera_ip(), path), timeout=timeout) as r:
+            url = "http://%s:%d%s" % (self._camera_ip(), BOARD_PORT, path)
+            try:
+                with urllib.request.urlopen(url, timeout=timeout) as r:
+                    return self._send(r.status, "application/json", r.read(4096))
+            except urllib.error.HTTPError as e:
+                # 403: it doesn't take us for its Pi, for example because our address has changed. Pair again, then ask once more.
+                if e.code != 403 or on_hold() or pair_camera(url) != "ok":
+                    return self._send(e.code, "application/json", e.read(4096))
+            with urllib.request.urlopen(url, timeout=timeout) as r:
                 self._send(r.status, "application/json", r.read(4096))
         except urllib.error.HTTPError as e:
             self._send(e.code, "application/json", e.read(4096))
@@ -1203,6 +1328,7 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/settings":return self._camera_settings_set()
         if path=="/view":return self._view_set()
         if path=="/hold":return self._hold()
+        if path=="/reconnect":return self._reconnect()
         if path not in ("/labels","/detections"):
             self._send(404,"text/plain",b"not found");return
         try:
@@ -1216,6 +1342,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:items.append({"label":str(d.get("label","?"))[:32],"conf":max(0,min(1,float(d.get("conf",0)))),"x":int(d.get("x",0)),"y":int(d.get("y",0)),"w":max(1,int(d.get("w",1))),"h":max(1,int(d.get("h",1)))})
                 except (ValueError,TypeError):pass
             store_detections(engine,items,iw,ih,float(msg.get("inference_ms",0)))
+            if engine=="esp32":PI_AI.hint(items)
             self._send(200,"application/json",json.dumps({"ok":True,"engine":engine,"accepted":len(items)}).encode())
         except Exception as e:self._send(400,"application/json",json.dumps({"error":str(e)}).encode())
 
@@ -1226,6 +1353,13 @@ class Handler(BaseHTTPRequestHandler):
         try:seconds=max(0.0,min(300.0,float(self._json_body()["seconds"])))
         except (ValueError,KeyError,TypeError):return self._send(400,"application/json",b'{"error":"seconds?"}')
         self._send(200,"application/json",json.dumps({"ok":True,"paused":hold(seconds) and seconds>0}).encode())
+
+    def _reconnect(self):
+        """The page asks for the stream to be opened again. One that has stalled is noticed after 15 seconds at the latest."""
+        if self.client_address[0]!="127.0.0.1" or PUSH_MODE:
+            return self._send(403,"application/json",b'{"error":"not allowed"}')
+        REOPEN[0]=time.monotonic()
+        self._send(200,"application/json",b'{"ok":true}')
 
     def _stream(self):
         self.send_response(200)
@@ -1276,7 +1410,7 @@ def main():
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
     log(f"camera: {CAM_URL}  storage: {STORAGE}  live view: http://<pi-ip>:{STREAM_PORT}/")
-    for fn in (capture_loop, writer_loop, watchdog):
+    for fn in (capture_loop, writer_loop, growth_loop, disk_loop, watchdog, *(() if PUSH_MODE else (pair_loop,))):
         threading.Thread(target=fn, daemon=True).start()
     srv = ThreadingHTTPServer((BIND_HOST, STREAM_PORT), Handler)
     srv.daemon_threads = True

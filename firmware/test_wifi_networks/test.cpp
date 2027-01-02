@@ -1,17 +1,24 @@
 // Runs firmware/common/wifi_networks.h in a pretend home with several access points:
 //   g++ -std=c++17 -Wall -Wextra -fsanitize=address,undefined -I firmware/test_wifi_networks/pretend -I firmware/common firmware/test_wifi_networks/test.cpp -o /tmp/t && /tmp/t
+// Also firmware/common/checkin.h: the orders of the Pi, and the search for a Pi that is gone.
 // The radio answers like Espressif's: joining takes time, wrong passwords and missing networks give their reason codes.
 #include <functional>
 #include <vector>
 #define WN_NO_HTTP
+#define CI_NO_HTTP
+#define RTC_NOINIT_ATTR
 #include "wifi_networks.h"
+static bool paired = true, wu_trial, wu_restarting; static uint32_t pr_heard_s; static std::vector<std::string> restarts; static uint32_t t_ms;
+static bool pr_paired() { return paired; }
+static void wu_restart_soon(const char* why) { wu_restarting = true; restarts.push_back(why); }
+static void rl_restart(const char* why);
+#include "checkin.h"
 
 struct Ap { std::string ssid, pass; int rssi; uint8_t id; bool up = true, pi = true, address = true, hidden = false; };
 static std::vector<Ap> home;
-static uint32_t t_ms;
 static int on = -1, joining = -1; static uint32_t join_at, scan_until; static bool scanning, joined_no_ip;
 static std::string want_ssid, want_pass; static int want_ap; static uint8_t why;
-static int joins, scans; static bool paired = true, held = false, pi_up = true;
+static int joins, scans; static bool held = false, pi_up = true, checkins = false;
 static uint32_t offline_ms;
 
 static void attempt() {
@@ -49,6 +56,9 @@ static bool r_link(WnLink* l) {
   return true;
 }
 static bool r_paired() { return paired; }
+static bool restart_now;
+static void rl_restart(const char* why) { restarts.push_back(why); restart_now = true; }
+static std::vector<std::pair<uint32_t, std::string>> visited; static uint32_t started; static void power();
 static bool r_hold() { return held; }
 
 static void run(double s) {
@@ -63,9 +73,22 @@ static void run(double s) {
     if (on >= 0 && pi_up && home[on].pi && t_ms % 5000 == 0) wn_pi_seen();
     if (on < 0) offline_ms += 250; else offline_ms = 0;
     wn_tick(t_ms);
+    if (!checkins) continue;
+    // the check-in itself, as ci_ask() does it: every 3 s, or 10 s with contact
+    static uint32_t next = 0;
+    if (wn_is_online() && (int32_t)(t_ms - next) >= 0) {
+      ci.failing = !(on >= 0 && pi_up && home[on].pi);
+      if (!ci.failing) { ci.contact = true; wn_pi_seen(); }
+      next = t_ms + (ci.failing ? 7000 : 10000);
+    }
+    ci_tick(t_ms);
+    const std::string w = on < 0 ? "-" : home[on].ssid;
+    if (visited.empty() || visited.back().second != w) visited.push_back({t_ms, w});
+    if (restart_now) { restart_now = false; power(); }
   }
 }
 static void power() {                       // the camera restarts
+  started = t_ms; memset((void*)&ci, 0, sizeof(ci)); ci.ticked = t_ms; wu_restarting = false;
   on = joining = -1; join_at = 0; scanning = joined_no_ip = false; joins = scans = 0;
   memset((void*)&wn, 0, sizeof(wn));
   wn_begin({r_join, r_again, r_scan, r_scanned, r_link, r_paired, r_hold}, "esp32cam-000000");
@@ -74,7 +97,7 @@ static std::string json() { char b[WN_JSON]; wn_json(b, sizeof(b)); return b; }
 static bool has(const std::string& text) { return json().find(text) != std::string::npos; }
 static std::string where() { return on < 0 ? "" : home[on].ssid + "/" + std::to_string(home[on].id); }
 static std::string ask(const char* body) { const char* e = wn_command(body); return e ? e : ""; }
-static void fresh(std::vector<Ap> h) { home = h; flash.clear(); paired = pi_up = true; held = false; power(); }
+static void fresh(std::vector<Ap> h) { home = h; flash.clear(); paired = pi_up = true; held = wu_trial = checkins = false; ci_recall(true); restarts.clear(); visited.clear(); power(); }
 static void old_firmware(const char* s, const char* p) { nvs_handle_t h; nvs_open("wifi", NVS_READWRITE, &h); nvs_set_str(h, "ssid", s); nvs_set_str(h, "pass", p); }
 static std::string last_saved() { return flash["wifi/ssid"].c_str(); }
 
@@ -231,6 +254,68 @@ int main() {
     fresh({A}); old_firmware("Home", "password-a"); power(); run(10); CHECK(why() == "");
     home[0].up = false; power(); run(60); CHECK(why() == "no Wi-Fi, reason 201, not in range");
     home[0].up = true; home[0].pass = "x"; power(); run(60); CHECK(why() == "no Wi-Fi, reason 15, " + std::to_string(A.rssi) + " dBm"); }
+
+  ci_cfg.pause = [] { return held; };
+  const auto with = [&](std::vector<Ap> h) { fresh(h); old_firmware("Home", "password-a"); power(); run(10); checkins = true; for (size_t i = 1; i < h.size(); i++) ask(("do=add&ssid=" + h[i].ssid + "&pass=" + h[i].pass).c_str()); run(60); restarts.clear(); visited.clear(); joins = scans = 0; };
+
+  TEST("joining again on request: a fresh look around, the strongest box of the same name");
+  with({A, {"Home", "password-a", -75, 9}}); CHECK(where() == "Home/1"); home[1].rssi = -40; wn_reconnect(); run(12); CHECK(where() == "Home/9" && scans == 1 && joins == 1);
+  wn_reconnect(); run(1); CHECK(wn_busy() && ask("do=scan") != ""); run(11); CHECK(where() == "Home/9" && joins == 2 && !wn_busy());
+
+  TEST("joining again: the best saved network where the Pi was before, or the fixed one");
+  with({A, B}); wn_reconnect(); run(12); CHECK(where() == "Home/1");                                   // Upstairs never proved itself
+  ask("do=use&ssid=Upstairs"); run(20); ask("do=use&ssid=Home"); run(20); CHECK(where() == "Home/1"); wn_reconnect(); run(12); CHECK(where() == "Home/1");
+  ask("do=auto"); wn_reconnect(); run(12); CHECK(where() == "Upstairs/6");
+  home[1].up = false; run(1); wn_reconnect(); run(60); CHECK(where() == "Home/1");                     // asked while it is offline
+
+  TEST("one box takes the connection but passes nothing on: the other one within two minutes, without a restart");
+  with({A, B}); ask("do=use&ssid=Upstairs"); run(20); ask("do=auto"); run(5); CHECK(where() == "Upstairs/6"); joins = 0;
+  home[1].pi = false; { const uint32_t t0 = t_ms; while (where() != "Home/1" && t_ms - t0 < 600000) run(1); printf("  on the other box after %u s\n", (t_ms - t0) / 1000); CHECK(t_ms - t0 < 125000); }
+  CHECK(joins == 2 && restarts.empty()); run(3600); CHECK(where() == "Home/1" && restarts.empty() && joins == 2 && has("\"last\":\"ok\""));
+
+  TEST("the Pi is off for a day: every network has its turn, few restarts, and contact within a minute when it is back");
+  for (int k = 1; k <= 3; k++) {
+    with(k == 1 ? std::vector<Ap>{A} : k == 2 ? std::vector<Ap>{A, B} : std::vector<Ap>{A, B, C});
+    for (int i = 1; i < k; i++) { ask(("do=use&ssid=" + home[i].ssid).c_str()); run(20); } ask("do=auto"); run(5); visited.clear(); restarts.clear();
+    pi_up = false; const uint32_t t0 = t_ms; std::vector<uint32_t> at; size_t n = 0;
+    while (t_ms - t0 < 24 * 3600000u) { run(1); if (restarts.size() > n) { n = restarts.size(); at.push_back((t_ms - t0) / 60000); } }
+    std::map<std::string, int> seen; for (auto& v : visited) if (v.second != "-") seen[v.second]++;
+    printf("  %d saved: %zu restarts in 24 h, at minutes", k, n); for (size_t i = 0; i < 5; i++) printf(" %u", at[i]); for (auto& s : seen) printf(", %s %d times", s.first.c_str(), s.second); puts("");
+    CHECK(n > 40 && n < 52 && at[0] >= 4 && at[0] <= 7 && at[1] - at[0] >= 10 && at[2] - at[1] >= 20 && at[3] - at[2] >= 30 && at[4] - at[3] >= 30 && (int)seen.size() == k);
+    for (auto& w : restarts) CHECK(w == "no contact with the Pi");
+    pi_up = true; n = restarts.size(); run(75); CHECK(ci.lost == 0 && ci_kept.fails == 0 && wn.pi); const int j = joins; run(3 * 3600); CHECK(restarts.size() == n && joins == j);
+  }
+
+  TEST("a stream that gets out counts as contact although no check-in gets through");
+  with({A, B}); home[0].pi = false; for (int i = 0; i < 1800; i++) { pr_heard_s++; run(1); } CHECK(restarts.empty() && joins == 0);
+
+  TEST("nothing of this without a pairing, or while new firmware is on trial");
+  with({A, B}); pi_up = false; wu_trial = true; run(3600); CHECK(joins == 0 && restarts.empty()); wu_trial = false; paired = false; run(3600); CHECK(joins == 0 && restarts.empty());
+
+  TEST("the search waits while a move is being checked");
+  with({A, {"Guest", "password-g", -40, 3, true, false}}); ask("do=use&ssid=Guest"); run(100); CHECK(where() == "Guest/3" && joins == 1); run(60); CHECK(where() == "Home/1" && joins == 2 && has("\"why\":\"no_pi\"") && restarts.empty());
+
+  TEST("orders: each once, also after a restart; one that can't be done says why");
+  const auto order = [](const std::string& a) { ci_order(a.c_str()); return ci_kept.did; };
+  with({A, B}); CHECK(order("{\"ok\":true,\"picture_age_s\":3}") == 0 && order("{\"ok\":true,\"do\":null}") == 0 && !wn_busy());
+  CHECK(order("{\"ok\": true, \"do\": {\"n\": 1798900001, \"cmd\": \"use\", \"ssid\": \"Upstairs\"}}") == 1798900001 && !ci.err); run(20); CHECK(where() == "Upstairs/6" && has("\"fixed\":\"Upstairs\"")); joins = 0;
+  CHECK(order("{\"ok\":true,\"do\":{\"n\":1798900001,\"cmd\":\"use\",\"ssid\":\"Home\"}}") == 1798900001); run(20); CHECK(where() == "Upstairs/6" && joins == 0);
+  CHECK(order("{\"do\":{\"cmd\":\"auto\",\"n\":1798900002},\"ok\":true}") == 1798900002 && has("\"auto\":true"));
+  CHECK(order("{\"do\":{\"n\":1798900003,\"cmd\":\"reconnect\"}}") == 1798900003); CHECK(order("{\"do\":{\"n\":1798900004,\"cmd\":\"auto\"}}") == 1798900003);      // busy: later
+  run(15); CHECK(joins == 1 && order("{\"do\":{\"n\":1798900004,\"cmd\":\"auto\"}}") == 1798900004);
+  CHECK(order("{\"do\":{\"n\":1798900005,\"cmd\":\"use\",\"ssid\":\"nobody\"}}") == 1798900005 && ci.err && std::string(ci.err) == "This network is not saved on the camera");
+  CHECK(order("{\"do\":{\"n\":1798900006,\"cmd\":\"dance\"}}") == 1798900006 && ci.err); CHECK(order("{\"do\":{\"n\":1798900007,\"cmd\":\"auto\"}}") == 1798900007 && !ci.err);
+  CHECK(order("{\"do\":{\"n\":1798900008,\"cmd\":\"restart\"}}") == 1798900008 && restarts.size() == 1); power(); run(10);
+  CHECK(order("{\"do\":{\"n\":1798900008,\"cmd\":\"restart\"}}") == 1798900008 && restarts.size() == 1);
+  wu_trial = true; CHECK(order("{\"do\":{\"n\":1798900009,\"cmd\":\"restart\"}}") == 1798900008 && restarts.size() == 1); wu_trial = false;
+
+  TEST("orders: names with special characters, and damaged answers");
+  fresh({A, {"Caf\u00e9 \"\\&=\U0001F3E0", "password-b", -50, 6}}); old_firmware("Home", "password-a"); power(); run(10); CHECK(ask("do=add&ssid=Caf%C3%A9+%22%5C%26%3D%F0%9F%8F%A0&pass=password-b") == "");
+  CHECK(order("{\"x\":[1,{\"do\":2},\"}]\\\"\"],\"do\":{\"n\":5,\"cmd\":\"use\",\"ssid\":\"Caf\\u00e9 \\\"\\\\&=\\ud83c\\udfe0\"}}") == 5 && !ci.err); run(20); CHECK(on == 1);
+  for (const char* a : {"", "{", "[]", "ok", "{\"do\"", "{\"do\":", "{\"do\":{", "{\"do\":{\"n\":6", "{\"do\":{\"n\":6,\"cmd\":\"restart", "{\"do\":{\"n\":6,\"cmd\":\"restart\\", "{\"do\":{\"cmd\":\"restart\"}}", "{\"do\":{\"n\":0,\"cmd\":\"restart\"}}",
+                        "{\"do\":{\"n\":-,\"cmd\":\"restart\"}}", "{\"do\":{\"n\":6,\"cmd\":\"restart-restart-restart\"}}", "{\"do\":{\"n\":6,\"cmd\":7}}", "{\"a\":\"do\",\"b\":{\"do\":{\"n\":6,\"cmd\":\"restart\"}}}", "}{", "{]", "{\"a\":]}"})
+    if (order(a) != 5 || !restarts.empty()) { printf("FAILED: obeyed %s\n", a); return 1; }
+  for (const char* s : {"", "\\ud83c", "\\u0000", "\\u12", "\\x", "123456789012345678901234567890123"}) { static uint32_t n = 10; n++; CHECK(order("{\"do\":{\"n\":" + std::to_string(n) + ",\"cmd\":\"use\",\"ssid\":\"" + s + "\"}}") == n && ci.err); }
 
   printf("ALL PASSED\n");
 }

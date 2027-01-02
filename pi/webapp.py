@@ -22,8 +22,11 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import checkin
 import fw_update
 import wifi_networks
+import reach
+from notices import Dismissed
 from outages import Outages
 try:
     import setup_camera                        # the "Set up a new camera" wizard
@@ -316,6 +319,28 @@ def set_up(cid, wish):
         rec["name"] = str(wish.get("name") or "").strip()[:40] or rec.get("name", "")
         rec["removed"] = False
     STORE.save()
+    allow(cid)
+
+
+def discover_now():
+    """Has cam_discover.py run at once instead of within two minutes, see esp32cam-discover.path."""
+    try:
+        STATE_FILE.with_name("discover-now").touch()
+    except OSError as e:
+        log("discovery not started, it comes by itself within two minutes:", e)
+
+
+def allow(cid):
+    """Whoever set a camera up on the page needn't allow it once more in the notifications."""
+    try:
+        for path, obj in (("", {"camera": cid, "ip": fw_update._HOSTS.get(cid, ""), "type": "esp32cam"}), (f"/{cid}", {"status": "approved"})):
+            status, answer = call(HUB + "/api/v1/pair-requests" + path, obj)
+            if status not in (200, 202):
+                raise Unreachable(str(answer.get("error") or status))
+        fw_update.record(f"{cid}: allowed, because it was set up on the page")
+        discover_now()
+    except Unreachable as e:
+        log(f"{cid}: has to be allowed in the notifications, the hub did not take it: {e}")
 
 
 def is_removed(cid):
@@ -376,8 +401,8 @@ def camera_json(cid, w):
     return {"id": cid, "name": rec.get("name") or w["name"], "board": board.get("board") or w["board"], "push": w["push"],
             "sensor": board.get("sensor") or ("GC0328" if w["push"] else ""),
             "updating": fw_update.updating(cid), "online": is_online(h), "recording": bool(h.get("recording")) and is_online(h), "motion": bool(h.get("motion")),
-            "rssi": wifi_networks.signal(cid),
-            "fps": h.get("capture_fps", 0), "viewers": h.get("viewers"), "frame_age_s": h.get("last_frame_age_s"),
+            "rssi": wifi_networks.signal(cid), "wifi": wifi_networks.able(cid, w), **reach.state(cid),
+            "pairing": h.get("pairing"), "fps": h.get("capture_fps", 0), "viewers": h.get("viewers"), "frame_age_s": h.get("last_frame_age_s"),
             "width": h.get("width"), "height": h.get("height"),
             "night_now": board.get("night_on"),        # real state when automatic; None: the firmware does not tell (before motion-10, s3-1.6)
             "engines": h.get("engines", {}), "pi_inference_ms": h.get("pi_inference_ms"), "view_ms": h.get("view_ms"),
@@ -409,16 +434,27 @@ def system_json():
 
 SYSTEM = {}
 OUTAGES = Outages(STATE_FILE.with_name("outages.json"))
+DISMISSED = Dismissed(STATE_FILE.with_name("dismissed.json"))
+
+
+SAVING = "recordings"      # stands for all cameras in the list of outages: a disk that has gone away is one outage, not one per camera
 
 
 def look_for_outages():
-    seen = {}
+    seen, saved = {}, True
     for cid in workers():
+        h = HEALTH.get(cid, {})
+        paused = bool(h.get("paused") or fw_update.updating(cid))
         if not is_removed(cid):
-            h = HEALTH.get(cid, {})
-            seen[cid] = (h.get("last_frame_age_s"), bool(h.get("paused") or fw_update.updating(cid)))
+            seen[cid] = (h.get("last_frame_age_s"), paused)
+        if h.get("last_frame_age_s") is not None and not paused and not h.get("recording"):
+            saved = False
+    seen[SAVING] = (0 if saved else None, False)
     for e in OUTAGES.look(seen):
-        log(e["camera"], "sends pictures again" if e["to"] else "sends no pictures")
+        if e["camera"] == SAVING:
+            log("recordings are saved again" if e["to"] else "recordings are not being saved")
+        else:
+            log(e["camera"], "sends pictures again" if e["to"] else "sends no pictures")
 
 
 def health_loop():
@@ -432,6 +468,18 @@ def health_loop():
         except Exception as e:
             log("status loop:", e)
         time.sleep(2 if busy else 15)
+
+
+def reach_loop():
+    while True:
+        for cid in workers():
+            h = HEALTH.get(cid, {})
+            if cid in reach.RESTART or time.time() - LAST_ASKED[0] < 15 and not is_removed(cid):
+                try:
+                    reach.look(cid, is_online(h), h.get("last_frame_age_s"))
+                except Exception as e:
+                    log(cid, "asking whether it answers failed:", e)
+        time.sleep(2)
 
 
 def sync_loop():
@@ -510,7 +558,10 @@ class Handler(BaseHTTPRequestHandler):
                                     "removed": [{"id": c, "name": STORE.cam(c).get("name") or w["name"],
                                                  "online": is_online(h), "recording": bool(h.get("recording"))}
                                                 for c, w in workers().items() if is_removed(c) for h in [HEALTH.get(c, {})]],
-                                    "outages": OUTAGES.recent({c for c in workers() if not is_removed(c)}), "system": SYSTEM})
+                                    "outages": OUTAGES.recent({SAVING} | {c for c in workers() if not is_removed(c)}),
+                                    "dismissed": DISMISSED.rev, "system": SYSTEM})
+        if p == "/api/v2/dismissed":
+            return self.reply(200, DISMISSED.view())
         if m := WIFI.match(p):
             cam = fw_update.cameras().get(m[1])
             return self.reply(200, wifi_networks.view(m[1], cam)) if cam else self.reply(404, {"error": "camera not found"})
@@ -532,7 +583,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.firmware(fw_update if m[1] == "firmware" else setup_camera)
         try:
             obj = self.body()
-            m = re.match(r"^/api/v2/cameras/([a-z0-9-]{3,40})/(settings|name|removed)$", p)
+            m = re.match(r"^/api/v2/cameras/([a-z0-9-]{3,40})/(settings|name|removed|refresh|connect|restart)$", p)
             if m:
                 w = workers().get(m[1])
                 if not w:
@@ -548,6 +599,10 @@ class Handler(BaseHTTPRequestHandler):
                     STORE.save()
                     log(m[1], "removed from the page" if is_removed(m[1]) else "back on the page")
                     fw_update.record(f"{m[1]}: {'removed from the page' if is_removed(m[1]) else 'back on the page'}")
+                elif m[2] in ("connect", "refresh"):       # "refresh": a page opened before this version
+                    reach.connect(m[1], w["push"], lambda: call(worker(w, "/reconnect"), {}), lambda: poll_health((m[1], w)).get("last_frame_age_s"))
+                elif m[2] == "restart":
+                    reach.restart(m[1])
                 else:
                     errors = change(m[1], w, obj)
                 return self.reply(200, {"ok": not errors, "errors": errors, "camera": camera_json(m[1], w)})
@@ -557,8 +612,19 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(404, {"error": "camera not found"})
                 others = wifi_networks.command(m[1], cams, obj)
                 return self.reply(200, {"ok": True, "others": others, "wifi": wifi_networks.view(m[1], cams[m[1]])})
+            if p == "/api/v2/checkin":                     # from the cameras themselves, see checkin.py
+                cid = str(obj.get("id") or "")
+                if cid not in workers():
+                    return self.reply(404, {"error": "camera not found"})
+                return self.reply(200, checkin.report(cid, self.client_address[0], obj, HEALTH.get(cid, {}).get("last_frame_age_s")))
+            if p == "/api/v2/dismissed":
+                DISMISSED.change(obj.get("keys"), obj.get("back") is True)
+                return self.reply(200, {"ok": True, **DISMISSED.view()})
             if HUB_SET.match(p):
                 status, out = self.to_hub(p, obj)
+                if status == 200 and out.get("status") == "approved":
+                    fw_update.record(f"{out.get('camera')}: allowed on the page")
+                    discover_now()
                 return self.reply(status, out)
             return self.reply(404, {"error": "not found"})
         except fw_update.Problem as e:
@@ -621,7 +687,7 @@ def main():
     fw_update.start()
     wifi_networks.PAGE_OPEN[0] = lambda: time.time() - LAST_ASKED[0] < 15
     wifi_networks.start()
-    for fn in (health_loop, sync_loop):
+    for fn in (health_loop, sync_loop, reach_loop):
         threading.Thread(target=fn, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     srv.daemon_threads = True

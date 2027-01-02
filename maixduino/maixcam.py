@@ -81,7 +81,13 @@ BOOTLOG = '/flash/bootlog.txt'
 BOOT_NO = 0
 
 
+BLOG_FAILS = 0
+
+
 def blog(msg):
+    global BLOG_FAILS
+    if BLOG_FAILS >= 2:                   # damaged file: each failed open keeps a handle here (OSError 24, 2026-12-27)
+        return
     try:
         try:
             mode = 'a'
@@ -95,7 +101,9 @@ def blog(msg):
             mode = 'w'                    # SPIFFS here refuses 'a' on a missing file
         with open(BOOTLOG, mode) as f:
             f.write('b%d t%d %s\n' % (BOOT_NO, time.ticks_ms() // 1000, msg))
+        BLOG_FAILS = 0
     except Exception as e:
+        BLOG_FAILS += 1
         print('MC bootlog err', e)
 
 
@@ -417,10 +425,24 @@ def run(max_frames=0, yolo_every=None, dual=None, lcd_every=None, jpeg_q=None, a
     seen = {}
     yolo_n = 0
     items_full, items_tile = [], []
+    # 2026-12-27: camera-program updates from the ESP32 (appupdate.py, which only changes by USB).
+    upd = None
+    if link:
+        try:
+            import appupdate
+            upd = appupdate
+        except ImportError:
+            pass
+    feed = wdt.feed if wdt else None
     while True:
         t0 = time.ticks_ms()
         if wdt:
             wdt.feed()
+        if upd and fid % 5 == 0 and (sender is None or sender.job is None):   # never while the sender thread uses SPI
+            try:
+                upd.poll(link, feed)
+            except Exception as e:
+                log('appupdate', e)
         img = sensor.snapshot()
         t1 = time.ticks_ms()
         try:

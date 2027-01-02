@@ -349,10 +349,22 @@ def _scan(cid):
     return None
 
 
+def wireless_seen(cid):
+    """A push camera (the MaixDuino) that once reported firmware with update support (maixlink-2 or newer).
+    When such a camera is silent it is offline, not USB-only."""
+    noted = _versions()["cameras"].get(cid, {})
+    v = noted.get("version", "")
+    return noted.get("board") == "maixduino" and v.startswith("maixlink-") and fw_build.number(v) >= [2]
+
+
 def look(cid, cam, scan=True):
     """Current state of a camera, None when it does not answer."""
+    hosts = (_HOSTS.get(cid), camera_address.get(cid), cam["host"], cid + ".local")
+    if cam.get("push"):                                # its address comes from the hub, which notes where its pictures come from;
+        scan = False                                   # no .local lookup either (an unknown name costs ~5 s under _BOARD_LOCK)
+        hosts = hosts[:2]
     unnamed = None
-    for host in dict.fromkeys(h for h in (_HOSTS.get(cid), camera_address.get(cid), cam["host"], cid + ".local") if h):
+    for host in dict.fromkeys(h for h in hosts if h):
         st = _is(cid, host)
         if st:
             _HOSTS[cid] = host
@@ -382,9 +394,10 @@ def refresh(only=None):
     """Reads every camera's version. Also what lets a new version on trial know that the Pi can reach it."""
     with _BOARD_LOCK:
         for cid, cam in cameras().items():
-            if cam["push"] or (only and cid != only):
+            if only and cid != only:
                 continue
-            st = look(cid, cam)
+            # A camera that pushes its pictures (the MaixDuino) is asked only once the hub knows its address.
+            st = None if cam["push"] and not camera_address.get(cid) else look(cid, cam)
             try:
                 if st:
                     give_key(cid, st)
@@ -542,15 +555,32 @@ def _low_voltage(cid, st):
     return why == LOW_VOLTAGE
 
 
+def _told(st):
+    """What the board itself says about its failed trial ("failed" in GET /update, from motion-15 and s3-2.6 on), or None.
+    Written by the version that failed, for example "motion-16: no Wi-Fi, reason 201, -81 dBm"."""
+    text = st.get("failed")
+    if not isinstance(text, str):
+        return None
+    if m := re.search(r": no Wi-Fi, reason \d+, (-\d+ dBm|not in range)$", text):
+        return ("The new firmware could not join the Wi-Fi " + ("because the network was not in range" if m[1] == "not in range" else f"(signal {m[1]})"),
+                "Move the camera closer to the router, then try again")
+    if text.endswith(": no pictures"):
+        return "The new firmware got no pictures from the camera module", "Check that the module's ribbon cable sits firmly, then try again"
+    if text.endswith(": the Pi did not reach this board"):
+        return "The new firmware was in the Wi-Fi, but the Pi did not reach it", "Try again"
+    return None
+
+
 def _result(cid, cam, info, sent):
     """Waits until the camera has decided. It needs our requests for that, see wu_poll() in wireless_update.h.
     sent = when the file went out; an answer from a camera that has been up longer than that is from before its restart."""
-    end, st, before = time.time() + RESULT_WAIT, None, ""
+    wait = RESULT_WAIT * 2 if cam.get("push") else RESULT_WAIT    # the MaixDuino's K210 also takes its program and restarts
+    end, st, before = time.time() + wait, None, ""
     while time.time() < end:
         time.sleep(POLL_EVERY)
         with _BOARD_LOCK:
             st = look(cid, cam, scan=False)
-            if st is None and time.time() > end - RESULT_WAIT + 60:
+            if st is None and time.time() > end - wait + 60:
                 st = look(cid, cam)
             _STATE[cid] = {"seen": time.time(), "st": st}
         now = "no answer" if not st or "nonce" not in st else f"answers with {st['version']}, on trial: {st['trial']}, last update: {st.get('last')}"
@@ -565,9 +595,16 @@ def _result(cid, cam, info, sent):
             _step(cid, "checking", "The new version is running and being tested")
         elif st["uptime_s"] < time.time() - sent:
             back = "the starter" if st["board"] in STARTERS else st["version"]
+            if cam.get("push") and not _low_voltage(cid, st):       # the MaixDuino: its K210 decides as well
+                raise Problem(f"The new firmware arrived, but the camera program on the board's main chip did not start in time, "
+                              f"so it went back to {back}")
             if _low_voltage(cid, st):
                 raise Problem(f"The board's supply voltage dropped too low while the new firmware was starting, so it went back to {back}. "
                               "Use a 5 V, 2 A supply and a short cable, then try again")
+            if isinstance(st.get("failed"), str):
+                record(f"{cid}: the board says why: {st['failed'][:95]!r}")
+            if told := _told(st):
+                raise Problem(f"{told[0]}, so the camera went back to {back}. {told[1]}")
             if time.time() - sent < BOARD_TRIAL - 30:         # it did not even use its trial time
                 raise Problem(f"The new firmware arrived, but the board restarted by itself while starting it, so it went back to {back}. "
                               "The usual cause is weak power: use a 5 V, 2 A supply and a short cable, then try again")
@@ -711,7 +748,10 @@ def overview():
                  stored=[{"file": f["id"], "version": f["version"], "added": f["added"],
                           "running": f["build"] == c["build"] if c["build"] else f["version"] == c["version"]}
                          for f in sorted(mine, key=lambda f: num(f["version"]), reverse=True)])
-        if cam["push"]:
+        if cam["push"] and not st and wireless_seen(cid):
+            c["note"] = "Offline"                      # it ran maixlink-2 or newer before: no need for the cable
+        elif cam["push"] and (not st or "nonce" not in st):
+            # The MaixDuino from maixlink-2 on answers like the other cameras (maixduino/esp32-maixlink/src/ota.h)
             c["note"] = "This camera can only be updated by USB"
         elif not rec:
             c["note"] = "Not checked yet"
@@ -852,14 +892,17 @@ def check(cid):
     cam = cameras().get(cid) if isinstance(cid, str) else None
     if not cam:
         raise Problem("Camera not found", 404)
-    if cam["push"]:
-        raise Problem("This camera can only be updated by USB")
+    offline = Problem("The camera is offline, so its version can't be checked now", 503)
+    if cam["push"] and not camera_address.get(cid):
+        raise offline if wireless_seen(cid) else Problem("This camera can only be updated by USB")
     if running():
         raise Problem("An update is running. Check again when it has finished", 409)
     refresh(cid)
     st = (_STATE.get(cid) or {}).get("st")
+    if st is None and cam["push"] and not wireless_seen(cid):   # its pictures arrive, but nothing answers updates there
+        raise Problem("This camera can only be updated by USB")
     if st is None:
-        raise Problem("The camera is offline, so its version can't be checked now", 503)
+        raise offline
     c = next(c for c in overview()["cameras"] if c["id"] == cid)
     if not c["can_update"]:
         raise Problem(c["note"])

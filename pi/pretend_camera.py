@@ -1,5 +1,6 @@
-"""A pretend camera with saved Wi-Fi networks, for test_wifi_networks.py and for trying the page without a board.
-It answers like firmware/common/wifi_networks.h, at one local address per network."""
+"""A pretend camera with saved Wi-Fi networks, for test_wifi_networks.py, test_checkin.py and for trying the page without a board.
+It answers like firmware/common/wifi_networks.h, at one local address per network. With knock() it also reports to the Pi."""
+import http.client
 import json
 import threading
 import time
@@ -15,7 +16,9 @@ class Camera:
         self.now, self.fixed, self.scan_until, self.found_at = network, "", 0, 0
         self.move = {"state": "none", "why": "new", "auto": False, "to": ""}
         self.old = fw in ("s3-1.8", "motion-11")
-        self.requests, self.servers = [], []
+        self.requests, self.servers, self.orders = [], [], []
+        self.can_restart, self.started, self.did, self.err, self.open = True, time.time() - 1000, 0, "", True
+        self.rejoined = self.restarted = lambda: None      # what a test does when that has happened
         for ssid, (host, _, _) in air.items():
             if host:
                 self.serve(ssid, host)
@@ -44,6 +47,11 @@ class Camera:
                     cam.reached.set()
                 if self.path == "/info":
                     return self.say(200, {"type": "esp32cam", "id": cam.id, "fw": cam.fw})
+                if self.path == "/update" and not cam.old:
+                    return self.say(200, {"id": cam.id, "nonce": "1", "version": cam.fw, "board": "esp32s3cam", "can_restart": cam.can_restart, "uptime_s": int(time.time() - cam.started)})
+                if self.path == "/restart" and self.command == "POST" and cam.can_restart:
+                    self.say(200, {"ok": True})
+                    return cam.obey("restart")
                 if self.path == "/status":
                     return self.say(200, {"id": cam.id, "fw": cam.fw, "rssi": cam.air[ssid][2]})
                 if self.path != "/wifi" or cam.old:
@@ -58,7 +66,47 @@ class Camera:
         self.servers.append(s)
         threading.Thread(target=s.serve_forever, args=(0.05,), daemon=True).start()
 
+    def knock(self, pi, every=0.3):
+        """Reports to the Pi from now on, like firmware from motion-16 and s3-2.7 on."""
+        def loop():
+            while self.open:
+                try:
+                    self.report(pi)
+                except (OSError, http.client.HTTPException, ValueError, KeyError):
+                    pass
+                time.sleep(every)
+        threading.Thread(target=loop, daemon=True).start()
+
+    def report(self, pi):
+        host = self.now and self.air[self.now][0]
+        if not host:
+            return
+        c = http.client.HTTPConnection(pi, timeout=4, source_address=(host, 0))
+        c.request("POST", "/api/v2/checkin", json.dumps({"id": self.id, "fw": self.fw, "up_s": int(time.time() - self.started), "rssi": self.air[self.now][2],
+                                                         "did": self.did, **({"err": self.err} if self.err else {})}), {"Content-Type": "application/json"})
+        do = json.loads(c.getresponse().read()).get("do")
+        c.close()
+        if do and do["n"] != self.did:
+            self.did, self.err = do["n"], ""
+            if do["cmd"] in ("use", "auto"):
+                self.err = (self.command({"do": do["cmd"], "ssid": do.get("ssid")}) if do["cmd"] == "auto" or self.get(do.get("ssid")) else "This network is not saved on the camera") or ""
+            else:
+                self.obey(do["cmd"])
+
+    def obey(self, cmd):
+        """Gone for a moment, then back."""
+        def work():
+            was, self.now = self.now, None
+            time.sleep(self.join)
+            if cmd == "restart":
+                self.started = time.time()
+            self.now = was
+            (self.restarted if cmd == "restart" else self.rejoined)()
+        self.orders.append(cmd)
+        threading.Thread(target=work, daemon=True).start()
+
     def close(self):
+        self.open = False
         for s in self.servers:
             s.shutdown()
             s.server_close()

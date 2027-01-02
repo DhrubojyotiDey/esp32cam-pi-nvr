@@ -44,6 +44,17 @@ def _mark(cid):
         return 0.0, 0
 
 
+def search_now(cid):
+    """Somebody asks for this camera: the next search needn't wait."""
+    try:
+        f = DIR / f"{cid}.searched"
+        if f.exists():
+            f.write_text("0")
+            os.utime(f, (0, 0))
+    except OSError:
+        pass
+
+
 def may_search(cid, every):
     """True when it is time to search the network for this camera; the caller searches then. After three searches in vain
     the pause doubles each time, up to 5 minutes, because the camera is probably switched off."""
