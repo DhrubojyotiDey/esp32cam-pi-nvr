@@ -204,7 +204,7 @@ static esp_err_t state_handler(httpd_req_t *req)
     hex(esp_app_get_description()->app_elf_sha256, 8, build);   /* tells two builds of the same version apart */
     snprintf(j, sizeof j,
              "{\"id\":\"%s\",\"board\":\"%s\",\"version\":\"%s\",\"build\":\"%s\",\"max_size\":%u,\"has_key\":%s,\"trial\":%s,"
-             "\"last\":\"%s\",\"previous\":\"%s\",\"uptime_s\":%u,\"nonce\":\"%s\"}",
+             "\"last\":\"%s\",\"previous\":\"%s\",\"uptime_s\":%u,\"can_restart\":true,\"nonce\":\"%s\"}",
              cfg.id, cfg.board, cfg.version, build, next ? (unsigned)next->size : 0u, load_key(key) ? "true" : "false",
              trial ? "true" : "false", trial ? "trial" : last, previous,
              (unsigned)(esp_timer_get_time() / 1000000), nonce);

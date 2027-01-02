@@ -25,6 +25,15 @@
  *   (ota.h, same interface as the ESP32 cameras) and the K210 camera program
  *   carried inside this firmware and handed to the K210 over UART0 (k210app.h).
  *   GET /info answers anyone with the id, version and camera-program state.
+ * - maixlink-5 (2027-01-02): the board obeys the Pi (owner, 2027-01-02).
+ *     POST /restart       paired Pi only: restarts in 1.5 s; 409 while an update arrives or is on trial.
+ *     GET  /pair?port=N   the caller becomes the hub (pairing.h's rules: always from the hub itself, from
+ *                         another address only after 60 s without the hub). The camera id stays.
+ *     GET/POST /wifi      several saved networks (firmware/common/wifi_networks.h through wn_glue.cpp).
+ *     Check-in: POST http://<hub>:8092/api/v2/checkin every 10 s (60 s while the Pi answers 403/404); the
+ *     answer may carry {"do":{"n":..,"cmd":"reconnect"|"restart"}}, each n done once.
+ *     On its own: 30 s without the hub while Wi-Fi is up -> join again; 5 min -> restart, then 10, 20, 40,
+ *     60 min between restarts, never giving up.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,10 +63,12 @@
 #include "lwip/inet.h"
 #include "ota.h"
 #include "k210app.h"
+#include "wn_glue.h"
+#include "esp_attr.h"
 
 /* Wireless updates (2026-12-27). Raise the number with every change: the Pi offers only higher numbers. */
 #define FW_BOARD   "maixduino"
-#define FW_VERSION "maixlink-4"
+#define FW_VERSION "maixlink-5"
 static const char fw_tag[] = OTA_FILE_TAG(FW_BOARD, FW_VERSION);
 static volatile int64_t last_fwd_us;
 
@@ -128,6 +139,45 @@ static char ipstr[20] = "none";
 static uint16_t status_seq;
 
 static struct { char host[64]; uint16_t port; char camid[48]; } hub;
+static portMUX_TYPE hub_mux = portMUX_INITIALIZER_UNLOCKED;   /* hub.host/port change from the HTTP task */
+static volatile uint32_t hub_heard_s;      /* uptime in s when the hub was last reached; 0 = not yet */
+
+static uint32_t up_s(void) { return (uint32_t)(esp_timer_get_time() / 1000000); }
+static void hub_get(char *host, size_t n, uint16_t *port)
+{
+    taskENTER_CRITICAL(&hub_mux);
+    strlcpy(host, hub.host, n);
+    if (port) *port = hub.port;
+    taskEXIT_CRITICAL(&hub_mux);
+}
+static void hub_heard(void) { hub_heard_s = up_s() | 1; mlw_pi_seen(); }
+
+/* Why the last restart happened, kept over software restarts and watchdogs (not over power-up or EN). */
+#define WHY_MAGIC 0x57485931u
+static RTC_NOINIT_ATTR uint32_t why_magic, quiet_restarts;
+static RTC_NOINIT_ATTR char why_next[20];
+static char why_boot[20];
+static void ml_restart(const char *why)
+{
+    strlcpy(why_next, why, sizeof why_next);
+    why_magic = WHY_MAGIC;
+    printf("RESTART %s\n", why);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    esp_restart();
+}
+static void why_boot_init(void)
+{
+    const esp_reset_reason_t r = esp_reset_reason();
+    const bool soft = r == ESP_RST_SW || r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT;
+    if (!soft || why_magic != WHY_MAGIC) quiet_restarts = 0;
+    if (r == ESP_RST_SW && why_magic == WHY_MAGIC && why_next[0]) strlcpy(why_boot, why_next, sizeof why_boot);
+    else strlcpy(why_boot, r == ESP_RST_POWERON ? "power" : r == ESP_RST_EXT ? "pin" : r == ESP_RST_SW ? "software" :
+                           r == ESP_RST_PANIC ? "crash" : r == ESP_RST_BROWNOUT ? "brownout" : r == ESP_RST_DEEPSLEEP ? "sleep" :
+                           (r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT) ? "watchdog" : "unknown",
+                 sizeof why_boot);
+    why_next[0] = 0;
+    why_magic = WHY_MAGIC;
+}
 
 static inline void set_err(int e) { last_error = (uint16_t)e; }
 
@@ -362,11 +412,13 @@ static int64_t last_progress;
 static int hub_connect(int type)
 {
     struct sockaddr_in a = { .sin_family = AF_INET };
-    if (inet_pton(AF_INET, hub.host, &a.sin_addr) != 1) return -1;
+    char host[64]; uint16_t port;
+    hub_get(host, sizeof host, &port);
+    if (inet_pton(AF_INET, host, &a.sin_addr) != 1) return -1;
 #if MAIXLINK_UDP
     a.sin_port = htons(ML_UDP_PORT);
 #else
-    a.sin_port = htons(hub.port);
+    a.sin_port = htons(port);
 #endif
     int s = socket(AF_INET, type, 0);
     if (s < 0) return -1;
@@ -509,6 +561,9 @@ static void net_task(void *arg)
             c_reconn++;
             backoff = 250;
             link_up = 1;
+#if !MAIXLINK_UDP
+            hub_heard();                      /* the hub took the connection */
+#endif
             last_progress = esp_timer_get_time();
         }
 
@@ -533,6 +588,9 @@ static void net_task(void *arg)
         int fail = send_record_tcp(s, &r);
 #endif
         ring_release();
+#if !MAIXLINK_UDP
+        if (!fail && hub_heard_s != (up_s() | 1)) hub_heard();
+#endif
         if (fail) {
             c_drop_net++;
             close(s); s = -1; link_up = 0;
@@ -546,40 +604,34 @@ static void net_task(void *arg)
 /* ----------------------------------------------------------- Wi-Fi / NVS */
 static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
-    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        if (have_creds) esp_wifi_connect();
+    /* maixlink-5: joining and trying again is done by wifi_networks.h (wn_glue.cpp), not here. */
+    if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
+        mlw_scan_done();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         if (wifi_up) printf("WIFI_DOWN\n");
         wifi_up = 0;
         strcpy(ipstr, "none");
         if (net_task_h) xTaskNotifyGive(net_task_h);
-        if (have_creds) esp_wifi_connect();
+        mlw_on_lost(((wifi_event_sta_disconnected_t *)data)->reason);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
         snprintf(ipstr, sizeof ipstr, IPSTR, IP2STR(&e->ip_info.ip));
         wifi_up = 1;
         printf("WIFI_UP %s\n", ipstr);
+        mlw_on_ip();
         if (net_task_h) xTaskNotifyGive(net_task_h);
     }
 }
 
-static void apply_wifi(const char *ssid, const char *pass)
-{
-    wifi_config_t wc = {0};
-    strlcpy((char *)wc.sta.ssid, ssid, sizeof wc.sta.ssid);
-    strlcpy((char *)wc.sta.password, pass, sizeof wc.sta.password);
-    wc.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
-    wc.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
-    wc.sta.pmf_cfg.capable = true;
-    esp_wifi_set_config(WIFI_IF_STA, &wc);
-    memset(&wc, 0, sizeof wc);
-}
-
-static void load_hub(void)
+static void load_hub_defaults(void)
 {
     strlcpy(hub.host, DEF_HUB_HOST, sizeof hub.host);
     hub.port = DEF_HUB_PORT;
     strlcpy(hub.camid, DEF_CAM_ID, sizeof hub.camid);
+}
+static void load_hub(void)
+{
+    load_hub_defaults();
     nvs_handle_t h;
     if (nvs_open("maixlink", NVS_READONLY, &h) != ESP_OK) return;
     char host[64], cam[48]; size_t hl = sizeof host, cl = sizeof cam; uint16_t port;
@@ -612,11 +664,9 @@ static void handle_line(char *line)
             nvs_set_str(h, "ssid", ssid); nvs_set_str(h, "pass", pass);
             nvs_commit(h); nvs_close(h);
         }
-        have_creds = 1;
-        esp_wifi_disconnect();
-        apply_wifi(ssid, pass);
+        /* It joins the saved networks at the next start (wifi_networks.h reads NVS "wifi" into its list). */
         printf("WIFI_SAVED\n");
-        esp_wifi_connect();
+        ml_restart("new wifi");
     } else if (!strcmp(line, "DIAG?")) {
         diag_print();
     } else if (!strcmp(line, "HUB?")) {
@@ -624,7 +674,9 @@ static void handle_line(char *line)
     } else if (!strcmp(line, "HUB DEFAULT")) {
         nvs_handle_t h;
         if (nvs_open("maixlink", NVS_READWRITE, &h) == ESP_OK) { nvs_erase_all(h); nvs_commit(h); nvs_close(h); }
-        load_hub();
+        taskENTER_CRITICAL(&hub_mux);
+        load_hub_defaults();
+        taskEXIT_CRITICAL(&hub_mux);
         hub_dirty = 1;
         printf("HUB_SAVED %s %u %s\n", hub.host, hub.port, hub.camid);
     } else if (!strncmp(line, "HUB ", 4)) {
@@ -639,9 +691,11 @@ static void handle_line(char *line)
             nvs_set_str(h, "host", host); nvs_set_u16(h, "port", (uint16_t)port); nvs_set_str(h, "camid", cam);
             nvs_commit(h); nvs_close(h);
         }
+        taskENTER_CRITICAL(&hub_mux);
         strlcpy(hub.host, host, sizeof hub.host);
         hub.port = (uint16_t)port;
         strlcpy(hub.camid, cam, sizeof hub.camid);
+        taskEXIT_CRITICAL(&hub_mux);
         hub_dirty = 1;
         printf("HUB_SAVED %s %u %s\n", hub.host, hub.port, hub.camid);
     }
@@ -780,7 +834,11 @@ static bool from_pi(httpd_req_t *req)
     else if (a.sin6_family == AF_INET6) memcpy(&ip, &a.sin6_addr.un.u32_addr[3], 4);   /* IPv4-mapped */
     else return false;
     struct in_addr pi;
-    return inet_pton(AF_INET, hub.host, &pi) == 1 && pi.s_addr == ip;
+    char host[64];
+    hub_get(host, sizeof host, NULL);
+    const bool yes = inet_pton(AF_INET, host, &pi) == 1 && pi.s_addr == ip;
+    if (yes) hub_heard();
+    return yes;
 }
 
 static void stop_camera(void) { /* net_task sees ota_busy() and closes the stream to the hub */ }
@@ -790,18 +848,202 @@ static bool healthy(void)
     return link_up && last_fwd_us && esp_timer_get_time() - last_fwd_us < 10000000LL && k210app_matches();
 }
 
-static esp_err_t info_handler(httpd_req_t *req)
+/* The caller's IPv4 address as text. */
+static bool peer_ip(httpd_req_t *req, char *out, size_t n)
 {
-    char k[200], j[500];
-    const esp_partition_t *run = esp_ota_get_running_partition();
-    k210app_json(k, sizeof k);
-    snprintf(j, sizeof j, "{\"id\":\"%s\",\"board\":\"%s\",\"fw\":\"%s\",\"reset_reason\":%d,\"uptime_s\":%u,\"ip\":\"%s\","
-             "\"link_up\":%d,\"forwarded\":%lu,\"slot\":\"%s\",\"update\":\"%s\",\"camera_program\":%s}",
-             hub.camid, FW_BOARD, FW_VERSION, (int)esp_reset_reason(), (unsigned)(esp_timer_get_time() / 1000000), ipstr,
-             link_up, (unsigned long)c_forwarded, run ? run->label : "?", ota_last(), k);
+    struct sockaddr_in6 a; socklen_t l = sizeof a;
+    if (getpeername(httpd_req_to_sockfd(req), (struct sockaddr *)&a, &l) != 0) return false;
+    const uint8_t *b = a.sin6_family == AF_INET6 ? (const uint8_t *)&a.sin6_addr + 12
+                                                 : (const uint8_t *)&((struct sockaddr_in *)&a)->sin_addr;
+    snprintf(out, n, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+    return true;
+}
+static const char *pair_for(httpd_req_t *req)      /* you / other, as seen by the caller (a hub is always set) */
+{
+    char me[16] = "", host[64];
+    hub_get(host, sizeof host, NULL);
+    return peer_ip(req, me, sizeof me) && !strcmp(me, host) ? "you" : "other";
+}
+
+static esp_err_t json_reply(httpd_req_t *req, const char *status, const char *j)
+{
+    httpd_resp_set_status(req, status);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, j, HTTPD_RESP_USE_STRLEN);
+}
+
+#define PAIR_SILENT_S 60
+/* GET /pair?port=N: the caller becomes the hub, with its port N. The camera id stays as it is. */
+static esp_err_t pair_handler(httpd_req_t *req)
+{
+    char q[48] = "", v[8] = "", who[16] = "", host[64];
+    uint16_t port;
+    if (httpd_req_get_url_query_str(req, q, sizeof q) != ESP_OK || httpd_query_key_value(q, "port", v, sizeof v) != ESP_OK)
+        return json_reply(req, "400 Bad Request", "{\"ok\":false,\"error\":\"port missing\"}");
+    char *end; const long p = strtol(v, &end, 10);
+    if (*end || p < 1 || p > 65535 || !peer_ip(req, who, sizeof who))
+        return json_reply(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad port\"}");
+    hub_get(host, sizeof host, &port);
+    if (strcmp(who, host)) {
+        const uint32_t now = up_s(), heard = hub_heard_s, silent = now - heard;
+        if (silent < PAIR_SILENT_S) {
+            char j[120];
+            snprintf(j, sizeof j, "{\"ok\":false,\"error\":\"paired with another Pi\",\"wait_s\":%u}", (unsigned)(PAIR_SILENT_S - silent));
+            return json_reply(req, "409 Conflict", j);
+        }
+    }
+    if (strcmp(who, host) || port != p) {          /* saved only when it changed */
+        nvs_handle_t h;
+        if (nvs_open("maixlink", NVS_READWRITE, &h) == ESP_OK) {
+            nvs_set_str(h, "host", who); nvs_set_u16(h, "port", (uint16_t)p); nvs_set_str(h, "camid", hub.camid);
+            nvs_commit(h); nvs_close(h);
+        }
+        taskENTER_CRITICAL(&hub_mux);
+        strlcpy(hub.host, who, sizeof hub.host);
+        hub.port = (uint16_t)p;
+        taskEXIT_CRITICAL(&hub_mux);
+        hub_dirty = 1;
+        printf("HUB_SAVED %s %u %s (paired)\n", who, (unsigned)p, hub.camid);
+    }
+    hub_heard();
+    return json_reply(req, "200 OK", "{\"ok\":true,\"pair\":\"you\"}");
+}
+
+static void restart_later(void *why) { ml_restart((const char *)why); }
+static esp_err_t restart_handler(httpd_req_t *req)
+{
+    if (!from_pi(req)) return json_reply(req, "403 Forbidden", "{\"ok\":false,\"error\":\"only the paired Pi may do this\"}");
+    if (ota_busy() || ota_on_trial())
+        return json_reply(req, "409 Conflict", "{\"ok\":false,\"error\":\"an update is being received or tested\"}");
+    static esp_timer_handle_t t;
+    if (!t) {
+        const esp_timer_create_args_t a = { .callback = restart_later, .arg = (void *)"asked", .name = "restart" };
+        if (esp_timer_create(&a, &t) != ESP_OK) t = NULL;
+    }
+    if (!t) return json_reply(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"not enough memory\"}");
+    esp_timer_stop(t);
+    esp_timer_start_once(t, 1500000);
+    return json_reply(req, "200 OK", "{\"ok\":true}");
+}
+
+static esp_err_t info_handler(httpd_req_t *req)
+{
+    char k[200], j[560];
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    k210app_json(k, sizeof k);
+    snprintf(j, sizeof j, "{\"id\":\"%s\",\"board\":\"%s\",\"fw\":\"%s\",\"reset_reason\":%d,\"uptime_s\":%u,\"ip\":\"%s\","
+             "\"link_up\":%d,\"forwarded\":%lu,\"slot\":\"%s\",\"update\":\"%s\",\"pair\":\"%s\",\"why\":\"%s\","
+             "\"networks\":%d,\"camera_program\":%s}",
+             hub.camid, FW_BOARD, FW_VERSION, (int)esp_reset_reason(), (unsigned)(esp_timer_get_time() / 1000000), ipstr,
+             link_up, (unsigned long)c_forwarded, run ? run->label : "?", ota_last(), pair_for(req), why_boot, mlw_count(), k);
+    return json_reply(req, "200 OK", j);
+}
+
+/* ---------------------------------------------------- check-in with the Pi */
+#define CHECKIN_PORT   8092
+#define CHECKIN_EVERY_S 10
+#define CHECKIN_NONE_S 60          /* the Pi has no check-in yet (403/404) */
+#define QUIET_REJOIN_S 30          /* no hub for so long while Wi-Fi is up: join the Wi-Fi again */
+#define QUIET_RESTART_S 300        /* ... and restart; doubled for each such restart in a row, up to an hour */
+#define QUIET_MAX_S    3600
+static uint32_t cmd_done;          /* the last command number carried out (NVS maixlink/did) */
+static volatile uint32_t rejoins;
+
+static void rejoin(void)           /* leave the Wi-Fi: wifi_networks.h joins again; the stream opens again */
+{
+    rejoins++;
+    printf("REJOIN\n");
+    hub_dirty = 1;
+    esp_wifi_disconnect();
+}
+
+/* One check-in. Returns the HTTP status, 0 if the Pi was not reached. Fills cmd/n when the answer carries a command. */
+static int checkin(char *cmd, size_t cmdn, uint32_t *n)
+{
+    char host[64]; uint16_t port;
+    hub_get(host, sizeof host, &port);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(CHECKIN_PORT) };
+    if (inet_pton(AF_INET, host, &a.sin_addr) != 1) return 0;
+    int rssi = 0, ch = 0;
+    mlw_link(&rssi, &ch);
+    char body[240], req[420];
+    const int bl = snprintf(body, sizeof body,
+                            "{\"id\":\"%s\",\"fw\":\"%s\",\"up_s\":%u,\"rssi\":%d,\"channel\":%d,\"why\":\"%s\",\"did\":%u,"
+                            "\"board\":\"%s\",\"link_up\":%d,\"forwarded\":%lu}",
+                            hub.camid, FW_VERSION, (unsigned)up_s(), rssi, ch, why_boot, (unsigned)cmd_done, FW_BOARD,
+                            link_up, (unsigned long)c_forwarded);
+    const int rl = snprintf(req, sizeof req, "POST /api/v2/checkin HTTP/1.0\r\nHost: %s:%d\r\nContent-Type: application/json\r\n"
+                            "Content-Length: %d\r\n\r\n%s", host, CHECKIN_PORT, bl, body);
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return 0;
+    struct timeval to = { .tv_sec = 3, .tv_usec = 0 };
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &to, sizeof to);
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof to);
+    int status = 0;
+    if (connect(s, (struct sockaddr *)&a, sizeof a) == 0 && send(s, req, rl, 0) == rl) {
+        static char ans[768];
+        int got = 0, k;
+        while (got < (int)sizeof ans - 1 && (k = recv(s, ans + got, sizeof ans - 1 - got, 0)) > 0) got += k;
+        ans[got] = 0;
+        if (got > 12 && !strncmp(ans, "HTTP/1.", 7)) status = atoi(ans + 9);
+        const char *b = strstr(ans, "\r\n\r\n");
+        const char *d = b ? strstr(b, "\"do\"") : NULL;
+        if (status == 200 && d) {
+            const char *pn = strstr(d, "\"n\""), *pc = strstr(d, "\"cmd\"");
+            if (pn && pc) {
+                pn = strchr(pn + 3, ':'); pc = strchr(pc + 5, '"');
+                if (pn && pc) {
+                    *n = (uint32_t)strtoul(pn + 1, NULL, 10);
+                    size_t i = 0;
+                    for (pc++; *pc && *pc != '"' && i + 1 < cmdn; pc++) cmd[i++] = *pc;
+                    cmd[i] = 0;
+                }
+            }
+        }
+    }
+    close(s);
+    return status;
+}
+
+static void ctl_task(void *arg)
+{
+    nvs_handle_t h;
+    if (nvs_open("maixlink", NVS_READONLY, &h) == ESP_OK) { nvs_get_u32(h, "did", &cmd_done); nvs_close(h); }
+    uint32_t next_checkin = 5, rejoined_at = 0;
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        const uint32_t now = up_s();
+        if (wifi_up && now >= next_checkin && !ota_busy()) {
+            char cmd[16] = ""; uint32_t n = 0;
+            const int st = checkin(cmd, sizeof cmd, &n);
+            if (st) hub_heard();                          /* any answer: the Pi is there */
+            next_checkin = up_s() + (st == 403 || st == 404 ? CHECKIN_NONE_S : CHECKIN_EVERY_S);
+            if (cmd[0] && n && n != cmd_done) {
+                cmd_done = n;
+                if (nvs_open("maixlink", NVS_READWRITE, &h) == ESP_OK) { nvs_set_u32(h, "did", n); nvs_commit(h); nvs_close(h); }
+                printf("PI_SAYS %u %s\n", (unsigned)n, cmd);
+                if (!strcmp(cmd, "restart") && !ota_busy() && !ota_on_trial()) { vTaskDelay(pdMS_TO_TICKS(1500)); ml_restart("asked"); }
+                else if (!strcmp(cmd, "reconnect")) { rejoin(); rejoined_at = up_s(); next_checkin = rejoined_at + 5; }
+            }
+        }
+        /* Coming back by itself. Not while an update arrives or is tested (ota.c has its own limits), and not without
+         * any saved network (then only the serial WIFI command can help). */
+        if (ota_busy() || ota_on_trial() || !mlw_count()) { hub_heard_s = now | 1; continue; }
+        const uint32_t heard = hub_heard_s, quiet = now - heard;
+        if (heard && quiet < QUIET_REJOIN_S) { quiet_restarts = 0; rejoined_at = 0; continue; }
+        if (wifi_up && quiet >= QUIET_REJOIN_S && (!rejoined_at || now - rejoined_at >= 5 * QUIET_REJOIN_S)) {
+            rejoin(); rejoined_at = now;                 /* then every 2.5 min while it stays quiet */
+        }
+        uint32_t limit = QUIET_RESTART_S;
+        for (uint32_t i = 0; i < quiet_restarts && limit < QUIET_MAX_S; i++) limit *= 2;
+        if (limit > QUIET_MAX_S) limit = QUIET_MAX_S;
+        if (limit < mlw_patience_ms() / 1000) limit = mlw_patience_ms() / 1000;   /* let it try every saved network first */
+        if (quiet >= limit) {
+            quiet_restarts++;
+            ml_restart(wifi_up ? "no pi" : "no wifi");
+        }
+    }
 }
 
 static void upd_task(void *arg)
@@ -822,19 +1064,32 @@ static void updates_start(void)
     httpd_config_t hc = HTTPD_DEFAULT_CONFIG();
     hc.server_port = 80;
     hc.ctrl_port = 32769;
-    hc.max_uri_handlers = 6;
+    hc.max_uri_handlers = 10;
     hc.max_open_sockets = 3;
     hc.lru_purge_enable = true;
     hc.core_id = 0;
     httpd_handle_t srv = NULL;
     if (httpd_start(&srv, &hc) == ESP_OK) {
         ota_register(srv);
-        const httpd_uri_t info = { .uri = "/info", .method = HTTP_GET, .handler = info_handler };
-        httpd_register_uri_handler(srv, &info);
+        const httpd_uri_t uris[] = {
+            { .uri = "/info", .method = HTTP_GET, .handler = info_handler },
+            { .uri = "/pair", .method = HTTP_GET, .handler = pair_handler },
+            { .uri = "/restart", .method = HTTP_POST, .handler = restart_handler },
+        };
+        for (int i = 0; i < 3; i++) httpd_register_uri_handler(srv, &uris[i]);
+        mlw_register(srv, from_pi);
     } else {
         printf("HTTP server did not start: no wireless updates\n");
     }
     printf("%s\n", fw_tag);
+}
+
+static void wifi_task(void *arg)    /* wifi_networks.h: joins, tries again, moves between the saved networks */
+{
+    while (1) {
+        mlw_tick((uint32_t)(esp_timer_get_time() / 1000));
+        vTaskDelay(pdMS_TO_TICKS(250));
+    }
 }
 
 /* ------------------------------------------------------------------ main */
@@ -847,6 +1102,7 @@ void app_main(void)
 
     if (nvs_flash_init() != ESP_OK) { nvs_flash_erase(); nvs_flash_init(); }
     load_hub();
+    why_boot_init();
     diag_boot();
 
     for (int i = 0; i < NRX; i++) rxb[i] = heap_caps_malloc(ML_TRANS_MAX, MALLOC_CAP_DMA);
@@ -892,33 +1148,35 @@ void app_main(void)
     esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_event, NULL);
     esp_wifi_set_mode(WIFI_MODE_STA);
 
-    /* Credentials: our NVS namespace "wifi" (provision.py) first, then a
-     * station config left in the Wi-Fi driver's own NVS by earlier firmware,
-     * else ask on UART0 (NEED_WIFI). Never printed. Kept in RAM only by the
-     * driver, so the driver's NVS copy is not modified. */
-    wifi_config_t wc = {0};
-    esp_wifi_get_config(WIFI_IF_STA, &wc);
+    /* Credentials (maixlink-5): wifi_networks.h keeps up to 5 networks in NVS "wifinets" and reads NVS "wifi"
+     * (provision.py, the WIFI command) into that list. A station config left in the Wi-Fi driver's own NVS by the
+     * stock firmware is moved to NVS "wifi" once, if there is nothing else. Never printed. */
     esp_wifi_set_storage(WIFI_STORAGE_RAM);
     {
-        char ssid[33] = {0}, pass[65] = {0};
-        size_t sl1 = sizeof ssid, pl1 = sizeof pass;
+        char ssid[33] = {0};
+        size_t sl1 = sizeof ssid;
         nvs_handle_t h;
+        bool ours = false;
         if (nvs_open("wifi", NVS_READONLY, &h) == ESP_OK) {
-            have_creds = nvs_get_str(h, "ssid", ssid, &sl1) == ESP_OK && nvs_get_str(h, "pass", pass, &pl1) == ESP_OK
-                         && ssid[0];
+            ours = nvs_get_str(h, "ssid", ssid, &sl1) == ESP_OK && ssid[0];
             nvs_close(h);
         }
-        if (have_creds) {
-            printf("WIFI_FROM_NVS\n");
-            apply_wifi(ssid, pass);
-        } else if (wc.sta.ssid[0]) {
+        wifi_config_t wc = {0};
+        if (!ours && esp_wifi_get_config(WIFI_IF_STA, &wc) == ESP_OK && wc.sta.ssid[0] &&
+            nvs_open("wifi", NVS_READWRITE, &h) == ESP_OK) {
+            char ps[65] = {0};
+            memcpy(ssid, wc.sta.ssid, 32); ssid[32] = 0;
+            memcpy(ps, wc.sta.password, 64);
+            nvs_set_str(h, "ssid", ssid); nvs_set_str(h, "pass", ps);
+            nvs_commit(h); nvs_close(h);
+            memset(ps, 0, sizeof ps);
             printf("WIFI_FROM_DRIVER_NVS\n");
-            have_creds = 1;
-            esp_wifi_set_config(WIFI_IF_STA, &wc);
         }
-        memset(pass, 0, sizeof pass);
         memset(&wc, 0, sizeof wc);
     }
+    mlw_begin(hub.camid, ota_on_trial);
+    have_creds = mlw_count() > 0;
+    printf(have_creds ? "WIFI_FROM_NVS %d\n" : "NEED_WIFI\n", mlw_count());
     esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
     esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);   /* used only if the AP runs HT40 */
     esp_wifi_set_ps(WIFI_PS_NONE);
@@ -928,4 +1186,6 @@ void app_main(void)
     xTaskCreatePinnedToCore(uart_task, "uart", 3072, NULL, 4, NULL, 0);
     xTaskCreatePinnedToCore(stat_task, "stat", 3072, NULL, 3, NULL, 0);
     xTaskCreatePinnedToCore(upd_task, "upd", 3072, NULL, 3, NULL, 0);
+    xTaskCreatePinnedToCore(wifi_task, "wifi", 4096, NULL, 5, NULL, 0);
+    xTaskCreatePinnedToCore(ctl_task, "ctl", 4096, NULL, 3, NULL, 0);
 }

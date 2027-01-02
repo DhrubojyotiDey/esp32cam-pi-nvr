@@ -37,3 +37,19 @@ Way back: `esptool ... write_flash 0 esp32_before_0000.bin 0xF000 esp32_before_F
 ## First wireless update, 2026-12-27
 maixlink-3 reached the board and started on trial (22:45 IST). Then the K210 restarted while taking the camera program (no "installed" line; probably its 8 s watchdog during the file writes). Its restart pulses the ESP32's EN, and the bootloader counted that as a failed trial and went back to maixlink-2, as designed.
 Fixed in maixlink-4: the ESP32 keeps its trial across up to 8 starts (its own record in NVS), so a K210 restart is no longer a failure. `appupdate.py` now feeds the watchdog while writing files and logs the download progress. Because `appupdate.py` changes only by USB, copy it to the board once before the next wireless update.
+
+## maixlink-5: the board obeys the Pi (2027-01-02)
+
+ESP32 part only, so it goes out over Wi-Fi like maixlink-4. The camera program inside is unchanged (aa861cf4), so the K210 installs nothing. File: `firmware/finished/maixduino_maixlink-5.bin`, sha256 in `maixduino/esp32-maixlink/release/maixlink-5/SHA256SUMS`.
+
+| What | How |
+|---|---|
+| Restart | `POST /restart` from the paired Pi: `{"ok":true}`, restarts 1.5 s later. 409 while an update arrives or is on trial. `GET /update` says `"can_restart":true`. |
+| Pairing | `GET /pair?port=N`: the caller and port N (the hub's port, 8080) become the hub, saved to NVS only when they change and used at once. Always accepted from the present hub; from another address only after 60 s without the hub, else 409 `{"ok":false,"error":"paired with another Pi","wait_s":N}`. The camera id stays. `/info` says `"pair":"you"` or `"other"`. The serial `HUB` command still works. |
+| Check-in | `POST http://<hub>:8092/api/v2/checkin` every 10 s with id, fw, up_s, rssi, channel, why, did. An answer `{"do":{"n":7,"cmd":"reconnect"|"restart"}}` is carried out once per n (n is kept in NVS). 403/404: asks again every 60 s. |
+| On its own | 30 s without the hub while Wi-Fi is up: joins the Wi-Fi again (then every 2.5 min). 5 min: restarts, then after 10, 20, 40 and 60 min, never giving up. Not during an update or its trial. |
+| Wi-Fi networks | Up to 5, with `GET/POST /wifi` as on the other cameras (`firmware/common/wifi_networks.h`, through `wn_glue.cpp`). The network set by provision.py or the serial `WIFI` command is in the list. The K210's `/flash/wifi.cfg` is not used: in maixlink mode only the ESP32 joins Wi-Fi. |
+
+"why" is the reason for the last start: power, asked, no pi, no wifi, new wifi, crash, watchdog, brownout, software. A restart by the K210 (EN pulse) shows as power.
+
+Tested so far: it builds (ESP-IDF 5.2.1) and starts in QEMU up to the Wi-Fi radio, as maixlink-4 did. QEMU has no Wi-Fi, so the new parts are NOT tested yet; the first test is on the board. If it cannot reach the Pi, its trial goes back to maixlink-4 by itself within 5 minutes.
