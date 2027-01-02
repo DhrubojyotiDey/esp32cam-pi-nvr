@@ -40,7 +40,7 @@ Fixed in maixlink-4: the ESP32 keeps its trial across up to 8 starts (its own re
 
 ## maixlink-5: the board obeys the Pi (2027-01-02)
 
-ESP32 part only, so it goes out over Wi-Fi like maixlink-4. The camera program inside is unchanged (aa861cf4), so the K210 installs nothing. File: `firmware/finished/maixduino_maixlink-5.bin` (on main and on the web app branch only once the board has power again, because the Pi offers what is there), sha256 in `maixduino/esp32-maixlink/release/maixlink-5/SHA256SUMS`.
+ESP32 part only, so it goes out over Wi-Fi like maixlink-4. The camera program inside is unchanged (aa861cf4), so the K210 installs nothing. File: `firmware/finished/maixduino_maixlink-5.bin`, sha256 in `maixduino/esp32-maixlink/release/maixlink-5/SHA256SUMS`.
 
 | What | How |
 |---|---|
