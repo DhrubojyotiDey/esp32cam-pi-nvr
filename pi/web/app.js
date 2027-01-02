@@ -56,13 +56,20 @@ function play(img, url) {
 
 // ---------- home ----------
 const ago = s => s == null ? "No picture yet" : s < 90 ? `Last picture ${Math.round(s)} s ago` : s < 5400 ? `Last picture ${Math.round(s / 60)} min ago` : `Last picture ${Math.round(s / 3600)} h ago`;
-// What an offline camera needs. Only a board that still answers can be helped from here.
-const deadTitle = c => c.updating ? "Updating firmware" : c.restarting ? "Restarting" : c.answers ? "No picture" : "Camera is offline";
-const deadText = (c, full) => c.updating ? STATES[c.updating] : c.restarting ? "The picture should be back within a minute" : ago(c.frame_age_s) + (!full ? c.answers === false ? ". No power or no Wi-Fi" : ""
-  : c.answers === false ? ". The camera doesn't answer: it has no power or no Wi-Fi, and nothing here can reach it. Unplug it, wait 5 seconds and plug it in again."
-  : c.answers ? ". The camera answers, but no pictures arrive. Refresh the feed first" + (c.can_restart ? ", then restart the camera." : ".") : "");
+// What an offline camera needs. "Restart connection" (reach.py on the Pi) goes through these steps until there are pictures again.
+const TRIES = { look: "Looking for the camera", away: "Waiting for the camera to report", stream: "Opening its picture stream again", wifi: "The camera joins the Wi-Fi again", restart: "The camera restarts" };
+const NOT_BACK = { away: "The camera didn't answer for 3 minutes: it has no power, or no Wi-Fi reaches it. Check its plug and cable. It connects by itself as soon as it can.",
+  silent: "The camera answers, but sends no pictures, not even after a restart. Unplug it, wait 5 seconds and plug it in again.",
+  old: "The camera answers, but sends no pictures, and its firmware can't be restarted from here. Unplug it, wait 5 seconds and plug it in again.",
+  refused: "The camera answers, but didn't take the restart. Try again in a minute.", update: "A firmware update has begun." };
+const connecting = c => c.connect?.state === "running", stepNow = c => TRIES[c.connect.steps.at(-1)] || "Starting";
+const notBack = c => c.connect?.state === "failed" && !c.online ? NOT_BACK[c.connect.why] || "Something went wrong on the Pi. Try again." : "";
+const deadTitle = c => c.updating ? "Updating firmware" : connecting(c) ? "Restarting the connection" : c.restarting ? "Restarting" : c.answers ? "No picture" : "Camera is offline";
+const deadText = (c, full) => c.updating ? STATES[c.updating] : connecting(c) ? (full ? "" : stepNow(c)) : c.restarting ? "The picture should be back within a minute" : ago(c.frame_age_s) + (!full ? c.answers === false ? ". It doesn't answer" : ""
+  : notBack(c) ? ". " + notBack(c) : c.answers === false ? ". The camera doesn't answer. It may have no power or no Wi-Fi." : c.answers ? ". The camera answers, but no pictures arrive." : ".");
 const whyNoRestart = c => c.answers === false ? "It can't be restarted now, because it doesn't answer." : c.can_restart ? "" : "Its firmware can't be restarted from here yet.";
-const feedButtons = `<button class="btn" data-a="refresh">Refresh feed</button><button class="btn" data-a="restart">Restart camera</button>`;
+const connectButton = `<button class="btn" data-a="connect">Restart connection</button>`;
+const stepList = c => connecting(c) ? c.connect.steps.map((x, i, all) => `<li class="${i < all.length - 1 ? "ok" : "now"}">${TRIES[x] || ""}</li>`).join("") : "";
 const label = c => c.sensor && !c.name.includes(c.sensor) ? c.sensor : c.board || (c.sensor ? "" : "Not identified yet");
 // Signal strength: how good, in four steps, and in words.
 const SIGNAL = [[-55, "Strong signal"], [-67, "Good signal"], [-75, "Fair signal"], [-999, "Weak signal"]];
@@ -89,17 +96,17 @@ function drawGrid() {
     let e = $(`.card[data-id="${c.id}"]`, g);
     if (!e) {
       e = document.createElement("article"); e.className = "card"; e.dataset.id = c.id;
-      e.innerHTML = `<img alt=""><div class="dead" hidden><strong></strong><span></span></div><div class="fade"></div><button class="open"></button><div class="tags"></div>
+      e.innerHTML = `<img alt=""><div class="fade"></div><button class="open"></button><div class="dead" hidden><strong></strong><span></span><div class="btns">${connectButton}</div></div><div class="tags"></div>
         <div class="meta"><div><h2></h2><p></p></div><button class="pill"><i data-i="moon"></i><span>Night</span></button></div>`;
       drawIcons(e); g.insertBefore(e, $("#btn-add"));
       $(".open", e).onclick = () => location.hash = c.id;
-      $(".pill", e).onclick = () => toggleNight(cam(c.id));
+      $(".pill", e).onclick = () => toggleNight(cam(c.id)); $("[data-a=connect]", e).onclick = () => connectCam(cam(c.id));
     }
     const img = $("img", e), show = c.online && !open && !document.hidden;
     // A browser keeps at most six connections to one address: past four cameras, use stills.
     if (i < 4) play(img, show ? src(c.id, "stream", { w: 640, fps: 6 }) : "");
     else if (show && Date.now() - (img.last || 0) > 1500) { img.last = Date.now(); img.src = src(c.id, "preview.jpg", { w: 640, t: img.last }) }
-    img.hidden = !c.online; $(".dead", e).hidden = c.online; $(".dead strong", e).textContent = deadTitle(c); $(".dead span", e).textContent = deadText(c);
+    img.hidden = !c.online; $(".dead", e).hidden = c.online; $(".dead strong", e).textContent = deadTitle(c); $(".dead span", e).textContent = deadText(c); $(".dead .btns", e).hidden = !!(c.updating || c.restarting || connecting(c));
     $("h2", e).textContent = c.name; facts($(".meta p", e), [label(c), c.online && `${Math.round(c.fps)} fps`], c);
     $(".open", e).setAttribute("aria-label", `Open ${c.name}`);
     const n = $(".pill", e); n.setAttribute("aria-pressed", val(c, "night") === "on"); $("span", n).textContent = nightText(c);
@@ -128,17 +135,15 @@ function set(id, patch, delay = 0) {
   }, delay));
 }
 
-// ---------- refresh and restart ----------
-const busy = {};
-async function refreshFeed(c) {
-  busy[c.id] = true; syncViewer(); play($(".stage img", v), "");
-  try {
-    let now = (await api(`/api/v2/cameras/${c.id}/refresh`, {})).camera;
-    // A stream that has stalled is given up after 15 seconds, so wait a little longer than that for a new picture.
-    for (const end = Date.now() + 20000; Date.now() < end && !(now?.online && now.frame_age_s < 3) && now?.answers !== false;) { await new Promise(d => setTimeout(d, 1000)); await poll(); now = cam(c.id) }
-    toast(now?.online ? `${c.name}: the feed is refreshed` : now?.answers === false ? `${c.name} doesn't answer. Check its power and Wi-Fi` : `${c.name} answers, but sends no pictures`);
-  } catch (e) { toast("Not refreshed: " + e.message) }
-  delete busy[c.id]; syncViewer();
+// ---------- restart of the connection, and of the camera ----------
+const asked = new Set();                       // cameras whose attempt was started on this page: it says how it ended
+async function connectCam(c) {
+  asked.add(c.id);
+  try { const r = await api(`/api/v2/cameras/${c.id}/connect`, {}); cams = cams.map(x => x.id === c.id ? r.camera : x) } catch (e) { asked.delete(c.id); toast("Not started: " + e.message) }
+  drawGrid(); syncViewer();
+}
+function tellConnected() {
+  for (const c of cams) if (asked.has(c.id) && c.connect && !connecting(c)) { asked.delete(c.id); toast(c.connect.state === "ok" ? `${c.name} is connected again` : `${c.name}: ${NOT_BACK[c.connect.why] || "not connected again"}`) }
 }
 function askRestart(c) {
   sheet(`Restart ${esc(c.name)}?`, `<p>The camera starts again. Its picture and recording stop for about half a minute, and all settings stay.</p><div class="btns su-nav"><button class="btn" data-close>Cancel</button><button class="btn main" data-restart="${esc(c.id)}">Restart</button></div>`);
@@ -156,7 +161,7 @@ function openCam(id) {
   v.innerHTML = `<div class="vbar"><button class="round" data-a="back" aria-label="Back to all cameras"><i data-i="back"></i></button><div class="name"><h2></h2><p></p></div>
       <button class="round" data-a="prev" aria-label="Previous camera"><i data-i="left"></i></button><button class="round" data-a="next" aria-label="Next camera"><i data-i="right"></i></button></div>
     <div class="vbody"><aside class="panel"><div class="tabs" role="tablist"></div><div id="tab"></div></aside>
-    <div class="stagecol"><div class="stage"><img alt="Live picture"><div class="dead" hidden><strong></strong><span></span><div class="btns">${feedButtons}</div></div><span class="tag zoomed" hidden></span><button class="round exit" data-a="full" aria-label="Leave full screen"><i data-i="close"></i></button></div>
+    <div class="stagecol"><div class="stage"><img alt="Live picture"><div class="dead" hidden><strong></strong><span></span><ol class="steps"></ol><div class="btns">${connectButton}</div></div><span class="tag zoomed" hidden></span><button class="round exit" data-a="full" aria-label="Leave full screen"><i data-i="close"></i></button></div>
     <div class="quick">${[["night", "moon", "Night"], ["mirror", "mirror", "Mirror"], ["rotate", "rotate", "Rotate"], ["photo", "photo", "Photo"], ["rec", "film", "Recordings"], ["full", "expand", "Full screen"]]
       .map(([a, i, t]) => `<button data-a="${a}"><span class="round"><i data-i="${i}"></i></span><span>${t}</span></button>`).join("")}</div><div class="presets" aria-label="Picture presets"></div></div></div>`;
   drawIcons(v); $$('[data-a=prev],[data-a=next]', v).forEach(b => b.hidden = cams.length < 2);
@@ -203,7 +208,7 @@ function drawTab() {
     t.innerHTML = `<div class="field"><label class="lab" for="cam-name">Name</label><input type="text" id="cam-name" maxlength="40" value="${esc(c.name)}"></div>`
       + (c.push ? "" : `<button class="netrow" id="net" data-a="wifi"><span class="place"></span><span>Wi-Fi<small></small></span><i data-i="right"></i></button>`)
       + `<div class="field" id="fwbox"><div class="lab">Firmware</div><div id="fwb-now" aria-live="polite"><p class="soft">Loading…</p></div><details id="fwb-more" hidden><summary>Version history</summary><div id="fwb-list"></div></details></div>`
-      + `<div class="field"><div class="lab">Pairing</div><p id="pairing" class="soft"></p></div><div class="field"><div class="lab">Feed</div><div class="btns">${feedButtons}</div><p class="hint" id="feed-hint"></p></div>`
+      + `<div class="field"><div class="lab">Pairing</div><p id="pairing" class="soft"></p></div><div class="field"><div class="lab">Connection</div><div class="btns">${connectButton}<button class="btn" data-a="restart">Restart camera</button></div><p class="hint" id="feed-hint"></p></div>`
       + (k.framesize ? `<div class="field"><label class="lab" for="f-size">Resolution</label><select id="f-size" data-sel="framesize">${k.framesize.options.map(o => `<option>${o}</option>`).join("")}</select><p class="hint">The new picture can take about 20 seconds to appear. The recording has a short gap meanwhile.</p><p class="err" hidden></p></div>` : "")
       + (k.quality ? `<div class="field"><label class="lab" for="f-q">Picture detail</label><select id="f-q" data-sel="quality"><option value="10">Best</option><option value="15">High</option><option value="25">Medium</option><option value="40">Low, smoothest on weak Wi-Fi</option></select></div>` : "")
       + (k.fps ? `<div class="field"><label class="lab" for="s-fps">Frame rate limit<output></output></label><input type="range" id="s-fps" data-k="fps" min="1" max="${k.fps.max}" step="1"></div>` : "")
@@ -214,9 +219,9 @@ function drawTab() {
 }
 // A camera takes changes, updates and restarts only from the Pi it is paired with, and knows that Pi by its address.
 function pairText(c) {
-  const p = c.pairing, soon = "The Pi tries again every 30 seconds.";
-  if (c.push) return "This camera sends its pictures to the Pi by itself.";
-  return !p?.state ? "Not known yet." : p.state === "ok" ? "Paired with this Pi." : p.state === "old" ? "This firmware remembers the Pi's address and can't be paired again. A newer version can."
+  const p = c.pairing, soon = "The Pi tries again every 30 seconds.", told = c.report_age_s == null ? "" : ` It last reported ${c.report_age_s < 90 ? c.report_age_s + " s" : Math.round(c.report_age_s / 60) + " min"} ago.`;
+  if (c.push) return "This camera sends its pictures to the Pi by itself." + told;
+  return !p?.state ? "Not known yet." : p.state === "ok" ? "Paired with this Pi." + told : p.state === "old" ? "This firmware remembers the Pi's address and can't be paired again. A newer version can."
     : p.state === "refused" ? `Paired with another device, which is still using it. ${soon} The camera changes over once the other one has been silent for a minute.`
     : c.online ? `The camera sends pictures but didn't answer when the Pi wanted to pair. ${soon}` : "The camera doesn't answer. The Pi pairs with it as soon as it's back.";
 }
@@ -228,10 +233,11 @@ function syncViewer() {
   const img = $(".stage img", v); play(img, c.online && !document.hidden ? src(c.id, "stream", { full: 1 }) : ""); img.hidden = !c.online;
   if (c.width) $(".stage", v).style.setProperty("--ar", `${c.width}/${c.height}`);
   $(".stage .dead", v).hidden = c.online; $(".stage .dead strong", v).textContent = deadTitle(c); $(".stage .dead span", v).textContent = deadText(c, true);
-  const wait = !!(c.updating || c.restarting || busy[c.id]); $(".stage .dead .btns", v).hidden = !!(c.updating || c.restarting);
-  $$("[data-a=refresh]", v).forEach(b => b.disabled = wait); $$("[data-a=restart]", v).forEach(b => b.disabled = wait || !!whyNoRestart(c));
+  const wait = !!(c.updating || c.restarting || connecting(c)), list = $(".stage .steps", v), html = stepList(c); $(".stage .dead .btns", v).hidden = wait;
+  if (list.dataset.html !== html) { list.innerHTML = html; list.dataset.html = html } list.hidden = !html;
+  $$("[data-a=connect]", v).forEach(b => b.disabled = wait); $$("[data-a=restart]", v).forEach(b => b.disabled = wait || !!whyNoRestart(c));
   if ($("#pairing", v)) $("#pairing", v).textContent = pairText(c);
-  if ($("#feed-hint", v)) $("#feed-hint", v).textContent = c.restarting ? "Restarting…" : c.restart_error ? c.restart_error + "." : whyNoRestart(c) || "Refresh opens the camera's stream again. A restart takes about half a minute, and the recording has a gap meanwhile.";
+  if ($("#feed-hint", v)) $("#feed-hint", v).textContent = c.restarting ? "Restarting…" : c.restart_error ? c.restart_error + "." : connecting(c) ? stepNow(c) + "…" : whyNoRestart(c) || "Restart connection tries one thing after the other until there are pictures: it finds the camera, opens its stream, has it join the Wi-Fi again, and restarts it if needed.";
   $("[data-a=night]", v).setAttribute("aria-pressed", val(c, "night") === "on"); $("[data-a=night] > span:last-child", v).textContent = nightText(c); $("[data-a=mirror]", v).setAttribute("aria-pressed", !!val(c, "mirror")); $("[data-a=photo]", v).disabled = !c.online;
   const p = matchPreset(c); $$("[data-preset]", v).forEach(b => b.setAttribute("aria-pressed", b.dataset.preset === p));
   $$("[data-k]", v).forEach(e => { const x = val(c, e.dataset.k) ?? 0; if (document.activeElement !== e || pending[c.id]?.[e.dataset.k] === undefined) e.value = x;
@@ -619,6 +625,8 @@ let wf = null, wfTimer, wfBusy = false;        // wf: { id, data }
 const WF_WHY = { password: "The password was not accepted.", missing: "The camera could not find this network. It uses 2.4 GHz networks only.", no_address: "The network gave the camera no address.",
   no_pi: "The Pi could not reach the camera there. Both must be on the same home network.", failed: "The connection did not hold.", lost: "The camera has not come back yet. It keeps trying its saved networks by itself." };
 const WF_LAST = { ok: "Worked last time", new: "Not tried yet", password: "Password not accepted", missing: "Not found last time", no_address: "Gave no address", no_pi: "Pi not reachable from there", failed: "Connection did not hold" };
+const WF_STEP = { ok: "ok", running: "now", failed: "bad", skipped: "bad", waiting: "" };
+const WF_SKIP = { unsaved: "This network is not saved on it yet. Add it below with “Also save it on”.", away: "Doesn't answer, left as it is", old: "Its firmware can't change networks yet", stopped: "Left as it is, because the camera before it didn't get there" };
 const wfOpen = () => $("#sheet").open && $("#wf") && wf;
 const wfUrl = () => `/api/v2/cameras/${wf.id}/wifi`;
 function put(box, html) { if (box.dataset.html !== html) { box.innerHTML = html; box.dataset.html = html; $$("[data-rssi]", box).forEach(e => e.replaceWith(bars(+e.dataset.rssi))) } }
@@ -626,7 +634,7 @@ const barsAt = r => r ? `<span data-rssi="${Number(r)}"></span>` : "";
 function wifiSheet(c) {
   wf = { id: c.id, data: null };
   const others = cams.filter(x => x.id !== c.id && !x.push);
-  sheet(`Wi-Fi of ${esc(c.name)}`, `<div id="wf"><div id="wf-now"><p class="soft">Loading…</p></div><div id="wf-move" aria-live="polite"></div><div id="wf-list"></div>
+  sheet(`Wi-Fi of ${esc(c.name)}`, `<div id="wf"><div id="wf-now"><p class="soft">Loading…</p></div><div id="wf-move" aria-live="polite"></div><div id="wf-all" aria-live="polite"></div><div id="wf-list"></div>
     <form id="wf-add" hidden autocomplete="off"><h3>Add a network</h3><div id="wf-found"></div>
       <div class="field"><label class="lab" for="wf-ssid">Network name</label><input type="text" id="wf-ssid" maxlength="32" autocapitalize="off" autocorrect="off" spellcheck="false" required></div>
       <div class="field"><label class="lab" for="wf-pass">Password</label><input type="password" id="wf-pass" maxlength="63" autocomplete="new-password"><p class="hint">Leave it empty for an open network. The password goes to the camera and is not kept on the Pi. It can't be shown again.</p></div>
@@ -641,7 +649,7 @@ async function loadWifi() {
   if (wfOpen()) { drawWifi(); clearTimeout(wfTimer); wfTimer = setTimeout(loadWifi, 2000) }
 }
 function drawWifi() {
-  const d = wf.data, m = d?.move, run = m?.state === "running", lock = run || wfBusy ? "disabled" : "";
+  const d = wf.data, m = d?.move, run = m?.state === "running", lock = run || wfBusy || d?.all?.running ? "disabled" : "", more = cams.filter(x => !x.push).length > 1;
   if (!d || d.loading) return put($("#wf-now"), `<p class="${wf.error ? "err" : "soft"}">${wf.error ? "Not available: " + esc(wf.error) : "Asking the camera…"}</p>`);
   const s = d.rssi && signal(d.rssi);
   put($("#wf-now"), `<div class="netnow">${barsAt(d.rssi)}<div><strong>${esc(d.network || (s ? s.text : "Not connected"))}</strong><span class="soft">${s ? `${d.network ? s.text + ", " : ""}${d.rssi} dBm${d.channel ? `, channel ${Number(d.channel)}` : ""}` : run ? "The camera is changing its network" : "The camera does not answer right now"}</span></div></div>`
@@ -652,10 +660,14 @@ function drawWifi() {
   put($("#wf-move"), !m || (m.state !== "running" && m.ago > 600) ? "" : run ? `<div class="join"><div class="busy"><span class="spin"></span><div><strong>Changing to ${to}</strong><span class="soft" style="margin-bottom:0">This takes up to 3 minutes. If it doesn't work, the camera goes back to its old network by itself. Keep it powered.</span></div></div></div>`
     : m.state === "ok" ? `<div class="join"><strong>The camera now uses ${to}</strong><span class="soft" style="margin-bottom:0">The Pi reaches it there. The picture may need up to a minute to come back.</span></div>`
     : `<div class="join"><strong>Not changed to ${to}</strong><span class="err">${WF_WHY[m.why] || WF_WHY.failed}</span>${m.why === "lost" ? "" : `<span class="soft" style="margin-bottom:0">The camera is back on ${esc(d.network || "its old network")}.</span>`}</div>`);
+  const done = d.all && !d.all.running;
+  put($("#wf-all"), !d.all || (done && d.all.ago > 600) ? "" : `<div class="join"><strong>${done ? (d.all.cameras.every(x => x.state === "ok") ? "All cameras now use" : "Not all cameras use") : "All cameras change to"} ${esc(d.all.to)}</strong>
+    <ol class="steps">${d.all.cameras.map(x => `<li class="${WF_STEP[x.state] || ""}"><span>${esc(cam(x.id)?.name || x.id)}${x.state === "ok" ? "" : `<small>${esc(x.state === "waiting" ? "Waits for its turn" : x.state === "running" ? "Changing, up to 3 minutes" : WF_SKIP[x.why] || WF_WHY[x.why] || x.why)}</small>`}</span></li>`).join("")}</ol></div>`);
   const near = Object.fromEntries((d.found || []).map(f => [f.ssid, f.rssi]));
   put($("#wf-list"), !d.saved ? "" : `<button class="sw" role="switch" data-wf="auto" aria-checked="${!!d.auto}" ${lock}><span>Choose the network by itself<small>${d.auto ? "Changes to a saved network that is clearly stronger" : `Stays on ${esc(d.fixed)} while it works`}</small></span></button>
     <h3>Saved networks</h3>${d.saved.map(n => { const here = n.ssid === d.network, r = here ? d.rssi : near[n.ssid];
-      return `<div class="fwcam">${barsAt(r)}<div><strong>${esc(n.ssid)}</strong><span class="soft">${here ? "In use" : WF_LAST[n.last] || ""}${n.open ? ", no password" : ""}</span></div>${here ? "" : `<button class="btn main" data-wf="use" data-ssid="${esc(n.ssid)}" ${lock}>Use now</button><button class="btn" data-wf="forget" data-ssid="${esc(n.ssid)}" ${lock}>Delete</button>`}</div>` }).join("")}`);
+      return `<div class="fwcam">${barsAt(r)}<div><strong>${esc(n.ssid)}</strong><span class="soft">${here ? "In use" : WF_LAST[n.last] || ""}${n.open ? ", no password" : ""}</span></div>${here ? "" : `<button class="btn main" data-wf="use" data-ssid="${esc(n.ssid)}" ${lock}>Use now</button><button class="btn" data-wf="forget" data-ssid="${esc(n.ssid)}" ${lock}>Delete</button>`}</div>` }).join("")}
+    ${more ? `<h3>All cameras</h3><div class="btns wfall">${d.saved.map(n => `<button class="btn" data-wf="use" data-all="1" data-ssid="${esc(n.ssid)}" ${lock}>All use ${esc(n.ssid)}</button>`).join("")}<button class="btn" data-wf="auto" data-all="1" ${lock}>Each chooses by itself</button></div><p class="hint">They change one after the other. If one doesn't get there, the rest stay where they are.</p>` : ""}`);
   $("#wf-add").hidden = !d.saved || run;
   if (!d.saved) return;
   const fresh = (d.found || []).filter(f => !d.saved.some(n => n.ssid === f.ssid)).sort((a, b) => b.rssi - a.rssi);
@@ -685,6 +697,14 @@ $("#sheet").addEventListener("click", async e => {
   if (b.dataset.pick !== undefined) { $("#wf-ssid").value = b.dataset.pick; return $("#wf-pass").focus() }
   const k = b.dataset.wf, ssid = b.dataset.ssid;
   if (k === "forget" && !b.dataset.sure) { b.dataset.sure = 1; b.textContent = "Tap again"; return }
+  if (b.dataset.all) {
+    try {
+      const r = await wfSend({ do: k, all: true, ...(ssid && { ssid }) }), bad = Object.entries(r.others).filter(([, t]) => t);
+      bad.forEach(([id, t]) => toast(`${cam(id)?.name || id}: ${t}`));
+      if (k === "use") $("#sheet").scrollTop = 0; else if (!bad.length) toast("Every camera chooses its network by itself");
+    } catch (x) { toast(x.message) }
+    return;
+  }
   try { await wfSend(k === "auto" && wf.data.auto ? { do: "use", ssid: wf.data.network } : { do: k, ...(ssid && { ssid }) }); if (k === "use") $("#sheet").scrollTop = 0 } catch (x) { toast(x.message) }
 });
 
@@ -861,7 +881,7 @@ v.addEventListener("click", async e => {
   else if (d.a === "reset") set(c.id, Object.fromEntries(Object.keys(NAMES).filter(k => c.controls[k]).map(k => [k, 0])));
   else if (d.a === "remove") sheet(`Remove ${esc(c.name)}?`, `<p>It disappears from this page. The Pi keeps recording it, and nothing is deleted. You can add it again with “Add camera assets”.</p><div class="btns su-nav"><button class="btn" data-close>Cancel</button><button class="btn danger" data-remove="${esc(c.id)}">Remove</button></div>`);
   else if (d.a === "wifi") wifiSheet(c);
-  else if (d.a === "refresh") refreshFeed(c); else if (d.a === "restart") askRestart(c);
+  else if (d.a === "connect") connectCam(c); else if (d.a === "restart") askRestart(c);
   else if (d.a === "rec") recordings(c);
   else if (d.a === "photo") { const a = document.createElement("a"); a.href = `/cam/${c.id}/snapshot.jpg`; a.download = `${c.id}-${new Date().toISOString().slice(0, 19).replace(/:/g, "-")}.jpg`; a.click() }
 });
@@ -877,7 +897,7 @@ addEventListener("hashchange", route);
 let polling = false;
 async function poll() {
   if (polling || document.hidden) return; polling = true;
-  try { const r = await api("/api/v2/cameras"), first = !cams.length; cams = r.cameras; removed = r.removed || []; sys = r.system; failed = 0; loaded = true; takeOutages(r.outages || []); if (r.dismissed !== dismissedRev && !sending) loadDismissed(); if (first) route() } catch { failed++ }
+  try { const r = await api("/api/v2/cameras"), first = !cams.length; cams = r.cameras; removed = r.removed || []; sys = r.system; failed = 0; loaded = true; takeOutages(r.outages || []); if (r.dismissed !== dismissedRev && !sending) loadDismissed(); if (first) route(); tellConnected() } catch { failed++ }
   polling = false; drawGrid(); syncViewer();
 }
 document.addEventListener("visibilitychange", () => { drawGrid(); syncViewer(); poll() });

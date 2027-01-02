@@ -1,13 +1,16 @@
-"""Refresh and restart of a camera from the page, and what is known about one that is offline.
+"""Connecting a camera again and restarting it from the page, and what is known about one that is offline.
 
-Refresh: the recorder closes the camera's stream and opens it again, and looks for the camera at another address too.
+Restart connection: one thing after the other until there are pictures again, and the page shows each step: look for the camera,
+open its stream again, have it join the Wi-Fi again (checkin.py), restart it. One that doesn't answer is waited for.
 Restart: the board itself starts again (POST /restart, firmware that says "can_restart" in GET /update).
 Neither reaches a board without power or Wi-Fi. So an offline camera is asked whether it still answers, and the page says so.
 """
 import http.client
+import threading
 import time
 
 import camera_address
+import checkin
 import fw_update
 
 ASK_EVERY = 10             # seconds between two questions to an offline camera while the page is open
@@ -16,6 +19,9 @@ ANSWERS = {}               # camera -> (does it answer?, when asked)
 CAN = {}                   # camera -> can its firmware be restarted from here?
 RESTART = {}               # camera -> {"at": when asked, "gone": have its pictures stopped since?}
 FAILED = {}                # camera -> why the last restart didn't work
+CONNECT = {}               # camera -> the last "Restart connection", see connect()
+WAIT = {"away": 180, "stream": 15, "wifi": 45, "restart": BACK_WITHIN}      # seconds each step may take
+SEARCH_EVERY = 40          # seconds between searches of the network for a camera that is waited for
 
 
 def probe(cid):
@@ -57,21 +63,104 @@ def look(cid, online, age):
 def state(cid):
     st = (fw_update._STATE.get(cid) or {}).get("st")
     can = st.get("can_restart") is True if st and "nonce" in st else CAN.get(cid, False)
-    return {"answers": ANSWERS.get(cid, (None, 0))[0], "can_restart": can, "restarting": cid in RESTART, "restart_error": FAILED.get(cid)}
+    job, age, answers = CONNECT.get(cid), checkin.age(cid), ANSWERS.get(cid, (None, 0))[0]
+    return {"answers": True if answers is False and checkin.listens(cid) else answers, "can_restart": can, "restarting": cid in RESTART,
+            "restart_error": FAILED.get(cid), "report_age_s": None if age is None else round(age),
+            "connect": job and {"state": job["state"], "steps": list(job["steps"]), "why": job["why"],
+                                "ago": round(time.time() - job["end"]) if job["end"] else 0}}
 
 
-def refresh(cid, push, reconnect):
-    """reconnect() tells the recorder. A camera that sends its pictures by itself opens its connection again by itself."""
+# ------------------------------------------------------------------ Restart connection
+class _Stop(Exception):
+    """Ends the attempt: "" when there are pictures again, otherwise why not."""
+
+
+def connect(cid, push, reconnect, age):
+    """Starts an attempt in the background. reconnect() has the recorder open the stream again, age() is the age of the last picture."""
+    if fw_update.updating(cid):
+        raise fw_update.Problem("Its firmware is just being updated", 409)
+    if CONNECT.get(cid, {}).get("state") == "running":
+        raise fw_update.Problem("It is being connected already", 409)
     FAILED.pop(cid, None)
-    there = probe(cid)
-    if not push:
-        if not there:                          # perhaps the router has given it another address
+    job = CONNECT[cid] = {"state": "running", "steps": [], "why": "", "begin": time.time(), "end": 0.0}
+    fw_update.record(f"{cid}: restart of the connection asked for on the page")
+    threading.Thread(target=_connect, args=(cid, push, reconnect, age, job), daemon=True).start()
+
+
+def _connect(cid, push, reconnect, age, job):
+    try:
+        _steps(cid, push, reconnect, age, job)
+    except _Stop as e:
+        job["why"] = str(e)
+    except Exception as e:                         # the page must not show an attempt that never ends
+        fw_update.log(f"{cid}: restart of the connection:", e)
+        job["why"] = "error"
+    job.update(end=time.time(), state="failed" if job["why"] else "ok")
+    fw_update.record(f"{cid}: " + (f"not connected again ({job['why']})" if job["why"] else "connected again") +
+                     f" after {job['end'] - job['begin']:.0f} s, steps: {', '.join(job['steps'])}")
+
+
+def _steps(cid, push, reconnect, age, job):
+    def step(name):
+        job["steps"].append(name)
+        return time.time()
+
+    def pictures(since, seconds, meanwhile=lambda: False):
+        """Waits for a picture that is newer than `since`. Ends early when meanwhile() is true."""
+        while time.time() < since + seconds:
+            a = age()
+            if a is not None and time.time() - a > since + 1:
+                raise _Stop("")
+            if fw_update.updating(cid):
+                raise _Stop("update")
+            if meanwhile():
+                return
+            time.sleep(1)
+
+    def there():
+        if probe(cid) is not None or checkin.listens(cid):
+            return True
+        if not push and time.time() - searched[0] > SEARCH_EVERY:      # perhaps the router has given it another address
+            searched[0] = time.time()
             camera_address.search_now(cid)
             fw_update._LAST_SCAN.pop(cid, None)
-            if fw_update._scan(cid):
-                there = probe(cid)
+            return bool(fw_update._scan(cid)) and probe(cid) is not None
+        return False
+
+    searched = [0.0]
+    begin = step("look")
+    if not there():
+        n = checkin.order(cid, "reconnect")        # it gets this with its first report
+        begin, found = step("away"), []
+        pictures(begin, WAIT["away"], lambda: found.append(there()) or found[-1])
+        if not found or not found[-1]:
+            checkin.cancel(cid, n)
+            raise _Stop("away")
+    if not push:
+        begin = step("stream")
         reconnect()
-    return there is not None
+        pictures(begin, WAIT["stream"])
+    if checkin.listens(cid):
+        begin, n = step("wifi"), checkin.order(cid, "reconnect")
+        pictures(begin, WAIT["wifi"], lambda: checkin.done(cid, n) is not None)
+        if checkin.done(cid, n) == "":             # it is back: the recorder needn't wait until its next try
+            begin = time.time()
+            reconnect()
+            pictures(begin, WAIT["stream"])
+    if probe(cid) is None and not checkin.listens(cid):
+        raise _Stop("away")
+    if not CAN.get(cid) and not checkin.listens(cid):
+        raise _Stop("old")
+    begin = step("restart")
+    try:
+        if cid not in RESTART:
+            restart(cid)
+    except fw_update.Problem:
+        if not checkin.listens(cid):
+            raise _Stop("refused") from None
+        checkin.order(cid, "restart")              # it doesn't take the call, but it reports
+    pictures(begin, WAIT["restart"])
+    raise _Stop("silent")
 
 
 def restart(cid):

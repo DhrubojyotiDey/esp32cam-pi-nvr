@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import checkin
 import fw_update
 import wifi_networks
 import reach
@@ -582,7 +583,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.firmware(fw_update if m[1] == "firmware" else setup_camera)
         try:
             obj = self.body()
-            m = re.match(r"^/api/v2/cameras/([a-z0-9-]{3,40})/(settings|name|removed|refresh|restart)$", p)
+            m = re.match(r"^/api/v2/cameras/([a-z0-9-]{3,40})/(settings|name|removed|refresh|connect|restart)$", p)
             if m:
                 w = workers().get(m[1])
                 if not w:
@@ -598,8 +599,8 @@ class Handler(BaseHTTPRequestHandler):
                     STORE.save()
                     log(m[1], "removed from the page" if is_removed(m[1]) else "back on the page")
                     fw_update.record(f"{m[1]}: {'removed from the page' if is_removed(m[1]) else 'back on the page'}")
-                elif m[2] == "refresh":
-                    reach.refresh(m[1], w["push"], lambda: call(worker(w, "/reconnect"), {}))
+                elif m[2] in ("connect", "refresh"):       # "refresh": a page opened before this version
+                    reach.connect(m[1], w["push"], lambda: call(worker(w, "/reconnect"), {}), lambda: poll_health((m[1], w)).get("last_frame_age_s"))
                 elif m[2] == "restart":
                     reach.restart(m[1])
                 else:
@@ -611,6 +612,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(404, {"error": "camera not found"})
                 others = wifi_networks.command(m[1], cams, obj)
                 return self.reply(200, {"ok": True, "others": others, "wifi": wifi_networks.view(m[1], cams[m[1]])})
+            if p == "/api/v2/checkin":                     # from the cameras themselves, see checkin.py
+                cid = str(obj.get("id") or "")
+                if cid not in workers():
+                    return self.reply(404, {"error": "camera not found"})
+                return self.reply(200, checkin.report(cid, self.client_address[0], obj, HEALTH.get(cid, {}).get("last_frame_age_s")))
             if p == "/api/v2/dismissed":
                 DISMISSED.change(obj.get("keys"), obj.get("back") is True)
                 return self.reply(200, {"ok": True, **DISMISSED.view()})

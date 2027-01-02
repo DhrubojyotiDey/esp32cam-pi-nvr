@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests "Refresh feed" and "Restart camera" with a pretended camera: python3 pi/test_reach.py"""
+"""Tests "Restart connection" and "Restart camera" with a pretended camera: python3 pi/test_reach.py"""
 import http.client, json, os, sys, tempfile, threading, time, unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -62,7 +62,7 @@ os.environ.update(CONF_DIR=str(W / "conf"), CAMERAS_JSON=str(W / "none"), WEBAPP
                   CAM_ID="cam-a", CAM_URL=f"http://127.0.0.1:{STREAM}/stream", CAM_SCAN="0", STORAGE_DIR=str(W / "video"), VIEW_DIR=str(W / "view"), REQUIRE_MOUNT="")
 sys.path.insert(0, str(HERE))
 import cv2, numpy as np
-import camera_address, cam_nvr, fw_update, reach, webapp
+import camera_address, cam_nvr, checkin, fw_update, reach, webapp
 
 JPG = cv2.imencode(".jpg", np.full((240, 320, 3), 90, np.uint8))[1].tobytes()
 fw_update.BOARD_PORT = BOARD
@@ -90,17 +90,22 @@ def post(path, obj):
 PAGE = serve(webapp.Handler)
 
 
-class Refresh(unittest.TestCase):
+class Connection(unittest.TestCase):
+    def setUp(self):
+        reach.CONNECT.clear(), checkin.SEEN.clear()
+
     def test_the_page_makes_the_recorder_open_the_stream_again(self):
         RECORDER.RequestHandlerClass = cam_nvr.Handler
         threading.Thread(target=RECORDER.serve_forever, daemon=True).start()
         threading.Thread(target=cam_nvr.capture_loop, daemon=True).start()
         self.assertTrue(until(lambda: cam_nvr.S.frames > 20))
         self.assertEqual(Board.streams, 1)
-        code, r = post("/api/v2/cameras/cam-a/refresh", {})
-        self.assertEqual((code, r["ok"]), (200, True))
+        code, r = post("/api/v2/cameras/cam-a/connect", {})
+        self.assertEqual((code, r["camera"]["connect"]["state"]), (200, "running"))
         n = cam_nvr.S.frames
         self.assertTrue(until(lambda: Board.streams == 2 and cam_nvr.S.frames > n + 5, 10))
+        self.assertTrue(until(lambda: reach.state("cam-a")["connect"]["state"] == "ok", 10))
+        self.assertEqual(reach.state("cam-a")["connect"]["steps"], ["look", "stream"])
         Board.sends = False                                    # the camera goes away; the recorder waits longer and longer
         time.sleep(1)
         opened, cam_nvr.CAM_URL = [], "http://127.0.0.1:9/stream"
@@ -108,8 +113,11 @@ class Refresh(unittest.TestCase):
         self.assertTrue(until(lambda: len(opened) >= 4, 30))   # now it waits for 8 seconds
         time.sleep(.5)
         n, t = len(opened), time.monotonic()
-        post("/api/v2/cameras/cam-a/refresh", {})
+        post("/api/v2/cameras/cam-a/refresh", {})              # the name that pages opened before this version use
         self.assertTrue(until(lambda: len(opened) > n, 3), "looks at once")
+        fw_update.updating, kept = lambda cid: "sending", fw_update.updating
+        self.assertTrue(until(lambda: reach.state("cam-a")["connect"]["state"] == "failed", 5), "an update ends the attempt")
+        fw_update.updating = kept
         cam_nvr.STOP.set()
         cam_nvr.current_cam_url = look
 
@@ -125,7 +133,8 @@ class Refresh(unittest.TestCase):
             camera_address.put("cam-a", "127.0.0.9")               # where it was
             self.assertEqual(cam_nvr._fixed_address("127.0.0.9", True), "127.0.0.9")
             told = []
-            self.assertTrue(reach.refresh("cam-a", False, lambda: told.append(camera_address.get("cam-a"))))
+            reach.connect("cam-a", False, lambda: told.append(camera_address.get("cam-a")), lambda: 0 if told else 99)
+            self.assertTrue(until(lambda: reach.state("cam-a")["connect"]["state"] == "ok", 10))
             self.assertEqual(told, ["127.0.0.1"], "found first, then the recorder is told")
             self.assertEqual(cam_nvr._fixed_address("127.0.0.9", True), "127.0.0.1")
         finally:
