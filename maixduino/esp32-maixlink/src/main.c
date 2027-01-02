@@ -64,11 +64,12 @@
 #include "ota.h"
 #include "k210app.h"
 #include "wn_glue.h"
+#include "ml_time.h"
 #include "esp_attr.h"
 
 /* Wireless updates (2026-12-27). Raise the number with every change: the Pi offers only higher numbers. */
 #define FW_BOARD   "maixduino"
-#define FW_VERSION "maixlink-5"
+#define FW_VERSION "maixlink-6"
 static const char fw_tag[] = OTA_FILE_TAG(FW_BOARD, FW_VERSION);
 static volatile int64_t last_fwd_us;
 
@@ -150,11 +151,11 @@ static void hub_get(char *host, size_t n, uint16_t *port)
     if (port) *port = hub.port;
     taskEXIT_CRITICAL(&hub_mux);
 }
-static void hub_heard(void) { hub_heard_s = up_s() | 1; mlw_pi_seen(); }
+static void hub_heard(void) { hub_heard_s = ml_stamp(up_s()); mlw_pi_seen(); }
 
 /* Why the last restart happened, kept over software restarts and watchdogs (not over power-up or EN). */
 #define WHY_MAGIC 0x57485931u
-static RTC_NOINIT_ATTR uint32_t why_magic, quiet_restarts;
+static RTC_NOINIT_ATTR uint32_t why_magic, quiet_restarts, short_runs;
 static RTC_NOINIT_ATTR char why_next[20];
 static char why_boot[20];
 static void ml_restart(const char *why)
@@ -165,11 +166,30 @@ static void ml_restart(const char *why)
     vTaskDelay(pdMS_TO_TICKS(100));
     esp_restart();
 }
+/* Net against a firmware that keeps restarting itself (maixlink-5, 2027-01-02): after SHORT_RUNS_MAX software
+ * restarts in a row, each within SHORT_RUN_S, start the other app slot once, if it holds a valid version.
+ * EN pulses from the K210 and power-ups clear RTC memory, so only the firmware's own restarts count. */
+#define SHORT_RUN_S    60
+#define SHORT_RUNS_MAX 5
+static void short_run_check(void)
+{
+    if (short_runs < SHORT_RUNS_MAX) return;
+    short_runs = 0;
+    const esp_partition_t *run = esp_ota_get_running_partition(), *other = esp_ota_get_next_update_partition(NULL);
+    esp_app_desc_t d;
+    esp_ota_img_states_t st = ESP_OTA_IMG_UNDEFINED;
+    if (!other || other == run || esp_ota_get_partition_description(other, &d) != ESP_OK) return;
+    esp_ota_get_state_partition(other, &st);
+    if (st == ESP_OTA_IMG_INVALID || st == ESP_OTA_IMG_ABORTED) return;
+    printf("RESTART LOOP: %d short runs, starting %s (%s) instead\n", SHORT_RUNS_MAX, other->label, d.version);
+    if (esp_ota_set_boot_partition(other) == ESP_OK) ml_restart("restart loop");
+}
 static void why_boot_init(void)
 {
     const esp_reset_reason_t r = esp_reset_reason();
     const bool soft = r == ESP_RST_SW || r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT;
-    if (!soft || why_magic != WHY_MAGIC) quiet_restarts = 0;
+    if (!soft || why_magic != WHY_MAGIC) { quiet_restarts = 0; short_runs = 0; }
+    else short_runs++;                    /* cleared by ctl_task after SHORT_RUN_S of running */
     if (r == ESP_RST_SW && why_magic == WHY_MAGIC && why_next[0]) strlcpy(why_boot, why_next, sizeof why_boot);
     else strlcpy(why_boot, r == ESP_RST_POWERON ? "power" : r == ESP_RST_EXT ? "pin" : r == ESP_RST_SW ? "software" :
                            r == ESP_RST_PANIC ? "crash" : r == ESP_RST_BROWNOUT ? "brownout" : r == ESP_RST_DEEPSLEEP ? "sleep" :
@@ -589,7 +609,7 @@ static void net_task(void *arg)
 #endif
         ring_release();
 #if !MAIXLINK_UDP
-        if (!fail && hub_heard_s != (up_s() | 1)) hub_heard();
+        if (!fail && hub_heard_s != ml_stamp(up_s())) hub_heard();
 #endif
         if (fail) {
             c_drop_net++;
@@ -886,7 +906,7 @@ static esp_err_t pair_handler(httpd_req_t *req)
         return json_reply(req, "400 Bad Request", "{\"ok\":false,\"error\":\"bad port\"}");
     hub_get(host, sizeof host, &port);
     if (strcmp(who, host)) {
-        const uint32_t now = up_s(), heard = hub_heard_s, silent = now - heard;
+        const uint32_t now = up_s(), silent = ml_since(now, hub_heard_s);
         if (silent < PAIR_SILENT_S) {
             char j[120];
             snprintf(j, sizeof j, "{\"ok\":false,\"error\":\"paired with another Pi\",\"wait_s\":%u}", (unsigned)(PAIR_SILENT_S - silent));
@@ -1013,7 +1033,7 @@ static void ctl_task(void *arg)
     uint32_t next_checkin = 5, rejoined_at = 0;
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(1000));
-        const uint32_t now = up_s();
+        uint32_t now = up_s();
         if (wifi_up && now >= next_checkin && !ota_busy()) {
             char cmd[16] = ""; uint32_t n = 0;
             const int st = checkin(cmd, sizeof cmd, &n);
@@ -1029,10 +1049,12 @@ static void ctl_task(void *arg)
         }
         /* Coming back by itself. Not while an update arrives or is tested (ota.c has its own limits), and not without
          * any saved network (then only the serial WIFI command can help). */
-        if (ota_busy() || ota_on_trial() || !mlw_count()) { hub_heard_s = now | 1; continue; }
-        const uint32_t heard = hub_heard_s, quiet = now - heard;
+        now = up_s();                                  /* the check-in above can take seconds */
+        if (short_runs && now >= SHORT_RUN_S) short_runs = 0;
+        if (ota_busy() || ota_on_trial() || !mlw_count()) { hub_heard_s = ml_stamp(now); continue; }
+        const uint32_t heard = hub_heard_s, quiet = ml_since(now, heard);
         if (heard && quiet < QUIET_REJOIN_S) { quiet_restarts = 0; rejoined_at = 0; continue; }
-        if (wifi_up && quiet >= QUIET_REJOIN_S && (!rejoined_at || now - rejoined_at >= 5 * QUIET_REJOIN_S)) {
+        if (wifi_up && quiet >= QUIET_REJOIN_S && (!rejoined_at || ml_since(now, rejoined_at) >= 5 * QUIET_REJOIN_S)) {
             rejoin(); rejoined_at = now;                 /* then every 2.5 min while it stays quiet */
         }
         uint32_t limit = QUIET_RESTART_S;
@@ -1103,6 +1125,7 @@ void app_main(void)
     if (nvs_flash_init() != ESP_OK) { nvs_flash_erase(); nvs_flash_init(); }
     load_hub();
     why_boot_init();
+    short_run_check();
     diag_boot();
 
     for (int i = 0; i < NRX; i++) rxb[i] = heap_caps_malloc(ML_TRANS_MAX, MALLOC_CAP_DMA);
