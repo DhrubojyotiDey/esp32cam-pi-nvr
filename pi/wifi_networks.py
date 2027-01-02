@@ -67,14 +67,14 @@ def poll(cid, cam):
     if not c["busy"].acquire(blocking=False):
         return
     try:
-        got = None
+        got, m = None, c["move"]                   # before asking: an answer from before a move says nothing about it
         for host in _hosts(cid, cam):
             got = _ask_one(cid, host)
             if got:
                 fw._HOSTS[cid] = host
                 camera_address.put(cid, host)
                 break
-        now, m = time.time(), c["move"]
+        now = time.time()
         c["asked"] = now
         if got:
             c.update(got, seen=now)

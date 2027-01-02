@@ -114,6 +114,33 @@ class Networks(unittest.TestCase):
             x = self.moved()
             self.assertEqual((x["move"]["state"], x["move"]["why"], x["network"]), ("failed", why, "Home"))
 
+    def test_an_answer_from_before_the_move_does_not_end_it(self):
+        self.a.trial = 1
+        self.call(A, {"do": "add", "ssid": "Upstairs", "password": "wrong password", "use": True})
+        self.assertEqual(self.moved()["move"]["state"], "failed")
+        self.call(A, {"do": "add", "ssid": "Upstairs", "password": SECRET})
+        self.a.trial = 20
+        c, real, asked, go = wifi._cam(A), wifi._ask_one, threading.Event(), threading.Event()
+
+        def slow(cid, host):                       # the camera has answered, but the answer arrives late
+            got = real(cid, host)
+            if got and threading.current_thread().name == "late":
+                asked.set()
+                go.wait(5)
+            return got
+        wifi._ask_one = slow
+        self.addCleanup(setattr, wifi, "_ask_one", real)
+        while c["busy"].locked():
+            time.sleep(0.01)
+        late = threading.Thread(target=wifi.poll, args=(A, fw.cameras()[A]), name="late")
+        late.start()
+        self.addCleanup(go.set)
+        self.assertTrue(asked.wait(5))
+        self.assertEqual(self.call(A, {"do": "use", "ssid": "Upstairs"})[0], 200)
+        go.set()
+        late.join()
+        self.assertEqual(self.moved()["move"]["state"], "ok")
+
     def test_saved_on_the_other_cameras_too(self):
         s, x = self.call(A, {"do": "add", "ssid": "Upstairs", "password": SECRET, "cameras": [B, A]})
         self.assertEqual((s, x["others"]), (200, {B: ""}))
